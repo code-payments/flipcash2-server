@@ -22,8 +22,10 @@ type Config struct {
 func NewWithUsernameAndPassword(username, password, hostname, port, dbname string) (*sql.DB, error) {
 	// IMPORTANT: Supported by Aurora Serverless clusters
 
-	// Use password based authentication
-	dsn := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=prefer",
+	// Use password based authentication, over TLS only. With sslmode=require,
+	// pgx refuses a plaintext connection but does not verify the server's
+	// certificate; that takes verify-full plus the RDS CA bundle.
+	dsn := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=require",
 		username, password, hostname, port, dbname,
 	)
 

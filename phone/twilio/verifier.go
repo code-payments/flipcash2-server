@@ -225,7 +225,12 @@ func (v *verifier) checkValidPhoneNumber(phoneNumber string) error {
 		return nil
 	}
 
-	metadata := getMetadataFromCarrierInfoMap(phoneNumber, *resp.Carrier)
+	carrierInfoMap, ok := (*resp.Carrier).(map[string]interface{})
+	if !ok {
+		return nil
+	}
+
+	metadata := getMetadataFromCarrierInfoMap(phoneNumber, carrierInfoMap)
 
 	// This is not guaranteed to be available
 	if metadata.Type == phone.TypeUnknown {

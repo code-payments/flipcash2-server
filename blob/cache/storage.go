@@ -16,8 +16,9 @@ import (
 // mints. Every other operation passes straight through.
 //
 // Signing is the expensive part of resolving a blob: a CloudFront signed URL costs
-// an RSA signature (~0.7ms), and a single chat feed page resolves one per member's
-// avatar. Caching it matters because a download URL is NOT per-viewer — it signs the
+// a signature (~18µs with an ECDSA P-256 key, ~0.7ms with RSA-2048; see
+// s3.Config.PrivateKey). A chat feed page resolves one per member's avatar, and a
+// page of messages one per rendition of each image. Caching it matters because a download URL is NOT per-viewer — it signs the
 // object's path and an expiry, nothing about who asked — so the URL minted for one
 // reader is byte-identical to the one every other reader would get. The bytes behind
 // a key are immutable too, so a cached URL can never point at stale content.

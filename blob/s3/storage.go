@@ -11,6 +11,9 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -92,9 +95,16 @@ type Config struct {
 	// CloudFrontKeyID is the CloudFront public key id paired with PrivateKey.
 	CloudFrontKeyID string
 
-	// PrivateKey is the RSA private key whose public half is registered with
-	// CloudFront; it signs download URLs.
-	PrivateKey *rsa.PrivateKey
+	// PrivateKey signs download URLs; its public half is registered with
+	// CloudFront under CloudFrontKeyID. It is one of the two kinds CloudFront
+	// accepts: an *ecdsa.PrivateKey on P-256, or an *rsa.PrivateKey (2048-bit).
+	//
+	// ECDSA is the one to use. Resolving an image mints a URL for its original
+	// and for every rendition, so signing is most of what a read of media
+	// costs: a P-256 signature takes ~18µs where RSA-2048's takes ~0.7ms, and
+	// is ~250 characters shorter in the URL. RSA stays accepted so a key can be
+	// rotated from one kind to the other.
+	PrivateKey crypto.Signer
 }
 
 // Storage is the two-bucket S3 + CloudFront implementation of
@@ -110,21 +120,27 @@ type Storage struct {
 // the DynamoDB-backed stores take a ready *dynamodb.Client. The client's
 // credentials and the configured Region are used to sign upload POST policies.
 func NewStorage(client *s3.Client, cfg Config) *Storage {
+	signer := sign.NewURLSigner(cfg.CloudFrontKeyID, cfg.PrivateKey)
+	// Sign over a SHA-256 digest of the policy rather than the signer's SHA-1
+	// default. The signer adds Hash-Algorithm=SHA256 to each URL, which is
+	// how CloudFront knows which digest to verify against; nothing about the
+	// distribution or its key group changes with it.
+	signer.HashAlg = sign.HashSHA256
 	return &Storage{
 		cfg:    cfg,
 		client: client,
-		signer: sign.NewURLSigner(cfg.CloudFrontKeyID, cfg.PrivateKey),
+		signer: signer,
 	}
 }
 
-// LoadCloudFrontPrivateKey fetches the PEM-encoded RSA private key used to sign
+// LoadCloudFrontPrivateKey fetches the PEM-encoded private key used to sign
 // CloudFront download URLs from AWS Secrets Manager and parses it into the
-// *rsa.PrivateKey that Config.PrivateKey expects. secretID is the secret's name
-// or ARN; the secret value must be an unencrypted RSA private key in either
-// PKCS#1 ("RSA PRIVATE KEY", from `openssl genrsa`) or PKCS#8 ("PRIVATE KEY",
-// from `openssl genpkey`) PEM form. The caller constructs and configures the
-// *secretsmanager.Client, mirroring how NewStorage takes a ready *s3.Client.
-func LoadCloudFrontPrivateKey(ctx context.Context, client *secretsmanager.Client, secretID string) (*rsa.PrivateKey, error) {
+// signer Config.PrivateKey expects. secretID is the secret's name or ARN; the
+// secret value must be an unencrypted private key of a kind CloudFront
+// accepts (see parsePrivateKey for the forms read). The caller constructs and
+// configures the *secretsmanager.Client, mirroring how NewStorage takes a
+// ready *s3.Client.
+func LoadCloudFrontPrivateKey(ctx context.Context, client *secretsmanager.Client, secretID string) (crypto.Signer, error) {
 	out, err := client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
 		SecretId: aws.String(secretID),
 	})
@@ -143,18 +159,24 @@ func LoadCloudFrontPrivateKey(ctx context.Context, client *secretsmanager.Client
 		return nil, fmt.Errorf("secret %q has no value", secretID)
 	}
 
-	key, err := parseRSAPrivateKey(pemBytes)
+	key, err := parsePrivateKey(pemBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse cloudfront private key: %w", err)
 	}
 	return key, nil
 }
 
-// parseRSAPrivateKey decodes a single PEM block and parses it as an RSA private
-// key, accepting both PKCS#1 ("RSA PRIVATE KEY") and PKCS#8 ("PRIVATE KEY")
-// encodings. PKCS#1 is tried first; if that fails the bytes are tried as PKCS#8
-// and asserted to hold an RSA key.
-func parseRSAPrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
+// parsePrivateKey decodes a single PEM block and parses it as a key CloudFront
+// accepts for signed URLs: ECDSA on P-256, or RSA. The encodings read are
+// PKCS#8 ("PRIVATE KEY", from `openssl genpkey` or `openssl pkcs8 -topk8`)
+// for either kind, SEC1 ("EC PRIVATE KEY", from `openssl ecparam -genkey`)
+// for ECDSA, and PKCS#1 ("RSA PRIVATE KEY", from `openssl genrsa`) for RSA.
+// They are tried in turn (PKCS#1, PKCS#8, then SEC1) without regard to the
+// block's label.
+//
+// An ECDSA key on any other curve is refused here, at startup, since
+// CloudFront would reject every URL it signs.
+func parsePrivateKey(pemBytes []byte) (crypto.Signer, error) {
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
 		return nil, errors.New("no PEM block found")
@@ -164,15 +186,26 @@ func parseRSAPrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
 		return key, nil
 	}
 
-	keyAny, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, err
+	var key any
+	if parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		key = parsed
+	} else if parsed, ecErr := x509.ParseECPrivateKey(block.Bytes); ecErr == nil {
+		key = parsed
+	} else {
+		return nil, fmt.Errorf("not a PKCS#1, PKCS#8 or SEC1 private key: %w", err)
 	}
-	key, ok := keyAny.(*rsa.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("private key is %T, want RSA", keyAny)
+
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		return k, nil
+	case *ecdsa.PrivateKey:
+		if k.Curve != elliptic.P256() {
+			return nil, fmt.Errorf("ECDSA private key is on %s, want P-256", k.Curve.Params().Name)
+		}
+		return k, nil
+	default:
+		return nil, fmt.Errorf("private key is %T, want ECDSA (P-256) or RSA", key)
 	}
-	return key, nil
 }
 
 func (s *Storage) PresignUpload(ctx context.Context, key, mimeType string, sizeBytes uint64) (*blobpb.UploadTarget, error) {

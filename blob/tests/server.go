@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/png"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,9 +18,11 @@ import (
 	"go.uber.org/zap/zaptest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	blobpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/blob/v1"
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
+	eventpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/event/v1"
 	moderationpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/moderation/v1"
 
 	"github.com/code-payments/flipcash2-server/account"
@@ -27,6 +30,7 @@ import (
 	"github.com/code-payments/flipcash2-server/blob"
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/moderation"
+	"github.com/code-payments/flipcash2-server/protoutil"
 )
 
 // uploadFunc plays the role of a client PUT-ing bytes to a presigned target. It
@@ -56,6 +60,7 @@ func RunServerTests(
 		testRenditionGeneration,
 		testGetBlobs,
 		testEncryptedUpload,
+		testBlobUpdateMatchesGetBlobs,
 	} {
 		// A fresh resolver per test func; the access store is reset by teardown.
 		resolver := newFakeResolver()
@@ -67,22 +72,26 @@ func RunServerTests(
 // harness bundles the server with the workers that drive the finalization
 // pipelines the RPCs only queue work for — one per content kind, as in
 // production — so a test can complete an upload and then deterministically run
-// the processing it kicked off.
+// the processing it kicked off, and see what the finalizer they share
+// announced.
 type harness struct {
 	server          *blob.Server
 	worker          *blob.Worker // drains the image queue
 	encryptedWorker *blob.Worker // drains the end-to-end encrypted queue
+	events          *recordingPublisher
 }
 
 func newHarness(t *testing.T, accounts account.Store, blobs blob.Store, storage blob.ObjectStorage, access blob.AccessStore, resolver *fakeResolver, moderator moderation.Client) *harness {
 	log := zaptest.NewLogger(t)
 	authn := auth.NewKeyPairAuthenticator(log)
 	authz := account.NewAuthorizer(log, accounts, authn)
-	finalizer := blob.NewFinalizer(log, blobs, storage, moderator, access)
+	events := &recordingPublisher{}
+	finalizer := blob.NewFinalizer(log, blobs, storage, moderator, access, events)
 	return &harness{
 		server:          blob.NewServer(log, authz, accounts, blobs, storage, access, resolver, resolver),
 		worker:          blob.NewWorker(log, blobs, finalizer, blob.ContentKindImage),
 		encryptedWorker: blob.NewWorker(log, blobs, finalizer, blob.ContentKindEncrypted),
+		events:          events,
 	}
 }
 
@@ -1129,6 +1138,57 @@ func testEncryptedUpload(t *testing.T, accounts account.Store, blobs blob.Store,
 	})
 }
 
+// testBlobUpdateMatchesGetBlobs completes uploads through the server and checks
+// that the BlobUpdate each one's finalization published to the uploader carries
+// the very blob GetBlobs returns to them: a READY image, a REJECTED image and a
+// READY end-to-end encrypted blob. Only download_url may differ, as each is
+// minted fresh where it is served.
+func testBlobUpdateMatchesGetBlobs(t *testing.T, accounts account.Store, blobs blob.Store, storage blob.ObjectStorage, access blob.AccessStore, resolver *fakeResolver, upload uploadFunc) {
+	h := newHarness(t, accounts, blobs, storage, access, resolver, nil)
+	ownerID, signer := registerUser(t, accounts)
+	dmID := newChatID(t)
+	resolver.joinDM(dmID, ownerID)
+
+	imageBytes := makePNG(t, 14, 7)
+	readyID, target := initiate(t, h, signer, "image/png", uint64(len(imageBytes)))
+	upload(target, imageBytes)
+	require.Equal(t, blobpb.BlobStatus_BLOB_STATUS_READY, complete(t, h, signer, readyID))
+
+	junk := []byte("not an image at all")
+	rejectedID, target := initiate(t, h, signer, "image/png", uint64(len(junk)))
+	upload(target, junk)
+	require.Equal(t, blobpb.BlobStatus_BLOB_STATUS_REJECTED, complete(t, h, signer, rejectedID))
+
+	ciphertext := []byte("nonce, ciphertext and tag")
+	encrypted := initiateEncrypted(t, h, signer, dmID, blob.EncryptedMimeType, uint64(len(ciphertext)))
+	require.Equal(t, blobpb.InitiateExternalUploadResponse_OK, encrypted.Result)
+	upload(encrypted.UploadTarget, ciphertext)
+	require.Equal(t, blobpb.BlobStatus_BLOB_STATUS_READY, complete(t, h, signer, encrypted.BlobId))
+
+	// One announcement per upload, however many times it was completed.
+	require.Len(t, h.events.published(), 3)
+
+	for _, id := range []*blobpb.BlobId{readyID, rejectedID, encrypted.BlobId} {
+		announced := h.events.requireBlobUpdate(t, ownerID, id)
+		resolved := getBlobs(t, h, signer, []*blobpb.BlobId{id}, nil)
+		require.Len(t, resolved, 1)
+		require.NoError(t, protoutil.ProtoEqualError(withoutDownloadURL(resolved[0]), withoutDownloadURL(announced)))
+		if resolved[0].Status == blobpb.BlobStatus_BLOB_STATUS_READY {
+			require.NotEmpty(t, announced.GetMetadata().GetDownloadUrl().GetUrl())
+		}
+	}
+}
+
+// withoutDownloadURL returns a copy of b with its download URL cleared, the
+// one part of a blob that is minted afresh each time it is served.
+func withoutDownloadURL(b *blobpb.Blob) *blobpb.Blob {
+	b = proto.Clone(b).(*blobpb.Blob)
+	if b.Metadata != nil {
+		b.Metadata.DownloadUrl = nil
+	}
+	return b
+}
+
 // initiateEncrypted runs InitiateExternalUpload for an end-to-end encrypted
 // blob pinned to chatID and returns the full response, whatever its result.
 func initiateEncrypted(t *testing.T, h *harness, signer model.KeyPair, chatID *commonpb.ChatId, mimeType string, sizeBytes uint64) *blobpb.InitiateExternalUploadResponse {
@@ -1311,6 +1371,57 @@ func (r *fakeResolver) Covers(ctx context.Context, principal blob.Principal, use
 
 func resolverKey(principal blob.Principal, user *commonpb.UserId) string {
 	return fmt.Sprintf("%d|%q|%q", int(principal.Type), principal.ID, user.Value)
+}
+
+// recordingPublisher is the suites' blob.UserEventPublisher. It records each
+// event synchronously, unlike the event bus it stands in for, so a test can
+// assert exactly what a finalize published, and that nothing was, as soon as
+// the finalize returns.
+type recordingPublisher struct {
+	mu     sync.Mutex
+	events []publishedEvent
+}
+
+// publishedEvent is one event a recordingPublisher received, with the user it
+// was published to.
+type publishedEvent struct {
+	userID *commonpb.UserId
+	event  *eventpb.Event
+}
+
+func (p *recordingPublisher) OnEvent(userID *commonpb.UserId, e *eventpb.Event) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.events = append(p.events, publishedEvent{userID: userID, event: e})
+}
+
+// published returns every event recorded so far, in publish order.
+func (p *recordingPublisher) published() []publishedEvent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]publishedEvent(nil), p.events...)
+}
+
+// requireBlobUpdate asserts that every recorded event is a valid BlobUpdate
+// carrying a single blob, that exactly one of them announced id, and that it
+// went to owner. It returns the announced blob.
+func (p *recordingPublisher) requireBlobUpdate(t *testing.T, owner *commonpb.UserId, id *blobpb.BlobId) *blobpb.Blob {
+	t.Helper()
+	var announced []*blobpb.Blob
+	for _, published := range p.published() {
+		require.NoError(t, published.event.Validate())
+		update := published.event.GetBlobUpdate()
+		require.NotNil(t, update, "only blob updates are published")
+		require.Len(t, update.GetBlobs().GetBlobs(), 1)
+		b := update.GetBlobs().GetBlobs()[0]
+		if !proto.Equal(id, b.Id) {
+			continue
+		}
+		require.True(t, proto.Equal(owner, published.userID), "published to the owner")
+		announced = append(announced, b)
+	}
+	require.Len(t, announced, 1, "exactly one update announces the blob")
+	return announced[0]
 }
 
 type fakeModerator struct {

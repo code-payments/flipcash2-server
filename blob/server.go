@@ -399,27 +399,13 @@ func (s *Server) GetBlobs(ctx context.Context, req *blobpb.GetBlobsRequest) (*bl
 			continue
 		}
 
-		blobStatus := record.State.ToBlobStatus()
-		protoBlob := &blobpb.Blob{
-			Id:     record.ID,
-			Status: blobStatus,
-		}
-
-		switch blobStatus {
-		case blobpb.BlobStatus_BLOB_STATUS_READY:
-			// download_url and the rest of the metadata are only meaningful, and only
-			// minted, for a servable (READY) blob.
-			metadata, err := buildMetadata(ctx, s.storage, record)
-			if err != nil {
-				s.log.Warn("Failed to mint blob metadata",
-					zap.String("blob_id", IDString(record.ID)),
-					zap.Error(err),
-				)
-				return nil, status.Error(codes.Internal, "failed to get blobs")
-			}
-			protoBlob.Metadata = metadata
-		case blobpb.BlobStatus_BLOB_STATUS_REJECTED:
-			protoBlob.Rejection = record.Rejection.ToProto()
+		protoBlob, err := toProtoBlob(ctx, s.storage, record)
+		if err != nil {
+			s.log.Warn("Failed to mint blob metadata",
+				zap.String("blob_id", IDString(record.ID)),
+				zap.Error(err),
+			)
+			return nil, status.Error(codes.Internal, "failed to get blobs")
 		}
 
 		resolved = append(resolved, protoBlob)
@@ -501,6 +487,39 @@ func principalForAccessContext(accessContext *blobpb.AccessContext) (Principal, 
 	default:
 		return Principal{}, false
 	}
+}
+
+// toProtoBlob renders a blob record for the wire as GetBlobs returns it to a
+// caller allowed to read it: its id and public status, plus its metadata when
+// READY and why it was rejected when REJECTED. It is shared by GetBlobs and the
+// Finalizer's BlobUpdate event (see Finalizer.publishBlobUpdate), so the blob
+// an event announces and the one GetBlobs returns are built identically.
+//
+// It reads only the record's id, state, declared type and size, storage key,
+// encryption surface, derived image metadata and rejection, never its rendition
+// manifest. That is what lets the finalizer build it from the record in hand
+// plus what its transition just wrote, without reading the record back. An
+// error means the download URL could not be minted.
+func toProtoBlob(ctx context.Context, storage ObjectStorage, record *Blob) (*blobpb.Blob, error) {
+	blobStatus := record.State.ToBlobStatus()
+	protoBlob := &blobpb.Blob{
+		Id:     record.ID,
+		Status: blobStatus,
+	}
+
+	switch blobStatus {
+	case blobpb.BlobStatus_BLOB_STATUS_READY:
+		// download_url and the rest of the metadata are only meaningful, and only
+		// minted, for a servable (READY) blob.
+		metadata, err := buildMetadata(ctx, storage, record)
+		if err != nil {
+			return nil, err
+		}
+		protoBlob.Metadata = metadata
+	case blobpb.BlobStatus_BLOB_STATUS_REJECTED:
+		protoBlob.Rejection = record.Rejection.ToProto()
+	}
+	return protoBlob, nil
 }
 
 // buildMetadata assembles the server-authoritative metadata for a READY blob,

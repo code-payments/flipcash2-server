@@ -24,10 +24,28 @@ var errBytesNotUploaded = errors.New("bytes not uploaded")
 // the single owner of that pipeline — the background worker runs it off the
 // finalization queue (see Store.MarkForFinalization), while the RPCs only queue
 // the work.
+//
+// It is also what tells an uploader their blob is done. When a finalize itself
+// moves an original to READY or REJECTED, it publishes an eventpb.BlobUpdate to
+// the blob's owner carrying the blob as GetBlobs would return it to them (see
+// publishBlobUpdate), so the client stops polling. Only that write announces:
+// the store reports whether a call performed the transition, and a call that
+// lost the race to a concurrent finalize, replays a blob that is already
+// terminal, or stops at an intermediate checkpoint publishes nothing, so each
+// blob's terminal state is announced once. Renditions are server-made children
+// nobody is waiting on and never announce. The announcement is best-effort: it
+// never fails or changes finalization, and one that is lost (a payload that
+// cannot be built, a process that dies between the write and the publish, a
+// stream that is down) is not retried, because the client reconciles with
+// GetBlobs.
 type Finalizer struct {
 	log     *zap.Logger
 	blobs   Store
 	storage ObjectStorage
+
+	// events is the user-keyed event bus terminal transitions are announced on
+	// (see publishBlobUpdate).
+	events UserEventPublisher
 
 	// moderator classifies uploaded image bytes during finalization. It is
 	// optional; when nil, moderation is skipped.
@@ -42,18 +60,22 @@ type Finalizer struct {
 }
 
 // NewFinalizer returns a Finalizer over the given blob metadata store, object
-// storage, (optional) moderation client, and ACL store.
+// storage, (optional) moderation client, and ACL store, announcing each blob's
+// terminal transition to its owner on events, the user-keyed event bus. events
+// is required.
 func NewFinalizer(
 	log *zap.Logger,
 	blobs Store,
 	storage ObjectStorage,
 	moderator moderation.Client,
 	access AccessStore,
+	events UserEventPublisher,
 ) *Finalizer {
 	return &Finalizer{
 		log:       log,
 		blobs:     blobs,
 		storage:   storage,
+		events:    events,
 		moderator: moderator,
 		access:    access,
 	}
@@ -66,6 +88,10 @@ func NewFinalizer(
 // It is idempotent and safe to run concurrently for the same blob (the store's
 // forward-only transitions resolve races). A returned error means the pipeline
 // stopped before a terminal state and the attempt should be retried.
+//
+// The call that performs the terminal transition announces it to the owner
+// (see Finalizer); a call on a record that is already terminal returns its
+// status and announces nothing.
 //
 // The pipeline is the kind's: an image is validated, moderated, promoted and
 // given renditions (finalizeImage); an end-to-end encrypted blob, whose bytes
@@ -157,6 +183,13 @@ func (f *Finalizer) finalizeEncrypted(ctx context.Context, record *Blob) (blobpb
 			return f.currentStatus(ctx, record.ID)
 		}
 		state = StateReady
+
+		// This call made the blob READY, so it is the one that tells the owner.
+		// The READY write records nothing an encrypted blob's wire form reads, so
+		// the record in hand at its new state is the blob as committed.
+		ready := record.Clone()
+		ready.State = StateReady
+		f.publishBlobUpdate(ctx, ready)
 	}
 
 	return state.ToBlobStatus(), nil
@@ -172,7 +205,8 @@ func (f *Finalizer) finalizeImage(ctx context.Context, record *Blob) (blobpb.Blo
 	var data []byte // the uploaded bytes, fetched once and reused across steps
 
 	// The decoded original and its derived metadata, captured when the inspection
-	// step runs so rendition generation can reuse them without decoding twice. Both
+	// step runs so rendition generation can reuse them without decoding twice, and
+	// the READY announcement can carry the metadata without reading it back. Both
 	// stay nil on a finalize that resumes past inspection, in which case the
 	// generation step re-derives them from the still-present upload bytes.
 	var decoded image.Image
@@ -336,6 +370,19 @@ func (f *Finalizer) finalizeImage(ctx context.Context, record *Blob) (blobpb.Blo
 			return f.currentStatus(ctx, record.ID)
 		}
 		state = StateReady
+
+		// This call made the blob READY, so it is the one that tells the owner.
+		// The image metadata announced is the one inspection persisted, taken from
+		// what this run holds rather than read back: the record's own when the run
+		// resumed past inspection (it may then hold no copy of its own, or only a
+		// re-derived one, and the persisted copy is what GetBlobs serves), else the
+		// metadata this run's inspection wrote.
+		ready := record.Clone()
+		ready.State = StateReady
+		if ready.Image == nil {
+			ready.Image = imageMeta
+		}
+		f.publishBlobUpdate(ctx, ready)
 	}
 
 	return state.ToBlobStatus(), nil
@@ -344,7 +391,8 @@ func (f *Finalizer) finalizeImage(ctx context.Context, record *Blob) (blobpb.Blo
 // Fail terminally rejects a blob whose finalization attempts are exhausted, so
 // the client sees a definitive (internal) rejection instead of an eternal
 // PROCESSING. It is idempotent: a blob that reached a terminal state first keeps
-// that state, and one already reclaimed (TTL) is a no-op.
+// that state, and one already reclaimed (TTL) is a no-op. A rejection it makes
+// is announced to the owner like any other (see reject).
 func (f *Finalizer) Fail(ctx context.Context, id *blobpb.BlobId) error {
 	record, err := f.blobs.GetByID(ctx, id)
 	if errors.Is(err, ErrNotFound) {
@@ -509,7 +557,9 @@ func (f *Finalizer) generateImageRendition(ctx context.Context, parent *Blob, me
 		},
 	}
 	// A replayed generation finds the record already present; treat that as the
-	// previous attempt and drive it to READY rather than failing.
+	// previous attempt and drive it to READY rather than failing. The child's
+	// READY is never announced: nobody uploaded it or waits on it, and the
+	// original's own READY is what tells the owner the media is done.
 	if err := f.blobs.CreatePending(ctx, child); err != nil && !errors.Is(err, ErrExists) {
 		return nil, err
 	}
@@ -533,6 +583,11 @@ func (f *Finalizer) fetchUploaded(ctx context.Context, record *Blob) ([]byte, er
 
 // reject terminally rejects a blob. logFields are extra context for the
 // rejection's log line (e.g. the individual moderation features that flagged).
+//
+// When this call performs the rejection it announces it to the owner, carrying
+// the rejection it just wrote (see Finalizer). When the blob was already
+// terminal, the transition was someone else's (or a replay's), so it announces
+// nothing and reports the committed state.
 func (f *Finalizer) reject(ctx context.Context, record *Blob, rejection *RejectionMetadata, logFields ...zap.Field) (blobpb.BlobStatus, error) {
 	advanced, err := f.blobs.Reject(ctx, record.ID, rejection)
 	if err != nil {
@@ -549,6 +604,12 @@ func (f *Finalizer) reject(ctx context.Context, record *Blob, rejection *Rejecti
 		zap.String("reason", rejection.Reason.ToProto().String()),
 	}
 	f.log.Info("Blob rejected", append(fields, logFields...)...)
+
+	rejected := record.Clone()
+	rejected.State = StateRejected
+	rejected.Rejection = rejection
+	f.publishBlobUpdate(ctx, rejected)
+
 	// Drop the rejected bytes from the upload store; they are never promoted.
 	f.cleanupUpload(ctx, record)
 	return blobpb.BlobStatus_BLOB_STATUS_REJECTED, nil

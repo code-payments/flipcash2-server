@@ -110,6 +110,7 @@ func RunServerTests(t *testing.T, badges badge.Store, blocklists blocklist.Store
 		testServer_AdvancePointer_PointerTypes,
 		testServer_AdvancePointer_GroupNotBroadcast,
 		testServer_AdvancePointer_UnreadSeq,
+		testServer_BatchAdvancePointer,
 		// Reactions
 		testServer_Reactions,
 		testServer_Reactions_Reactors,
@@ -566,6 +567,12 @@ func (e *serverEnv) advancePointerInChat(keys model.KeyPair, chatID *commonpb.Ch
 	req := &messagingpb.AdvancePointerRequest{ChatId: chatID, PointerType: pointerType, NewValue: newValue}
 	require.NoError(e.t, keys.Auth(req, &req.Auth))
 	return e.client.AdvancePointer(e.ctx, req)
+}
+
+func (e *serverEnv) batchAdvancePointer(keys model.KeyPair, advances ...*messagingpb.BatchAdvancePointerRequest_Advance) (*messagingpb.BatchAdvancePointerResponse, error) {
+	req := &messagingpb.BatchAdvancePointerRequest{Advances: advances}
+	require.NoError(e.t, keys.Auth(req, &req.Auth))
+	return e.client.BatchAdvancePointer(e.ctx, req)
 }
 
 // --- reactions ---
@@ -3093,6 +3100,106 @@ func testServer_AdvancePointer_GroupNotBroadcast(t *testing.T, badges badge.Stor
 	require.NoError(t, err)
 	require.Equal(t, messagingpb.AdvancePointerResponse_OK, dmResp.Result)
 	e.waitForPointerUpdate(e.userA, messagingpb.Pointer_READ, e.userB, dmSent.Message.MessageId.Value)
+}
+
+// testServer_BatchAdvancePointer pins that each of a batch's advances is
+// answered as AdvancePointer would answer it, in request order, across chats
+// and pointer types: one DENIED or MESSAGE_NOT_FOUND leaves the rest made,
+// DM advances broadcast and group ones are only stored, and a retried batch
+// is all no-ops that broadcast nothing.
+func testServer_BatchAdvancePointer(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+
+	userC, _ := e.addUser()
+	groupID := chat.MustGenerateGroupChatID()
+	require.NoError(t, chats.PutChat(e.ctx, &chat.Chat{
+		ID:           groupID,
+		Type:         chatpb.ChatType_GROUP,
+		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
+		Title:        "Pointers",
+		LastActivity: at(1),
+	}))
+	// A group userB is not in.
+	otherGroupID := chat.MustGenerateGroupChatID()
+	require.NoError(t, chats.PutChat(e.ctx, &chat.Chat{
+		ID:           otherGroupID,
+		Type:         chatpb.ChatType_GROUP,
+		Members:      []*commonpb.UserId{e.userA, userC},
+		Title:        "Not userB's",
+		LastActivity: at(1),
+	}))
+
+	m1, err := e.sendEncrypted(e.keysA, generateClientID())
+	require.NoError(t, err)
+	m2, err := e.sendEncrypted(e.keysA, generateClientID())
+	require.NoError(t, err)
+	groupSent, err := e.sendContentToChat(e.keysA, groupID, textContent("read me"), generateClientID())
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, groupSent.Result)
+	otherSent, err := e.sendContentToChat(e.keysA, otherGroupID, textContent("not for userB"), generateClientID())
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, otherSent.Result)
+
+	advance := func(chatID *commonpb.ChatId, pointerType messagingpb.Pointer_Type, value *messagingpb.MessageId) *messagingpb.BatchAdvancePointerRequest_Advance {
+		return &messagingpb.BatchAdvancePointerRequest_Advance{ChatId: chatID, PointerType: pointerType, NewValue: value}
+	}
+	advances := []*messagingpb.BatchAdvancePointerRequest_Advance{
+		advance(e.chatID, messagingpb.Pointer_DELIVERED, m2.Message.MessageId),
+		advance(e.chatID, messagingpb.Pointer_READ, m1.Message.MessageId),
+		advance(groupID, messagingpb.Pointer_READ, groupSent.Message.MessageId),
+		advance(otherGroupID, messagingpb.Pointer_READ, otherSent.Message.MessageId),
+		advance(e.chatID, messagingpb.Pointer_READ, &messagingpb.MessageId{Value: 999}),
+		// The same pointer again, further on: the higher value wins.
+		advance(e.chatID, messagingpb.Pointer_READ, m2.Message.MessageId),
+	}
+	want := []messagingpb.AdvancePointerResponse_Result{
+		messagingpb.AdvancePointerResponse_OK,
+		messagingpb.AdvancePointerResponse_OK,
+		messagingpb.AdvancePointerResponse_OK,
+		messagingpb.AdvancePointerResponse_DENIED,
+		messagingpb.AdvancePointerResponse_MESSAGE_NOT_FOUND,
+		messagingpb.AdvancePointerResponse_OK,
+	}
+
+	resp, err := e.batchAdvancePointer(e.keysB, advances...)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.BatchAdvancePointerResponse_OK, resp.Result)
+	require.Equal(t, want, resp.Results)
+
+	// The DM's advances are broadcast to the peer, the READ pointer at the
+	// higher of its two values.
+	e.waitForPointerUpdate(e.userA, messagingpb.Pointer_DELIVERED, e.userB, m2.Message.MessageId.Value)
+	e.waitForPointerUpdate(e.userA, messagingpb.Pointer_READ, e.userB, m2.Message.MessageId.Value)
+	dmPointers, err := messages.GetPointers(e.ctx, e.chatID)
+	require.NoError(t, err)
+	require.True(t, hasPointer(dmPointers, messagingpb.Pointer_DELIVERED, e.userB, m2.Message.MessageId.Value))
+	require.True(t, hasPointer(dmPointers, messagingpb.Pointer_READ, e.userB, m2.Message.MessageId.Value))
+
+	// The group's advance is stored, not broadcast; the denied one left no
+	// record.
+	groupPointers, err := messages.GetPointers(e.ctx, groupID)
+	require.NoError(t, err)
+	require.True(t, hasPointer(groupPointers, messagingpb.Pointer_READ, e.userB, groupSent.Message.MessageId.Value))
+	otherPointers, err := messages.GetPointers(e.ctx, otherGroupID)
+	require.NoError(t, err)
+	for _, p := range otherPointers {
+		require.NotEqual(t, e.userB.Value, p.UserId.Value, "a denied advance must leave no pointer")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	beforeDelivered := e.countPointerUpdates(e.userA, messagingpb.Pointer_DELIVERED, e.userB)
+	beforeRead := e.countPointerUpdates(e.userA, messagingpb.Pointer_READ, e.userB)
+	require.Zero(t, e.countPointerUpdates(userC, messagingpb.Pointer_READ, e.userB), "a group pointer advance must not broadcast")
+
+	// A retry gets the same answers and, every advance now a no-op,
+	// broadcasts nothing.
+	retry, err := e.batchAdvancePointer(e.keysB, advances...)
+	require.NoError(t, err)
+	require.Equal(t, want, retry.Results)
+
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, beforeDelivered, e.countPointerUpdates(e.userA, messagingpb.Pointer_DELIVERED, e.userB), "a retried batch must not broadcast")
+	require.Equal(t, beforeRead, e.countPointerUpdates(e.userA, messagingpb.Pointer_READ, e.userB), "a retried batch must not broadcast")
 }
 
 // testServer_AdvancePointer_UnreadSeq pins that a READ pointer records the

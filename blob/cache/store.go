@@ -12,7 +12,10 @@ import (
 )
 
 // Cache wraps a blob.Store, caching only blobs that have reached a terminal
-// state (Ready or Rejected).
+// state (Ready or Rejected). Each record is dropped once it has gone unread
+// for idleTTL, so the cache is bounded by the blobs in use rather than by
+// every blob the process has read; a dropped record costs its next read one
+// store request, and is held again from it.
 type Cache struct {
 	db    blob.Store
 	blobs *ttlcache.Cache
@@ -20,10 +23,16 @@ type Cache struct {
 
 // NewInCache returns a blob.Store that caches terminal blob records in front of
 // db. It composes over any backing implementation.
+// idleTTL is how long a terminal record is held after its last read (see
+// Cache).
+const idleTTL = time.Hour
+
 func NewInCache(db blob.Store) blob.Store {
+	blobs := ttlcache.NewCache()
+	blobs.SetTTL(idleTTL)
 	return &Cache{
 		db:    db,
-		blobs: ttlcache.NewCache(),
+		blobs: blobs,
 	}
 }
 

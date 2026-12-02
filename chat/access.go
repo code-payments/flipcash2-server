@@ -33,6 +33,11 @@ const DefaultSpeakerAdmissionTTL = 30 * time.Second
 // content through that view.
 const DefaultMemberReadTTL = 5 * time.Second
 
+// keyedIdleTTL is how long Access remembers that a private group has its key
+// after it last asked (see hasKey). The answer never goes stale; the window
+// only bounds the cache by the groups in use.
+const keyedIdleTTL = time.Hour
+
 // Access answers the questions every chat and messaging RPC asks before acting
 // on behalf of a user, so the chat and messaging services — and any other
 // domain that gates on a chat, such as a blob granted to a chat's audience —
@@ -224,9 +229,11 @@ type Access struct {
 	speakersTTL time.Duration
 
 	// keyed remembers, by group, that a private group has its key (see
-	// hasKey). Positive entries only, held for the life of the process: a
-	// group that has its key has it for good. A group the team account
-	// created is never entered, since its key is known without a read.
+	// hasKey). Positive entries only, each held until it goes unread for
+	// keyedIdleTTL: a group that has its key has it for good, so an entry is
+	// never stale, and dropping an idle one only bounds the cache by the
+	// groups in use. A group the team account created is never entered,
+	// since its key is known without a read.
 	keyed *ttlcache.Cache
 
 	// members remembers, by (group, user), that a user is a member of a
@@ -299,6 +306,7 @@ func NewAccess(chats Store, rules *RuleEvaluator, opts ...AccessOption) *Access 
 		membersTTL:  DefaultMemberReadTTL,
 		keyed:       ttlcache.NewCache(),
 	}
+	a.keyed.SetTTL(keyedIdleTTL)
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -666,7 +674,8 @@ func (a *Access) standing(ctx context.Context, chatID *commonpb.ChatId, userID *
 	// The rules are read before a remembered admission is consulted, since
 	// only a public group's non-member is remembered, and a remembered one
 	// still has their ban read (see publicGroupNonMember). The read is the
-	// one a store caches forever, so it costs nothing in steady state.
+	// one a store caches for a private group, so it costs nothing there in
+	// steady state.
 	rules, err := loadRules(ctx)
 	if errors.Is(err, ErrChatNotFound) {
 		return ListenerStanding{}, nil
@@ -964,8 +973,8 @@ func (a *Access) viewerState(ctx context.Context, chatID *commonpb.ChatId, userI
 // since that write requires it. It is found with the rules read every gate
 // makes, which a store caches with the rules, and then one strongly
 // consistent point read of the creator's envelope. A group found keyed is
-// remembered for the life of the process and never read again: the
-// creator's envelope is never deleted (see Store.RemoveGroupMember), so a
+// remembered, and not read again until it has gone unread for keyedIdleTTL:
+// the creator's envelope is never deleted (see Store.RemoveGroupMember), so a
 // group that has its key has it for good. A group found keyless is not
 // remembered, so its first message after the creator stores the key is
 // admitted at once, and until then each of its members' refused sends costs

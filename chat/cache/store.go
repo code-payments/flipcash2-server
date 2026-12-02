@@ -35,6 +35,13 @@ import (
 // activity record, so a throttled send costs no store request (see
 // RecordSend). It can be out of date but never wrong in the direction that
 // matters, because the record only moves forward.
+//
+// Nothing is held for the life of the process. What is fixed at creation is
+// never stale, but a process sees every chat its users touch, so each of
+// those entries is dropped once it has gone unread for idleTTL, which bounds
+// the cache by what is in use rather than by everything ever read. An entry
+// that is dropped costs its next read one store request, and is held again
+// from it.
 type Cache struct {
 	db                chat.Store
 	memberCache       *ttlcache.Cache
@@ -44,6 +51,10 @@ type Cache struct {
 	sendActivityCache *ttlcache.Cache
 }
 
+// idleTTL is how long an entry fixed at creation is held after its last read
+// (see Cache).
+const idleTTL = time.Hour
+
 func NewInCache(db chat.Store) chat.Store {
 	sendActivityCache := ttlcache.NewCache()
 	// An entry stops being able to answer a send once its interval is up, so
@@ -52,12 +63,20 @@ func NewInCache(db chat.Store) chat.Store {
 	sendActivityCache.SkipTtlExtensionOnHit(true)
 	return &Cache{
 		db:                db,
-		memberCache:       ttlcache.NewCache(),
-		dmMembersCache:    ttlcache.NewCache(),
-		openingCache:      ttlcache.NewCache(),
-		rulesCache:        ttlcache.NewCache(),
+		memberCache:       newIdleCache(),
+		dmMembersCache:    newIdleCache(),
+		openingCache:      newIdleCache(),
+		rulesCache:        newIdleCache(),
 		sendActivityCache: sendActivityCache,
 	}
+}
+
+// newIdleCache returns a cache whose entries are dropped once unread for
+// idleTTL; a read extends an entry's life (see Cache).
+func newIdleCache() *ttlcache.Cache {
+	c := ttlcache.NewCache()
+	c.SetTTL(idleTTL)
+	return c
 }
 
 func (c *Cache) PutChat(ctx context.Context, ch *chat.Chat) error {
@@ -195,8 +214,8 @@ func (c *Cache) GetGroupRosterSummaries(ctx context.Context, chatIDs []*commonpb
 	return c.db.GetGroupRosterSummaries(ctx, chatIDs)
 }
 
-// GetGroupRules is cached for a private group, forever, and never for a
-// public one. A private group's read is its creator and its privacy, with no
+// GetGroupRules is cached for a private group, until it goes unread for
+// idleTTL, and never for a public one. A private group's read is its creator and its privacy, with no
 // rules (see chat.RuleSet), all fixed at creation, so a cached entry is never
 // stale. A public group's minimum balances may be changed by an edit (see
 // chat.GroupEdit) made by any process, which this cache could never observe,

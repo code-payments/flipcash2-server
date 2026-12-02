@@ -27,6 +27,21 @@ import (
 	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
+// maxMessagesPerPage is the most messages a GetMessages page carries: the
+// response's validated cap on its MessageBatch.
+const maxMessagesPerPage = 100
+
+// pageOptions converts a request's QueryOptions into store options, with the
+// page size clamped to max. A request's page_size may be larger than the
+// response can carry (common.v1.QueryOptions allows up to 1024), and a larger
+// page would cost the full read and then fail the response's validation, so
+// it is clamped rather than refused, as QueryOptions allows ("Server may
+// choose to return less items").
+func pageOptions(protoOptions *commonpb.QueryOptions, max int) []database.QueryOption {
+	opts := database.FromProtoQueryOptions(protoOptions)
+	return append(opts, database.WithLimit(min(database.ApplyQueryOptions(opts...).Limit, max)))
+}
+
 func (s *Server) GetMessage(ctx context.Context, req *messagingpb.GetMessageRequest) (*messagingpb.GetMessageResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -87,8 +102,7 @@ func (s *Server) GetMessages(ctx context.Context, req *messagingpb.GetMessagesRe
 		}
 		msgs, err = s.messages.GetMessagesByRefs(ctx, refs)
 	} else {
-		opts := database.FromProtoQueryOptions(req.GetOptions())
-		msgs, err = s.messages.GetMessages(ctx, req.ChatId, opts...)
+		msgs, err = s.messages.GetMessages(ctx, req.ChatId, pageOptions(req.GetOptions(), maxMessagesPerPage)...)
 	}
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure getting messages")

@@ -24,6 +24,7 @@ import (
 	"github.com/code-payments/flipcash2-server/paymentrequest"
 	"github.com/code-payments/flipcash2-server/poll"
 	"github.com/code-payments/flipcash2-server/redact"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 func (s *Server) GetMessage(ctx context.Context, req *messagingpb.GetMessageRequest) (*messagingpb.GetMessageResponse, error) {
@@ -133,7 +134,9 @@ func (s *Server) present(ctx context.Context, log *zap.Logger, read messageRead,
 		wg        sync.WaitGroup
 		reactions map[uint64]*messagingpb.ReactionSummary
 	)
-	wg.Go(func() { reactions = s.reactionSummariesBestEffort(ctx, log, read, msgs) })
+	wg.Go(func() {
+		reactions = s.reactionSummariesBestEffort(ocp_metrics.NewGoroutineContext(ctx), log, read, msgs)
+	})
 	protos, err := presentMessages(ctx, log, s.media, read.reading, msgs)
 	wg.Wait()
 	if err != nil {

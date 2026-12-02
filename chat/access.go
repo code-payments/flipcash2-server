@@ -10,6 +10,8 @@ import (
 
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 	messagingpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/messaging/v1"
+
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // DefaultListenerAdmissionTTL is how long Access remembers that a non-member
@@ -296,11 +298,11 @@ func (a *Access) SharePrivateGroup(ctx context.Context, groupID *commonpb.ChatId
 	var aIsMember, bIsMember bool
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		aIsMember, err = a.chats.IsMember(gctx, groupID, userA)
+		aIsMember, err = a.chats.IsMember(ocp_metrics.NewGoroutineContext(gctx), groupID, userA)
 		return err
 	})
 	g.Go(func() (err error) {
-		bIsMember, err = a.chats.IsMember(gctx, groupID, userB)
+		bIsMember, err = a.chats.IsMember(ocp_metrics.NewGoroutineContext(gctx), groupID, userB)
 		return err
 	})
 	if err := g.Wait(); err != nil {
@@ -682,11 +684,11 @@ func (a *Access) SpeakerStanding(ctx context.Context, chatID *commonpb.ChatId, u
 	if IsGroupChatID(chatID) {
 		g, gctx := errgroup.WithContext(ctx)
 		g.Go(func() (err error) {
-			isMember, err = a.chats.IsMember(gctx, chatID, userID)
+			isMember, err = a.chats.IsMember(ocp_metrics.NewGoroutineContext(gctx), chatID, userID)
 			return err
 		})
 		g.Go(func() (err error) {
-			state, err = a.viewerState(gctx, chatID, userID)
+			state, err = a.viewerState(ocp_metrics.NewGoroutineContext(gctx), chatID, userID)
 			return err
 		})
 		if err := g.Wait(); err != nil {

@@ -29,6 +29,7 @@ import (
 	"github.com/code-payments/flipcash2-server/cluster/internalrpc"
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/protoutil"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // UserEventsNamespace is the cluster subscription namespace for per-user event
@@ -461,7 +462,7 @@ func (s *Server) run(ctx context.Context, log *zap.Logger, stream grpc.BidiStrea
 		followRequests = make(chan *eventpb.StreamEventsRequest_FollowArchive, followArchiveQueueSize)
 		results := make(chan followArchiveResult, followArchiveQueueSize)
 		followResults = results
-		go s.serveFollowArchive(ctx, log, session, followRequests, results)
+		go s.serveFollowArchive(ocp_metrics.NewGoroutineContext(ctx), log, session, followRequests, results)
 	}
 
 	pongs := protoutil.Heartbeats(stream, func(t *eventpb.StreamEventsRequest) bool {

@@ -11,7 +11,7 @@ import (
 
 	profilepb "github.com/code-payments/flipcash2-protobuf-api/generated/go/profile/v1"
 
-	"github.com/code-payments/ocp-server/metrics"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -52,7 +52,7 @@ type PublicMetrics struct {
 
 // GetMyUser gets the X user associated with the provided access token
 func (c *Client) GetMyUser(ctx context.Context, accessToken string) (*User, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "GetMyUser")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "GetMyUser")
 	defer tracer.End()
 
 	res, err := c.getUser(ctx, baseUrl+"users/me", accessToken)

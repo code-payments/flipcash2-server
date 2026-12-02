@@ -118,4 +118,5 @@ Two phases: `auth.Authenticator` verifies the Ed25519 signature (the request's `
 - **Doc comments are the spec.** Design rationale and intentional gaps live in package, type and store doc comments (e.g. `cluster/model.go`, `chat/model.go`, `chat/rules.go`, `kyc/coinbase/server.go`), recorded in prose rather than as `TODO`s. Read them before changing behaviour, and update the comment that explains a behaviour when you change it.
 - Errors: `google.golang.org/grpc/status` with `codes`.
 - Logging: `go.uber.org/zap`, loggers passed to constructors.
+- Goroutines: one started with a context that may carry a trace (any RPC or stream, OCP integration callback or traced worker tick, and anything they call) uses `ocp_metrics.NewGoroutineContext(ctx)`, once per goroutine, and only that context. ocp-server's `metrics` is always imported as `ocp_metrics`, in the last import block with the other OCP and flipcash2-server imports. New Relic keeps one span stack per transaction reference, so goroutines sharing one silently drop each other's spans.
 - Prisma optional fields are pointers (`*string`, `*int`).

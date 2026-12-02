@@ -10,7 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/code-payments/ocp-server/metrics"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 	"github.com/code-payments/ocp-server/metrics/noop"
 )
 
@@ -190,13 +190,13 @@ func (w *Worker) Start(ctx context.Context, interval time.Duration) error {
 func (w *Worker) Process(runtimeCtx context.Context) (int, error) {
 	// A context carrying no provider traces into the void rather than panicking:
 	// tracing is observability, never a reason to fail a tick.
-	metricsProvider, ok := runtimeCtx.Value(metrics.ProviderContextKey).(metrics.Provider)
+	metricsProvider, ok := runtimeCtx.Value(ocp_metrics.ProviderContextKey).(ocp_metrics.Provider)
 	if !ok || metricsProvider == nil {
 		metricsProvider = noop.NewProvider()
 	}
 	trace := metricsProvider.StartTrace(fmt.Sprintf("blob_%s_worker", w.kind.String()))
 	defer trace.End()
-	tracedCtx := metrics.NewContext(runtimeCtx, trace)
+	tracedCtx := ocp_metrics.NewContext(runtimeCtx, trace)
 
 	due, err := w.blobs.GetDueForFinalization(tracedCtx, w.kind, time.Now(), w.batchSize)
 	if err != nil {
@@ -210,7 +210,7 @@ func (w *Worker) Process(runtimeCtx context.Context) (int, error) {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if w.processOne(tracedCtx, task) {
+			if w.processOne(ocp_metrics.NewGoroutineContext(tracedCtx), task) {
 				processed.Add(1)
 			}
 		})
@@ -306,7 +306,7 @@ func (w *Worker) queueStatsGaugeWorker(ctx context.Context) {
 			if !stats.OldestEnqueuedAt.IsZero() {
 				maxAge = time.Since(stats.OldestEnqueuedAt)
 			}
-			metrics.RecordEvent(ctx, workerQueueStatsEventName, map[string]any{
+			ocp_metrics.RecordEvent(ctx, workerQueueStatsEventName, map[string]any{
 				"count":        stats.Depth,
 				"max_age_ms":   maxAge.Milliseconds(),
 				"content_kind": w.kind.String(),

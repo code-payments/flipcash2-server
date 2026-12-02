@@ -10,9 +10,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/code-payments/ocp-server/metrics"
-
 	"github.com/code-payments/flipcash2-server/moderation"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -223,7 +222,7 @@ func (c *client) ClassifyImage(ctx context.Context, data []byte) (*moderation.Re
 }
 
 func (c *client) ClassifyCurrencyName(ctx context.Context, name string) (*moderation.Result, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyCurrencyName")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyCurrencyName")
 	defer tracer.End()
 
 	res, err := c.classifyCurrencyName(ctx, name)
@@ -232,7 +231,7 @@ func (c *client) ClassifyCurrencyName(ctx context.Context, name string) (*modera
 }
 
 func (c *client) ClassifyUsername(ctx context.Context, username string) (*moderation.Result, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyUsername")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyUsername")
 	defer tracer.End()
 
 	res, err := c.classifyUsername(ctx, username)
@@ -241,7 +240,7 @@ func (c *client) ClassifyUsername(ctx context.Context, username string) (*modera
 }
 
 func (c *client) ClassifyDisplayName(ctx context.Context, name string) (*moderation.Result, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyDisplayName")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyDisplayName")
 	defer tracer.End()
 
 	res, err := c.classifyDisplayName(ctx, name)
@@ -250,7 +249,7 @@ func (c *client) ClassifyDisplayName(ctx context.Context, name string) (*moderat
 }
 
 func (c *client) ClassifyGroupTitle(ctx context.Context, title string) (*moderation.Result, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyGroupTitle")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyGroupTitle")
 	defer tracer.End()
 
 	res, err := c.classifyGroupTitle(ctx, title)

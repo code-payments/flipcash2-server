@@ -19,6 +19,8 @@ import (
 
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 	pushpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/push/v1"
+
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -197,7 +199,7 @@ func (p *FCMPusher) SendPushesWithBadges(ctx context.Context, title, body string
 	)
 	if len(otherTokens) > 0 {
 		others.Go(func() {
-			otherErr = p.sendInBatches(ctx, sem, newMessages(otherTokens, nil), otherTokens)
+			otherErr = p.sendInBatches(ocp_metrics.NewGoroutineContext(ctx), sem, newMessages(otherTokens, nil), otherTokens)
 		})
 	}
 
@@ -334,7 +336,7 @@ func (p *FCMPusher) sendInBatches(ctx context.Context, sem chan struct{}, messag
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			response, err := p.client.SendEach(ctx, batch)
+			response, err := p.client.SendEach(ocp_metrics.NewGoroutineContext(ctx), batch)
 
 			mu.Lock()
 			defer mu.Unlock()

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/ReneKroon/ttlcache"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
 	"google.golang.org/protobuf/proto"
@@ -218,11 +220,12 @@ func BuildDmPush(ctx context.Context, ocpData ocp_data.Provider, chatId *commonp
 // identified by display name in the body ("Alice: hello"; "Alice sent a
 // message" for encrypted content, see renderGroupChatMessagePushBody). A cash
 // message paying one member also names its receiver, by receiverDisplayName
-// ("Alice sent Bob $5 of USDF"), which is ignored for any other content; one
-// paying several names no one and counts them instead ("Alice sent $20 of
-// USDF to 4 people"). Receivers are meant to get BuildGroupChatReceiverPushes
-// instead. Like a DM, a group push never carries the sender's phone number,
-// which is private outside contact DMs.
+// ("Alice sent Bob $5.00", or "Alice sent Bob $5.00 of Jeffy" in a launched
+// currency), which is ignored for any other content; one paying several names
+// no one and counts them instead ("Alice sent $20.00 to 4 people"). Receivers
+// are meant to get BuildGroupChatReceiverPushes instead. Like a DM, a group
+// push never carries the sender's phone number, which is private outside
+// contact DMs.
 func BuildGroupChatPush(ctx context.Context, ocpData ocp_data.Provider, chatId *commonpb.ChatId, message *messagingpb.Message, senderID *commonpb.UserId, senderDisplayName, receiverDisplayName, chatTitle string) (*ChatMessagePush, error) {
 	body, ok, err := renderGroupChatMessagePushBody(ctx, ocpData, message, senderDisplayName, receiverDisplayName)
 	if err != nil {
@@ -506,14 +509,23 @@ func renderCashPushVerb(cash *messagingpb.CashContent, capitalized bool) string 
 }
 
 // renderCashPushAmount renders nativeAmount, the whole of a cash message or
-// one receiver's part of it, in the message's currency, with the currency's
-// name ("$5.00 of USDF").
+// one receiver's part of it, in the message's currency, followed by the name
+// of the launched currency it was paid in ("$5.00 of Jeffy"). A payment in the
+// core mint is its amount alone ("$5.00", "€5.00"), whatever currencyName
+// says: the amount already says what was sent, and the core mint's name would
+// read "$5.00 of Dollars".
 func renderCashPushAmount(cash *messagingpb.CashContent, nativeAmount float64, currencyName string) string {
-	return fmt.Sprintf(
-		"%s of %s",
-		localization.FormatFiat(defaultLocale, ocp_currency.Code(cash.TotalAmount.Currency), nativeAmount),
-		currencyName,
-	)
+	amount := localization.FormatFiat(defaultLocale, ocp_currency.Code(cash.TotalAmount.Currency), nativeAmount)
+	if isCoreMint(cash.TotalAmount.Mint) {
+		return amount
+	}
+	return fmt.Sprintf("%s of %s", amount, currencyName)
+}
+
+// isCoreMint reports whether mint is the core mint. A malformed mint is not.
+func isCoreMint(mint *commonpb.PublicKey) bool {
+	account, err := ocp_common.NewAccountFromPublicKeyBytes(mint.GetValue())
+	return err == nil && ocp_common.IsCoreMint(account)
 }
 
 // maxPushBodyChars is the most characters of rendered text a chat push body
@@ -685,7 +697,34 @@ func SendTestPush(ctx context.Context, pusher Pusher, user *commonpb.UserId) err
 	return pusher.SendPushes(ctx, title, body, &pushpb.Payload{}, user)
 }
 
-// todo: refactor push more broadly to use this with caching
+// currencyNameIdleTTL is how long a currency's name is held after its last
+// read (see resolveCurrencyName).
+const currencyNameIdleTTL = time.Hour
+
+// currencyNames holds each launched currency's name by mint (see
+// resolveCurrencyName). It is shared by the process, since a name is the same
+// whoever's push renders it.
+var currencyNames = newCurrencyNameCache()
+
+func newCurrencyNameCache() *ttlcache.Cache {
+	c := ttlcache.NewCache()
+	c.SetTTL(currencyNameIdleTTL)
+	return c
+}
+
+// resolveCurrencyName returns mint's name: the core mint's fixed name, with
+// no read, or a launched currency's name as OCP records it. A cash push shows
+// the core mint's payments as their amount alone (see renderCashPushAmount),
+// so its name is returned but not rendered there.
+//
+// A launched currency's name is read from OCP once and then held: it is fixed
+// when the currency is created and never changes, so a held name is never
+// stale, and every cash push in a busy chat would otherwise read the same
+// record. It is held until it has gone unread for currencyNameIdleTTL, which
+// bounds the cache by the currencies in use rather than by every one a push
+// has named; a dropped name costs its next push one read. Only the name is
+// held: a currency's state changes (see poll and community, which read it),
+// and nothing here reads it. Errors, ErrNotFound included, are not held.
 func resolveCurrencyName(ctx context.Context, ocpData ocp_data.Provider, mint *commonpb.PublicKey) (string, error) {
 	mintAccount, err := ocp_common.NewAccountFromPublicKeyBytes(mint.Value)
 	if err != nil {
@@ -694,9 +733,14 @@ func resolveCurrencyName(ctx context.Context, ocpData ocp_data.Provider, mint *c
 	if ocp_common.IsCoreMint(mintAccount) {
 		return ocp_common.CoreMintName, nil
 	}
+	key := string(mint.Value)
+	if cached, ok := currencyNames.Get(key); ok {
+		return cached.(string), nil
+	}
 	metadata, err := ocpData.GetCurrencyMetadata(ctx, mintAccount.PublicKey().ToBase58())
 	if err != nil {
 		return "", err
 	}
+	currencyNames.Set(key, metadata.Name)
 	return metadata.Name, nil
 }

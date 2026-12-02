@@ -185,7 +185,7 @@ func TestChatMessagePush_Cash(t *testing.T) {
 		}
 		return testChatMessage(&messagingpb.Content{Type: &messagingpb.Content_Cash{Cash: cash}})
 	}
-	amount := "$2.50 of " + ocp_common.CoreMintName
+	amount := "$2.50"
 
 	for _, tc := range []struct {
 		verb      messagingpb.CashContent_Verb
@@ -271,13 +271,12 @@ func TestChatMessagePush_MultiCash(t *testing.T) {
 			},
 		}},
 	}}})
-	of := " of " + ocp_common.CoreMintName
 
 	// A receiver name is ignored: there is no one receiver to name.
 	group, err := BuildGroupChatPush(ctx, nil, groupID, message, senderID, "Alice", "Bob", "Sunday Hikers")
 	require.NoError(t, err)
 	require.Equal(t, "Sunday Hikers", group.title)
-	require.Equal(t, "Alice sent $4.00"+of+" to 3 people", group.body)
+	require.Equal(t, "Alice sent $4.00 to 3 people", group.body)
 
 	receivers, err := BuildGroupChatReceiverPushes(ctx, nil, groupID, message, senderID, "Alice", "Sunday Hikers")
 	require.NoError(t, err)
@@ -286,8 +285,8 @@ func TestChatMessagePush_MultiCash(t *testing.T) {
 		receivers []*commonpb.UserId
 		body      string
 	}{
-		{[]*commonpb.UserId{receiver1, receiver3}, "Alice sent you $1.50" + of},
-		{[]*commonpb.UserId{receiver2}, "Alice sent you $1.00" + of},
+		{[]*commonpb.UserId{receiver1, receiver3}, "Alice sent you $1.50"},
+		{[]*commonpb.UserId{receiver2}, "Alice sent you $1.00"},
 	} {
 		require.Len(t, receivers[j].Receivers, len(expected.receivers), j)
 		for k, receiver := range expected.receivers {

@@ -5940,7 +5940,7 @@ func testServer_SendMessage_GroupPaymentPush(t *testing.T, badges badge.Store, b
 		LastActivity: at(1),
 	}))
 
-	amount := "$2.50 of " + ocp_common.CoreMintName
+	amount := "$2.50"
 	pay := func() *messagingpb.Message {
 		sent, err := e.sender.Send(e.ctx, chatID, e.userA, []*messagingpb.Content{{Type: &messagingpb.Content_Cash{Cash: &messagingpb.CashContent{
 			IntentId: &commonpb.IntentId{Value: model.MustGenerateKeyPair().Public()},
@@ -6080,7 +6080,6 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 	}))
 
 	// $1.50 to Bob and D, $1.00 to C: $4.00 in all.
-	of := " of " + ocp_common.CoreMintName
 	pay := func() *messagingpb.Message {
 		sent, err := e.sender.Send(e.ctx, chatID, e.userA, []*messagingpb.Content{{Type: &messagingpb.Content_Cash{Cash: &messagingpb.CashContent{
 			IntentId: &commonpb.IntentId{Value: model.MustGenerateKeyPair().Public()},
@@ -6146,18 +6145,18 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 	// the bystander hears the total and the count, Bob's name included
 	// nowhere; the sender hears nothing.
 	pushes := pushesFor(pay(), 3)
-	requirePush(pushes, "Alice sent you $1.50"+of, e.userB, userD)
-	requirePush(pushes, "Alice sent you $1.00"+of, userC)
-	requirePush(pushes, "Alice sent $4.00"+of+" to 3 people", bystander)
+	requirePush(pushes, "Alice sent you $1.50", e.userB, userD)
+	requirePush(pushes, "Alice sent you $1.00", userC)
+	requirePush(pushes, "Alice sent $4.00 to 3 people", bystander)
 
 	// A receiver who blocked the sender gets nothing, and the one who shares
 	// their part still gets theirs.
 	_, err := e.blocklist.Block(e.ctx, e.userB, e.userA, time.Now())
 	require.NoError(t, err)
 	pushes = pushesFor(pay(), 3)
-	requirePush(pushes, "Alice sent you $1.50"+of, userD)
-	requirePush(pushes, "Alice sent you $1.00"+of, userC)
-	requirePush(pushes, "Alice sent $4.00"+of+" to 3 people", bystander)
+	requirePush(pushes, "Alice sent you $1.50", userD)
+	requirePush(pushes, "Alice sent you $1.00", userC)
+	requirePush(pushes, "Alice sent $4.00 to 3 people", bystander)
 	_, err = e.blocklist.Unblock(e.ctx, e.userB, e.userA)
 	require.NoError(t, err)
 
@@ -6166,8 +6165,8 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 	_, _, err = chats.RemoveGroupMember(e.ctx, chatID, userC, false)
 	require.NoError(t, err)
 	pushes = pushesFor(pay(), 2)
-	requirePush(pushes, "Alice sent you $1.50"+of, e.userB, userD)
-	requirePush(pushes, "Alice sent $4.00"+of+" to 3 people", bystander)
+	requirePush(pushes, "Alice sent you $1.50", e.userB, userD)
+	requirePush(pushes, "Alice sent $4.00 to 3 people", bystander)
 }
 
 // testServer_GroupCashMessage: a group payment's cash message is a message
@@ -6848,7 +6847,7 @@ func testServer_SendMessage_ArchiveReadFailsOpen(t *testing.T, badges badge.Stor
 	require.Eventually(t, func() bool {
 		return len(e.pusher.snapshot()) == 3
 	}, 5*time.Second, 10*time.Millisecond)
-	amount := "$2.50 of " + ocp_common.CoreMintName
+	amount := "$2.50"
 	byBody := make(map[string][]byte)
 	for _, p := range e.pusher.snapshot()[1:] {
 		require.Len(t, p.users, 1)

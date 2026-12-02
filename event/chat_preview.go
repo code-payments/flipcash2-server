@@ -125,7 +125,9 @@ func (p *chatPreview) shape(e *eventpb.Event) (*eventpb.Event, error) {
 // under a ViewMode. It reads the chat's canonical record itself so that a
 // chat that does not exist is chat.ErrChatNotFound, which a preview's open
 // reports as NOT_FOUND, distinct from the DENIED that a standing alone would
-// give it.
+// give it. It is asked of the Access itself, never its Reads view: a preview
+// is for non-members, so a remembered membership would deny one to a user
+// who just left.
 func (s *Server) chatStanding(ctx context.Context, chatID *commonpb.ChatId, userID *commonpb.UserId, mode messagingpb.ViewMode) (chat.ListenerStanding, error) {
 	c, err := s.chats.GetChatByID(ctx, chatID)
 	if err != nil {

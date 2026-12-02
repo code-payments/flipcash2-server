@@ -16,24 +16,25 @@ import (
 
 // Cache wraps a chat.Store, caching what is fixed at a chat's creation and so
 // can never go stale: DM membership checks, a DM's member list, a DM's opening
-// intent (see GetDmOpeningIntentID), and a private group's rules read (its creator and privacy; see GetGroupRules). A public
-// group's rules are not held, since an edit may change them. A DM's
-// membership never changes, so a confirmed DM
-// member, and the DM's member pair, are safe to cache. Group membership is
-// mutable — and can be mutated by other processes, which this cache can never
-// observe — so group membership checks and member lists always defer to the
-// backing store. The rest of the store is passed straight through, viewer
-// state (archives and restrictions included), activity reads, key
-// envelopes, invites and pins included: a user's state is theirs, or their
-// group creator's, to change at any time, a group's recent senders change
-// with every send, and both reads are already one strongly consistent query,
-// so nothing of either is held.
+// intent (see GetDmOpeningIntentID), and a private group's rules read (its
+// creator and privacy; see GetGroupRules). A public group's rules are not
+// held, since an edit may change them. A DM's membership never changes, so a
+// confirmed DM member, and the DM's member pair, are safe to cache. Group
+// membership is mutable — and can be mutated by other processes, which this
+// cache can never observe — so group membership checks and member lists always
+// defer to the backing store. (Above the store, chat.Access remembers a
+// positive group membership for a few seconds on its Reads view, for reads of
+// a chat's content alone; see chat.Access. Nothing here does.) The rest of the
+// store is passed straight through, viewer state (archives and restrictions
+// included), activity reads, key envelopes, invites and pins included: a
+// user's state is theirs, or their group creator's, to change at any time, a
+// group's recent senders change with every send, and both reads are already
+// one strongly consistent query, so nothing of either is held.
 //
 // One thing is held that is not fixed at creation: a lower bound on each
 // activity record, so a throttled send costs no store request (see
-// RecordSend). It can
-// be out of date but never wrong in the direction that matters, because the
-// record only moves forward.
+// RecordSend). It can be out of date but never wrong in the direction that
+// matters, because the record only moves forward.
 type Cache struct {
 	db                chat.Store
 	memberCache       *ttlcache.Cache
@@ -221,8 +222,11 @@ func (c *Cache) GetGroupRules(ctx context.Context, chatID *commonpb.ChatId) (cha
 }
 
 func (c *Cache) IsMember(ctx context.Context, chatID *commonpb.ChatId, userID *commonpb.UserId) (bool, error) {
-	// Group membership is mutable, so it is never cached: a stale positive
-	// would let a removed member keep reading and sending.
+	// Group membership is mutable, so it is never cached here: a stale
+	// positive would let a removed member keep reading and sending, and every
+	// gate on a write or a send reads through this. Only chat.Access's Reads
+	// view remembers a positive, briefly and for reads alone (see
+	// chat.Access).
 	if chat.IsGroupChatID(chatID) {
 		return c.db.IsMember(ctx, chatID, userID)
 	}

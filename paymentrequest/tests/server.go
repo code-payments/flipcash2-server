@@ -2058,6 +2058,7 @@ func newServerEnvTeam(t *testing.T, requests paymentrequest.Store, withTeam bool
 		chat.NewRuleEvaluator(accounts, balances, chats, teamConfig),
 		chat.WithListenerAdmissionTTL(0),
 		chat.WithSpeakerAdmissionTTL(0),
+		chat.WithMemberReadTTL(0),
 	)
 
 	e := &serverEnv{

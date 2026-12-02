@@ -59,7 +59,8 @@ import (
 // else is in a chat is not shown to anyone outside it, so a non-member is
 // denied whatever the group's listener rules say of them, including one they
 // would admit to read its messages. Membership is decided through the shared
-// Access, off the record for a DM and from the store for a group.
+// Access's Reads view, off the record for a DM and from the store for a
+// group, where a positive answer is remembered briefly (see Access.Reads).
 //
 // A link's holder is someone who could join the chat at any moment (see
 // invite.go), so the roster is shown to them too: a request carrying the
@@ -181,7 +182,7 @@ func (s *Server) GetRoster(ctx context.Context, req *chatpb.GetRosterRequest) (*
 	// invite, read only then: a member's token is never read.
 	var isMember bool
 	if userID != nil {
-		isMember, err = s.access.IsMemberWithChat(ctx, c, userID)
+		isMember, err = s.access.Reads().IsMemberWithChat(ctx, c, userID)
 		if err != nil {
 			log.With(zap.Error(err)).Warn("Failure determining chat membership")
 			return nil, status.Error(codes.Internal, "")

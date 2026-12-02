@@ -381,6 +381,11 @@ func (s *Server) LeaveChat(ctx context.Context, req *chatpb.LeaveChatRequest) (*
 		return nil, status.Error(codes.Internal, "")
 	}
 
+	// The caller is not a member now, whether this call removed them or they
+	// were already gone, so whatever the Reads view remembers of them is
+	// dropped either way (see Access.ForgetMember).
+	s.access.ForgetMember(req.ChatId, userID)
+
 	if changed {
 		update := &chatpb.RosterUpdate{
 			Kind: &chatpb.RosterUpdate_MemberLeft_{MemberLeft: &chatpb.RosterUpdate_MemberLeft{

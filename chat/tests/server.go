@@ -85,6 +85,7 @@ func RunServerTests(t *testing.T, s chat.Store, teardown func()) {
 		testServer_GetRoster_Paging,
 		testServer_GetRoster_Dm,
 		testServer_GetRoster_Gates,
+		testServer_Reads_RemovalForgotten,
 		testServer_GetRoster_Invite,
 		testServer_GetRoster_PublicGroupDisabled,
 		testServer_GetMentionSuggestions,
@@ -1795,6 +1796,30 @@ func testServer_GetRoster_Gates(t *testing.T, s chat.Store) {
 	require.Equal(t, chatpb.LeaveChatResponse_OK, e.mustLeaveChat(e.keys, gated.ID).Result)
 	resp = e.mustGetRoster(e.keys, gated.ID, nil)
 	require.Equal(t, chatpb.GetRosterResponse_DENIED, resp.Result)
+}
+
+// testServer_Reads_RemovalForgotten pins that a removal made through this
+// server is felt at once by the reads that remember a group's membership (see
+// chat.Access.Reads): a member who has just read the group, and so is
+// remembered, is refused the next read once they leave or are banned.
+func testServer_Reads_RemovalForgotten(t *testing.T, s chat.Store) {
+	e := newServerEnv(t, s)
+	leaverID, leaverKeys := e.addUser()
+	bannedID, bannedKeys := e.addUser()
+	chatID := e.putPrivateGroup("Private", leaverID, bannedID)
+
+	for _, keys := range []model.KeyPair{leaverKeys, bannedKeys} {
+		require.Equal(t, chatpb.GetRosterResponse_OK, e.mustGetRoster(keys, chatID, nil).Result)
+		require.Equal(t, chatpb.GetPinnedMessagesResponse_OK, e.mustGetPinnedMessages(keys, chatID, messagingpb.ViewMode_FULL, nil).Result)
+	}
+
+	require.Equal(t, chatpb.LeaveChatResponse_OK, e.mustLeaveChat(leaverKeys, chatID).Result)
+	require.Equal(t, chatpb.BanUserResponse_OK, e.mustBanUser(e.keys, chatID, bannedID))
+
+	for _, keys := range []model.KeyPair{leaverKeys, bannedKeys} {
+		require.Equal(t, chatpb.GetRosterResponse_DENIED, e.mustGetRoster(keys, chatID, nil).Result)
+		require.Equal(t, chatpb.GetPinnedMessagesResponse_DENIED, e.mustGetPinnedMessages(keys, chatID, messagingpb.ViewMode_FULL, nil).Result)
+	}
 }
 
 // testServer_GetRoster_Invite pins the roster read with an invite's token: the

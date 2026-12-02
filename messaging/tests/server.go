@@ -99,6 +99,7 @@ func RunServerTests(t *testing.T, badges badge.Store, blocklists blocklist.Store
 		testServer_GetMessage_NotFound,
 		testServer_GetMessages_NotFound,
 		testServer_GetMessages_Paging,
+		testServer_PageSizeClamped,
 		testServer_GetMessages_ByIDs,
 		testServer_GetDelta,
 		testServer_GetDelta_ResetRequired,
@@ -2728,6 +2729,35 @@ func testServer_GetMessages_Paging(t *testing.T, badges badge.Store, blocklists 
 	require.NoError(t, err)
 	require.Equal(t, messagingpb.GetMessagesResponse_OK, desc.Result)
 	require.Equal(t, []uint64{5, 4}, protoMessageIDs(desc.Messages.Messages))
+}
+
+// testServer_PageSizeClamped pins that a paged read asking for more than a
+// response can carry (QueryOptions allows a page_size of 1024, MessageBatch and
+// the summaries list at most 100) is answered with a full page of 100, not a
+// larger read that the response's validation would refuse.
+func testServer_PageSizeClamped(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+	e.useOpenGroup(chats)
+
+	const sent = 101
+	for i := 0; i < sent; i++ {
+		_, err := e.send(e.keysA, "m", generateClientID())
+		require.NoError(t, err)
+	}
+
+	opts := &commonpb.QueryOptions{PageSize: 1024, Order: commonpb.QueryOptions_ASC}
+
+	msgs, err := e.getMessagesByOptions(e.keysB, opts)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetMessagesResponse_OK, msgs.Result)
+	require.Len(t, msgs.Messages.Messages, 100)
+	require.EqualValues(t, 1, msgs.Messages.Messages[0].MessageId.Value)
+	require.EqualValues(t, 100, lastMessageID(msgs).Value)
+
+	summaries, err := e.getReactionSummariesByOptions(e.keysB, opts)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetReactionSummariesResponse_OK, summaries.Result)
+	require.Len(t, summaries.Summaries, 100)
 }
 
 func testServer_GetMessages_ByIDs(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {

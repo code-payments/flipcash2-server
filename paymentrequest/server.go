@@ -599,7 +599,11 @@ func moderationText(text *paymentrequestpb.PaymentRequestText) string {
 // A request that does not exist is NOT_FOUND, checked before the caller's
 // standing; a request ID is derived from its creator and a key only they
 // hold, so the distinction leaks nothing. Otherwise the caller must be able to
-// read the request's chat in full (DENIED).
+// read the request's chat in full (DENIED), asked through chat.Access.Reads,
+// which remembers a group member briefly (see chat.Access). The legacy
+// intent ID below is the one drawn for the caller's share at creation, so a
+// member who left within that window is shown only what they already held;
+// nothing is issued here.
 //
 // A caller with a part in the request is given it as their Payer
 // (caller_payer), exactly as GetPayers lists it, so a client knows whether to
@@ -635,7 +639,7 @@ func (s *Server) GetPaymentRequest(ctx context.Context, req *paymentrequestpb.Ge
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	canListen, err := s.access.CanListen(ctx, r.ChatID, userID)
+	canListen, err := s.access.Reads().CanListen(ctx, r.ChatID, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")
@@ -679,8 +683,9 @@ func (s *Server) GetPaymentRequest(ctx context.Context, req *paymentrequestpb.Ge
 // is NOT_FOUND, and the caller must be able to read it in full (DENIED). The
 // group's existence is told apart by reading its rules (Store.GetGroupRules,
 // which a store caches for the private groups requests live in) and then
-// asking Access with them, since Access alone
-// admits no one to a missing chat without saying so.
+// asking Access with them (through chat.Access.Reads, as every read of a
+// request is), since Access alone admits no one to a missing chat without
+// saying so.
 //
 // The open section is by stored status, so it can hold a request past its
 // ends_at that the expiry worker has not yet stored expired. Such a request is
@@ -733,7 +738,7 @@ func (s *Server) GetChatPaymentRequests(ctx context.Context, req *paymentrequest
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	canListen, err := s.access.CanListenWithRules(ctx, req.ChatId, rules, userID)
+	canListen, err := s.access.Reads().CanListenWithRules(ctx, req.ChatId, rules, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")
@@ -858,6 +863,10 @@ func decodePageToken(token *commonpb.PagingToken, chatID *commonpb.ChatId, secti
 // (ALREADY_PAID), whatever the request's status; and the request must be open
 // as of now (NOT_OPEN). Only then is an ID issued, so no ID is ever stored for
 // a request a caller cannot pay into.
+//
+// The caller's standing is asked of chat.Access itself, never its Reads
+// view, so membership is read from the store: an ID is a credential, and a
+// member who has just left is never handed one on a remembered membership.
 //
 // The ID is a secret until used and is never logged.
 func (s *Server) GetPaymentIntentId(ctx context.Context, req *paymentrequestpb.GetPaymentIntentIdRequest) (*paymentrequestpb.GetPaymentIntentIdResponse, error) {
@@ -995,7 +1004,8 @@ func (s *Server) collectionIntentID(ctx context.Context, log *zap.Logger, r *Pay
 // A token that is malformed or bound to another request or section is
 // InvalidArgument, checked before anything is read. Then, as for
 // GetPaymentRequest, a request that does not exist is NOT_FOUND and the caller
-// must be able to read its chat in full (DENIED).
+// must be able to read its chat in full (DENIED), asked through
+// chat.Access.Reads.
 func (s *Server) GetPayers(ctx context.Context, req *paymentrequestpb.GetPayersRequest) (*paymentrequestpb.GetPayersResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -1038,7 +1048,7 @@ func (s *Server) GetPayers(ctx context.Context, req *paymentrequestpb.GetPayersR
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	canListen, err := s.access.CanListen(ctx, r.ChatID, userID)
+	canListen, err := s.access.Reads().CanListen(ctx, r.ChatID, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")

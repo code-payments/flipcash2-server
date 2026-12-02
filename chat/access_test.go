@@ -1425,3 +1425,152 @@ func TestAccess_SharePrivateGroup(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, ok)
 }
+
+// TestAccess_MemberReads pins the Reads view's member cache: a positive group
+// membership is remembered for reads alone, never a negative or an error,
+// never a DM's, and never for speech; ForgetMember drops it, and the base
+// Access always reads the store.
+func TestAccess_MemberReads(t *testing.T) {
+	ctx := context.Background()
+	f := newAccessFixture(t)
+	a := NewAccess(f.chats, f.rules)
+	reads := a.Reads()
+	require.Same(t, reads, reads.Reads())
+	require.Same(t, reads, a.Reads())
+
+	group := f.gated
+	member := f.unfunded
+	f.chats.join(group.ID, member)
+
+	// A positive is remembered: once the member is removed behind the
+	// Access's back, as on another server, the view still says member on
+	// every read path, while the base Access reads the store.
+	ok, err := reads.IsMember(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	f.chats.leave(group.ID, member)
+
+	before := f.chats.membershipReads
+	ok, err = reads.IsMember(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = reads.IsMemberWithChat(ctx, group, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = reads.CanListen(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = reads.CanListenWithRules(ctx, group.ID, group.ChatRules(), member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	standing, err := reads.ListenerStandingWithChat(ctx, group, member, messagingpb.ViewMode_FULL)
+	require.NoError(t, err)
+	require.Equal(t, memberListenerStanding, standing)
+	require.Equal(t, before, f.chats.membershipReads)
+	require.Zero(t, f.ocpBalance.asked)
+
+	ok, err = a.IsMember(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.False(t, ok)
+	ok, err = a.CanListen(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Speech is never answered from it, on the view too: a removed member is
+	// refused at once.
+	ok, err = reads.CanSpeak(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.False(t, ok)
+	ok, err = reads.CanDelete(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.False(t, ok)
+	speaker, err := reads.SpeakerStanding(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.False(t, speaker.CanSpeak)
+
+	// ForgetMember drops it, so the next read through the view is refused.
+	a.ForgetMember(group.ID, member)
+	ok, err = reads.IsMember(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// A negative is not remembered: a user who joins reads at once.
+	f.chats.join(group.ID, member)
+	ok, err = reads.IsMember(ctx, group.ID, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Nor is an error.
+	other := f.funded
+	f.chats.join(group.ID, other)
+	f.chats.membershipErr = errors.New("unavailable")
+	_, err = reads.IsMember(ctx, group.ID, other)
+	require.Error(t, err)
+	f.chats.membershipErr = nil
+	f.chats.leave(group.ID, other)
+	ok, err = reads.IsMember(ctx, group.ID, other)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// A DM is always read from the store, which caches it itself.
+	peer := model.MustGenerateUserID()
+	dm := MustDeriveDmChatID(chatpb.ChatType_CONTACT_DM, member, peer)
+	f.chats.join(dm, member)
+	ok, err = reads.IsMember(ctx, dm, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	f.chats.leave(dm, member)
+	ok, err = reads.IsMember(ctx, dm, member)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// SharePrivateGroup reads the store on the view too.
+	private := f.chats.put(&Chat{ID: MustGenerateGroupChatID(), Type: chatpb.ChatType_GROUP, IsPrivate: true})
+	f.chats.join(private.ID, member)
+	f.chats.join(private.ID, peer)
+	ok, err = reads.IsMember(ctx, private.ID, member)
+	require.NoError(t, err)
+	require.True(t, ok)
+	f.chats.leave(private.ID, member)
+	ok, err = reads.SharePrivateGroup(ctx, private.ID, member, peer)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+func TestAccess_MemberReadsExpire(t *testing.T) {
+	ctx := context.Background()
+	f := newAccessFixture(t)
+	const ttl = 30 * time.Millisecond
+	reads := NewAccess(f.chats, f.rules, WithMemberReadTTL(ttl)).Reads()
+
+	f.chats.join(f.gated.ID, f.unfunded)
+	ok, err := reads.IsMember(ctx, f.gated.ID, f.unfunded)
+	require.NoError(t, err)
+	require.True(t, ok)
+	f.chats.leave(f.gated.ID, f.unfunded)
+
+	// Reading does not extend the window, so however often the view is
+	// asked, once it closes the store is read again.
+	require.Eventually(t, func() bool {
+		ok, err := reads.IsMember(ctx, f.gated.ID, f.unfunded)
+		require.NoError(t, err)
+		return !ok
+	}, time.Second, ttl/10)
+
+	// With no window, the view reads the store on every ask.
+	a := NewAccess(f.chats, f.rules, WithMemberReadTTL(0))
+	reads = a.Reads()
+	f.chats.join(f.gated.ID, f.unfunded)
+	before := f.chats.membershipReads
+	for range 3 {
+		ok, err = reads.IsMember(ctx, f.gated.ID, f.unfunded)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	require.Equal(t, before+3, f.chats.membershipReads)
+	f.chats.leave(f.gated.ID, f.unfunded)
+	ok, err = reads.IsMember(ctx, f.gated.ID, f.unfunded)
+	require.NoError(t, err)
+	require.False(t, ok)
+	a.ForgetMember(f.gated.ID, f.unfunded) // a no-op without a cache
+}

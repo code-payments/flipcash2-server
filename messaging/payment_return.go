@@ -38,7 +38,7 @@ func (s *Server) GetCashMessageReturnStatus(ctx context.Context, req *messagingp
 
 	log := s.log.With(zap.String("user_id", model.UserIDString(userID)))
 
-	isMember, err := s.isMember(ctx, log, req.ChatId, userID)
+	isMember, err := s.isMemberForRead(ctx, log, req.ChatId, userID)
 	if err != nil {
 		return nil, err
 	}

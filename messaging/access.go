@@ -16,7 +16,13 @@ import (
 // The gates every Messaging RPC passes through before touching a chat, each a
 // thin projection of the chat domain's Access (see chat.Access for the
 // definitions and the reasoning) onto this server's logging and error
-// conventions. Which RPC sits behind which gate:
+// conventions. The read gates (reading, overlayStanding and isMemberForRead)
+// ask through chat.Access.Reads, which remembers a group member's membership
+// for a few seconds, since a client reads one group in bursts; every other
+// gate asks the Access itself and reads membership from the store, so a
+// member who left is refused a write or a send at once on every server,
+// while their reads through another server may lag by that window (see
+// chat.Access for the window). Which RPC sits behind which gate:
 //
 //   - reading: every read that returns messages — GetMessage, GetMessages,
 //     GetDelta. It answers not just whether the caller may read but how the
@@ -45,6 +51,9 @@ import (
 //     A pointer advance leaves a per-user item in the chat's partition, and a
 //     reaction is something other members see, so neither is open to a
 //     non-member however well they satisfy the rules.
+//   - isMemberForRead: a read only a member is answered, which writes
+//     nothing — a cash message's return status
+//     (GetCashMessageReturnStatus).
 //   - canSpeak and speakerStanding: every send — a message, an edit, a
 //     typing notification. Members who satisfy the listener and speaker
 //     rules, which in a DM with the Flipcash team account include a Never
@@ -88,7 +97,7 @@ type messageRead struct {
 }
 
 func (s *Server) reading(ctx context.Context, log *zap.Logger, chatID *commonpb.ChatId, userID *commonpb.UserId, mode messagingpb.ViewMode) (messageRead, error) {
-	standing, err := s.access.ListenerStanding(ctx, chatID, userID, mode)
+	standing, err := s.access.Reads().ListenerStanding(ctx, chatID, userID, mode)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining chat standing")
 		return messageRead{reading: chat.ReadingDenied}, status.Error(codes.Internal, "")
@@ -109,7 +118,7 @@ func (s *Server) reading(ctx context.Context, log *zap.Logger, chatID *commonpb.
 // redacted reader and a full one see the same overlay, so its verdict is
 // never needed.
 func (s *Server) overlayStanding(ctx context.Context, log *zap.Logger, chatID *commonpb.ChatId, userID *commonpb.UserId) (chat.ListenerStanding, error) {
-	standing, err := s.access.ListenerStanding(ctx, chatID, userID, messagingpb.ViewMode_REDACTED)
+	standing, err := s.access.Reads().ListenerStanding(ctx, chatID, userID, messagingpb.ViewMode_REDACTED)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining chat standing")
 		return chat.ListenerStanding{}, status.Error(codes.Internal, "")
@@ -119,6 +128,17 @@ func (s *Server) overlayStanding(ctx context.Context, log *zap.Logger, chatID *c
 
 func (s *Server) isMember(ctx context.Context, log *zap.Logger, chatID *commonpb.ChatId, userID *commonpb.UserId) (bool, error) {
 	ok, err := s.access.IsMember(ctx, chatID, userID)
+	if err != nil {
+		log.With(zap.Error(err)).Warn("Failure checking chat membership")
+		return false, status.Error(codes.Internal, "")
+	}
+	return ok, nil
+}
+
+// isMemberForRead is isMember for a read that returns something only a member
+// sees and writes nothing, answered through the Reads view (see above).
+func (s *Server) isMemberForRead(ctx context.Context, log *zap.Logger, chatID *commonpb.ChatId, userID *commonpb.UserId) (bool, error) {
+	ok, err := s.access.Reads().IsMember(ctx, chatID, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure checking chat membership")
 		return false, status.Error(codes.Internal, "")

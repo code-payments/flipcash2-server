@@ -242,7 +242,8 @@ func ValidatePinChatIDs(chatIDs ...*commonpb.ChatId) error {
 //
 // GetPinnedMessages is gated as messaging's GetMessages is: the record
 // (NOT_FOUND), then the caller's standing under view_mode (see
-// ListenerStanding.Reading), DENIED when it allows no reading, and the
+// ListenerStanding.Reading), found through Access.Reads as every read of a
+// chat's content is, DENIED when it allows no reading, and the
 // messages are read and redacted under that reading. The chat's summary is
 // read first and the page after it, each a strongly consistent read of its
 // own (see Store.GetPinsPage), so the page is never older than the summary's
@@ -440,7 +441,7 @@ func (s *Server) GetPinnedMessages(ctx context.Context, req *chatpb.GetPinnedMes
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	standing, err := s.access.ListenerStandingWithChat(ctx, c, userID, req.GetViewMode())
+	standing, err := s.access.Reads().ListenerStandingWithChat(ctx, c, userID, req.GetViewMode())
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining chat standing")
 		return nil, status.Error(codes.Internal, "")

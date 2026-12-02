@@ -248,6 +248,11 @@ func (s *Server) BanUser(ctx context.Context, req *chatpb.BanUserRequest) (*chat
 		return nil, status.Error(codes.Internal, "")
 	}
 
+	// A banned user is never a member, so whatever the Reads view remembers
+	// of them is dropped, whether the ban removed them or found them gone
+	// (see Access.ForgetMember).
+	s.access.ForgetMember(c.ID, req.UserId)
+
 	if banned.Departed {
 		update := &chatpb.RosterUpdate{
 			Kind: &chatpb.RosterUpdate_MemberLeft_{MemberLeft: &chatpb.RosterUpdate_MemberLeft{

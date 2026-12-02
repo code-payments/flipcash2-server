@@ -16,6 +16,7 @@ import (
 	profilepb "github.com/code-payments/flipcash2-protobuf-api/generated/go/profile/v1"
 
 	"github.com/code-payments/flipcash2-server/model"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // Mention suggestions: a ranked pool of people a group member may want to
@@ -131,15 +132,15 @@ func (s *Server) mentionSuggestions(ctx context.Context, chatID *commonpb.ChatId
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		blocked, err = s.blocklist.GetBlocked(gctx, viewerID, candidateIDs)
+		blocked, err = s.blocklist.GetBlocked(ocp_metrics.NewGoroutineContext(gctx), viewerID, candidateIDs)
 		return err
 	})
 	g.Go(func() (err error) {
-		states, err = s.chats.GetViewerStatesForUsers(gctx, chatID, candidateIDs)
+		states, err = s.chats.GetViewerStatesForUsers(ocp_metrics.NewGoroutineContext(gctx), chatID, candidateIDs)
 		return err
 	})
 	g.Go(func() (err error) {
-		publicProfiles, err = s.profiles.GetLimitedPublicProfilesForRow(gctx, candidateIDs)
+		publicProfiles, err = s.profiles.GetLimitedPublicProfilesForRow(ocp_metrics.NewGoroutineContext(gctx), candidateIDs)
 		return err
 	})
 	if err := g.Wait(); err != nil {

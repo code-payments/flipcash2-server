@@ -15,6 +15,7 @@ import (
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 
 	"github.com/code-payments/flipcash2-server/badge"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // The badge store uses a single table, one item per user keyed by
@@ -87,7 +88,7 @@ func (s *store) IncrementBatch(ctx context.Context, userIDs []*commonpb.UserId, 
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			count, err := s.Increment(ctx, userID, delta)
+			count, err := s.Increment(ocp_metrics.NewGoroutineContext(ctx), userID, delta)
 
 			mu.Lock()
 			defer mu.Unlock()

@@ -25,6 +25,7 @@ import (
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/profile"
 	"github.com/code-payments/flipcash2-server/push"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 	ocp_data "github.com/code-payments/ocp-server/ocp/data"
 )
 
@@ -413,6 +414,7 @@ func (s *Sender) SendBatch(
 	// (no sender) has no pointer to advance, and neither does the team
 	// account, which reads nothing (see NewSender).
 	wg.Go(func() {
+		ctx := ocp_metrics.NewGoroutineContext(ctx)
 		for _, last := range lastMessagePerSender(msgs) {
 			if s.isTeamAccount(last.SenderID) {
 				continue
@@ -438,7 +440,7 @@ func (s *Sender) SendBatch(
 	// members comes back empty.
 	wg.Go(func() {
 		var err error
-		_, members, err = s.chats.AdvanceLastMessage(ctx, chatID, last.ID, last.Timestamp)
+		_, members, err = s.chats.AdvanceLastMessage(ocp_metrics.NewGoroutineContext(ctx), chatID, last.ID, last.Timestamp)
 		if err != nil && !errors.Is(err, chat.ErrChatNotFound) {
 			log.With(zap.Error(err)).Warn("Failure advancing chat last message")
 		}

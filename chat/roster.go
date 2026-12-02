@@ -20,6 +20,7 @@ import (
 	profilepb "github.com/code-payments/flipcash2-protobuf-api/generated/go/profile/v1"
 
 	"github.com/code-payments/flipcash2-server/model"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // The roster read: a chat's members, paged, most recently joined first (see
@@ -335,18 +336,18 @@ func (s *Server) hydrateRoster(ctx context.Context, c *Chat, members []GroupMemb
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		publicProfiles, err = s.profiles.GetLimitedPublicProfilesForRow(gctx, userIDs)
+		publicProfiles, err = s.profiles.GetLimitedPublicProfilesForRow(ocp_metrics.NewGoroutineContext(gctx), userIDs)
 		return err
 	})
 	if c.Type == chatpb.ChatType_CONTACT_DM {
 		g.Go(func() (err error) {
-			phoneNumbers, err = s.profiles.GetPhoneNumbers(gctx, userIDs)
+			phoneNumbers, err = s.profiles.GetPhoneNumbers(ocp_metrics.NewGoroutineContext(gctx), userIDs)
 			return err
 		})
 	}
 	if !IsGroupChatID(c.ID) {
 		g.Go(func() (err error) {
-			pointers, err = s.messaging.Pointers(gctx, []PointerRef{{ChatID: c.ID, Members: userIDs}})
+			pointers, err = s.messaging.Pointers(ocp_metrics.NewGoroutineContext(gctx), []PointerRef{{ChatID: c.ID, Members: userIDs}})
 			return err
 		})
 	}

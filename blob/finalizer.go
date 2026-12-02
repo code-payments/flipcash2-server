@@ -12,6 +12,7 @@ import (
 
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/moderation"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // errBytesNotUploaded is an internal sentinel: finalization was asked to run but
@@ -449,7 +450,7 @@ func (f *Finalizer) generateImageRenditions(ctx context.Context, parent *Blob, d
 	eg, egCtx := errgroup.WithContext(ctx)
 	for i, plan := range plans {
 		eg.Go(func() error {
-			child, err := f.generateImageRendition(egCtx, parent, meta, plan, pixels[i])
+			child, err := f.generateImageRendition(ocp_metrics.NewGoroutineContext(egCtx), parent, meta, plan, pixels[i])
 			if err != nil {
 				return err
 			}

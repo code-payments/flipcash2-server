@@ -14,11 +14,11 @@ import (
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 	eventpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/event/v1"
 
-	ocp_client "github.com/code-payments/ocp-server/grpc/client"
-
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/cluster"
 	"github.com/code-payments/flipcash2-server/rpc"
+	ocp_client "github.com/code-payments/ocp-server/grpc/client"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // streamUserEvents serves a stream for the signing user: every event
@@ -52,7 +52,7 @@ func (s *Server) streamUserEvents(ctx context.Context, log *zap.Logger, stream g
 	var openReset sync.WaitGroup
 	if resetsBadge {
 		openReset.Go(func() {
-			if err := s.badges.Reset(ctx, userID); err != nil {
+			if err := s.badges.Reset(ocp_metrics.NewGoroutineContext(ctx), userID); err != nil {
 				log.With(zap.Error(err)).Warn("Failed to reset badge count on stream open")
 			}
 		})

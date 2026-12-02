@@ -13,9 +13,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/code-payments/ocp-server/metrics"
-
 	"github.com/code-payments/flipcash2-server/moderation"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -93,7 +92,7 @@ func NewClient(apiKey string) moderation.Client {
 }
 
 func (c *client) ClassifyText(ctx context.Context, text string) (*moderation.Result, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyText")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyText")
 	defer tracer.End()
 
 	res, err := c.classifyText(ctx, text)
@@ -149,7 +148,7 @@ func (c *client) classifyText(ctx context.Context, text string) (*moderation.Res
 }
 
 func (c *client) ClassifyImage(ctx context.Context, data []byte) (*moderation.Result, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyImage")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "ClassifyImage")
 	defer tracer.End()
 
 	res, err := c.classifyImage(ctx, data)

@@ -20,6 +20,7 @@ import (
 	"github.com/code-payments/flipcash2-server/profile"
 	"github.com/code-payments/flipcash2-server/rpc"
 	ocp_client "github.com/code-payments/ocp-server/grpc/client"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // welcomeV4IdempotencyKey is the key SendWelcomeDmV4 sends under. Each version
@@ -97,7 +98,7 @@ func (w *DmWelcomer) OnFirstUsername(ctx context.Context, userID *commonpb.UserI
 	go func() {
 		defer cancel()
 
-		_, _, err := SendWelcomeDmV4(ctx, w.chats, w.sender, userID)
+		_, _, err := SendWelcomeDmV4(ocp_metrics.NewGoroutineContext(ctx), w.chats, w.sender, userID)
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrNoTeamAccount):
@@ -249,7 +250,7 @@ func (w *GroupWelcomer) OnFirstUsername(ctx context.Context, userID *commonpb.Us
 	go func() {
 		defer cancel()
 
-		_, _, err := SendWelcomeGroupV4(ctx, w.chats, w.accounts, w.sender, w.cfg, userID)
+		_, _, err := SendWelcomeGroupV4(ocp_metrics.NewGoroutineContext(ctx), w.chats, w.accounts, w.sender, w.cfg, userID)
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrLeftWelcomeGroup):

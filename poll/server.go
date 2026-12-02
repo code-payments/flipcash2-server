@@ -18,12 +18,12 @@ import (
 	moderationpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/moderation/v1"
 	pollpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/poll/v1"
 
-	ocp_data "github.com/code-payments/ocp-server/ocp/data"
-
 	"github.com/code-payments/flipcash2-server/auth"
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/moderation"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
+	ocp_data "github.com/code-payments/ocp-server/ocp/data"
 )
 
 // getPollsChatConcurrency bounds how many chats GetPolls checks the caller's
@@ -451,7 +451,7 @@ func (s *Server) GetPolls(ctx context.Context, req *pollpb.GetPollsRequest) (*po
 	eg.SetLimit(getPollsChatConcurrency)
 	for i, chatID := range chatIDs {
 		eg.Go(func() error {
-			canListen, err := s.access.CanListen(egCtx, chatID, userID)
+			canListen, err := s.access.CanListen(ocp_metrics.NewGoroutineContext(egCtx), chatID, userID)
 			listens[i] = canListen
 			return err
 		})

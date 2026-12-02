@@ -13,8 +13,8 @@ import (
 	lookupsv1 "github.com/twilio/twilio-go/rest/lookups/v1"
 	verifyv2 "github.com/twilio/twilio-go/rest/verify/v2"
 
-	"github.com/code-payments/ocp-server/metrics"
 	"github.com/code-payments/flipcash2-server/phone"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -78,7 +78,7 @@ func NewVerifier(accountSid, serviceSid, authToken string) phone.Verifier {
 
 // SendCode implements phone.Verifier.SendCode
 func (v *verifier) SendCode(ctx context.Context, phoneNumber string, appHash *string) (string, *phone.Metadata, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "SendCode")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "SendCode")
 	defer tracer.End()
 
 	err := v.checkValidPhoneNumber(phoneNumber)
@@ -114,7 +114,7 @@ func (v *verifier) SendCode(ctx context.Context, phoneNumber string, appHash *st
 
 // Check implements phone.Verifier.Check
 func (v *verifier) Check(ctx context.Context, phoneNumber, code string) error {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Check")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Check")
 	defer tracer.End()
 
 	if !phone.IsVerificationCode(code) {
@@ -154,7 +154,7 @@ func (v *verifier) Check(ctx context.Context, phoneNumber, code string) error {
 
 // Cancel implements phone.Verifier.Cancel
 func (v *verifier) Cancel(ctx context.Context, id string) error {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Cancel")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Cancel")
 	defer tracer.End()
 
 	_, err := v.client.VerifyV2.UpdateVerification(v.serviceSid, id, &verifyv2.UpdateVerificationParams{
@@ -172,7 +172,7 @@ func (v *verifier) Cancel(ctx context.Context, id string) error {
 
 // IsVerificationActive implements phone.Verifier.IsVerificationActive
 func (v *verifier) IsVerificationActive(ctx context.Context, id string) (bool, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "IsVerificationActive")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "IsVerificationActive")
 	defer tracer.End()
 
 	resp, err := v.client.VerifyV2.FetchVerification(v.serviceSid, id)
@@ -194,7 +194,7 @@ func (v *verifier) IsVerificationActive(ctx context.Context, id string) (bool, e
 
 // IsValidPhoneNumber implements phone.Verifier.IsValidPhoneNumber
 func (v *verifier) IsValidPhoneNumber(ctx context.Context, phoneNumber string) (bool, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "IsValidPhoneNumber")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "IsValidPhoneNumber")
 	defer tracer.End()
 
 	err := v.checkValidPhoneNumber(phoneNumber)

@@ -16,6 +16,7 @@ import (
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/profile"
 	"github.com/code-payments/flipcash2-server/push"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // The push fan-out for a new message walks the chat's members in pages and
@@ -438,7 +439,7 @@ func (p *messagePush) walkGroup(ctx context.Context) {
 			go func(users []*commonpb.UserId) {
 				defer wg.Done()
 				defer func() { <-p.sender.pushPageSlots }()
-				p.sendPage(ctx, p.push, users)
+				p.sendPage(ocp_metrics.NewGoroutineContext(ctx), p.push, users)
 			}(users)
 		}
 		if page.Next == nil {

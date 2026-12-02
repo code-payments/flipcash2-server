@@ -6,9 +6,8 @@ import (
 	"github.com/devsisters/go-applereceipt"
 	"github.com/devsisters/go-applereceipt/applepki"
 
-	"github.com/code-payments/ocp-server/metrics"
-
 	"github.com/code-payments/flipcash2-server/iap"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -27,7 +26,7 @@ func NewAppleVerifier(pkgName string) iap.Verifier {
 }
 
 func (m *AppleVerifier) VerifyReceipt(ctx context.Context, receipt, product string) (bool, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "VerifyReceipt")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "VerifyReceipt")
 	defer tracer.End()
 
 	res, err := func() (bool, error) {
@@ -58,7 +57,7 @@ func (m *AppleVerifier) VerifyReceipt(ctx context.Context, receipt, product stri
 }
 
 func (m *AppleVerifier) GetReceiptIdentifier(ctx context.Context, encodedReceipt string) ([]byte, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "GetReceiptIdentifier")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "GetReceiptIdentifier")
 	defer tracer.End()
 
 	res, err := func() ([]byte, error) {

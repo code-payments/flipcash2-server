@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"time"
 
 	"github.com/ReneKroon/ttlcache"
 	"github.com/mr-tron/base58"
@@ -13,6 +14,13 @@ import (
 	"github.com/code-payments/flipcash2-server/account"
 )
 
+// Cache wraps an account.Store, caching key bindings, positive registration
+// and the staff flag. Each entry is dropped once it has gone unread for
+// idleTTL, so the cache is bounded by the users active in that window rather
+// than by every user the process has seen; a dropped entry costs its next
+// read one store request, and is held again from it. A read extends an
+// entry's life, so an entry read at least once per idleTTL is held as long as
+// it would be without one.
 type Cache struct {
 	db                  account.Store
 	pubkeyToUserCache   *ttlcache.Cache
@@ -21,14 +29,25 @@ type Cache struct {
 	staffFlagCache      *ttlcache.Cache
 }
 
+// idleTTL is how long an entry is held after its last read (see Cache).
+const idleTTL = time.Hour
+
 func NewInCache(db account.Store) account.Store {
 	return &Cache{
 		db:                  db,
-		pubkeyToUserCache:   ttlcache.NewCache(),
-		userToPubkeysCache:  ttlcache.NewCache(),
-		registeredUserCache: ttlcache.NewCache(),
-		staffFlagCache:      ttlcache.NewCache(),
+		pubkeyToUserCache:   newIdleCache(),
+		userToPubkeysCache:  newIdleCache(),
+		registeredUserCache: newIdleCache(),
+		staffFlagCache:      newIdleCache(),
 	}
+}
+
+// newIdleCache returns a cache whose entries are dropped once unread for
+// idleTTL (see Cache).
+func newIdleCache() *ttlcache.Cache {
+	c := ttlcache.NewCache()
+	c.SetTTL(idleTTL)
+	return c
 }
 
 func (c *Cache) Bind(ctx context.Context, userID *commonpb.UserId, pubKey *commonpb.PublicKey) (*commonpb.UserId, error) {

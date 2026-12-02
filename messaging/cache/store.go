@@ -55,17 +55,26 @@ type Cache struct {
 }
 
 // pointerBoundTTL bounds how long an idle pointer bound is held. The pointer
-// cache has an entry per member per chat, unlike the per-chat message
-// watermark, so it is aged out rather than kept for the process lifetime; an
-// expired bound only costs the next no-op its write.
+// cache has an entry per member per chat, so it is aged out rather than kept
+// for the process lifetime; an expired bound only costs the next no-op its
+// write.
 const pointerBoundTTL = time.Hour
+
+// largestIdleTTL bounds how long an unread per-chat watermark is held. A
+// process sees every chat its users write to, so a watermark is dropped once
+// unread for this long rather than kept for the process lifetime; a dropped
+// watermark only costs the next existence check above it one store read,
+// which seeds it again.
+const largestIdleTTL = time.Hour
 
 func NewInCache(db messaging.Store) messaging.Store {
 	pointers := ttlcache.NewCache()
 	pointers.SetTTL(pointerBoundTTL)
+	largest := ttlcache.NewCache()
+	largest.SetTTL(largestIdleTTL)
 	return &Cache{
 		db:       db,
-		largest:  ttlcache.NewCache(),
+		largest:  largest,
 		pointers: pointers,
 	}
 }

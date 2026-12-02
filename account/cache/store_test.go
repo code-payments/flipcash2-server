@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/mr-tron/base58"
 	"github.com/stretchr/testify/require"
@@ -173,4 +174,77 @@ func requireUsers(t *testing.T, expected, actual []*commonpb.UserId) {
 	for i := range expected {
 		require.True(t, proto.Equal(expected[i], actual[i]))
 	}
+}
+
+// staffStore answers IsStaff from a flag the test sets and counts the reads.
+type staffStore struct {
+	account.Store
+	isStaff bool
+	reads   int
+}
+
+func (s *staffStore) IsStaff(context.Context, *commonpb.UserId) (bool, error) {
+	s.reads++
+	return s.isStaff, nil
+}
+
+func TestCache_IsStaff(t *testing.T) {
+	ctx := context.Background()
+
+	// newCache returns a cache over db with the given flag TTLs.
+	newCache := func(db account.Store, staff, notStaff time.Duration) *Cache {
+		c := NewInCache(db).(*Cache)
+		c.staffTTL, c.notStaffTTL = staff, notStaff
+		return c
+	}
+
+	t.Run("a revocation is seen once the short staff TTL is up", func(t *testing.T) {
+		db := &staffStore{isStaff: true}
+		c := newCache(db, 50*time.Millisecond, time.Hour)
+		user := model.MustGenerateUserID()
+
+		isStaff, err := c.IsStaff(ctx, user)
+		require.NoError(t, err)
+		require.True(t, isStaff)
+
+		// Revoked in the store: the held true stands until its TTL is up, and
+		// reads within it do not extend it.
+		db.isStaff = false
+		isStaff, err = c.IsStaff(ctx, user)
+		require.NoError(t, err)
+		require.True(t, isStaff)
+		require.Equal(t, 1, db.reads)
+
+		require.Eventually(t, func() bool {
+			isStaff, err := c.IsStaff(ctx, user)
+			return err == nil && !isStaff
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a grant is seen once the long not-staff TTL is up", func(t *testing.T) {
+		db := &staffStore{isStaff: false}
+		c := newCache(db, time.Hour, 50*time.Millisecond)
+		user := model.MustGenerateUserID()
+
+		isStaff, err := c.IsStaff(ctx, user)
+		require.NoError(t, err)
+		require.False(t, isStaff)
+
+		db.isStaff = true
+		isStaff, err = c.IsStaff(ctx, user)
+		require.NoError(t, err)
+		require.False(t, isStaff)
+		require.Equal(t, 1, db.reads)
+
+		require.Eventually(t, func() bool {
+			isStaff, err := c.IsStaff(ctx, user)
+			return err == nil && isStaff
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("production holds a true briefly and a false long", func(t *testing.T) {
+		c := NewInCache(&staffStore{}).(*Cache)
+		require.Equal(t, 5*time.Minute, c.staffTTL)
+		require.Equal(t, time.Hour, c.notStaffTTL)
+	})
 }

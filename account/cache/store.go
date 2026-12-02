@@ -15,30 +15,59 @@ import (
 )
 
 // Cache wraps an account.Store, caching key bindings, positive registration
-// and the staff flag. Each entry is dropped once it has gone unread for
-// idleTTL, so the cache is bounded by the users active in that window rather
+// and the staff flag. Key bindings and registration never change once held,
+// so each of those entries is dropped only once it has gone unread for
+// idleTTL, which bounds the cache by the users active in that window rather
 // than by every user the process has seen; a dropped entry costs its next
-// read one store request, and is held again from it. A read extends an
-// entry's life, so an entry read at least once per idleTTL is held as long as
-// it would be without one.
+// read one store request, and is held again from it. A read extends their
+// life, so an entry read at least once per idleTTL is held as long as it
+// would be without one.
+//
+// The staff flag is different: it is granted and revoked in the store, by
+// operators, and no write here can tell this cache. So it is held for a fixed
+// time from the read that fetched it, however often it is read since, and
+// then read again (see IsStaff).
 type Cache struct {
 	db                  account.Store
 	pubkeyToUserCache   *ttlcache.Cache
 	userToPubkeysCache  *ttlcache.Cache
 	registeredUserCache *ttlcache.Cache
 	staffFlagCache      *ttlcache.Cache
+
+	// staffTTL and notStaffTTL are how long a held staff flag stands (see
+	// IsStaff); fields only so tests can shorten them.
+	staffTTL    time.Duration
+	notStaffTTL time.Duration
 }
 
-// idleTTL is how long an entry is held after its last read (see Cache).
+// idleTTL is how long a key binding or registration entry is held after its
+// last read (see Cache).
 const idleTTL = time.Hour
 
+// staffTTL is how long a user found to be staff is held as staff. It bounds
+// how long a revoked staff user keeps staff privileges on this process, so it
+// is short: revoking is the change that must take effect.
+const staffTTL = 5 * time.Minute
+
+// notStaffTTL is how long a user found not to be staff is held as not staff.
+// It bounds how long a newly granted staff user waits for staff privileges on
+// this process, which is only an inconvenience, while nearly every user is
+// not staff, so it is long to keep their reads off the store.
+const notStaffTTL = time.Hour
+
 func NewInCache(db account.Store) account.Store {
+	staffFlagCache := ttlcache.NewCache()
+	// A flag stands for its TTL from the read that fetched it, or a staff user
+	// who keeps using the app would hold a revoked flag forever.
+	staffFlagCache.SkipTtlExtensionOnHit(true)
 	return &Cache{
 		db:                  db,
 		pubkeyToUserCache:   newIdleCache(),
 		userToPubkeysCache:  newIdleCache(),
 		registeredUserCache: newIdleCache(),
-		staffFlagCache:      newIdleCache(),
+		staffFlagCache:      staffFlagCache,
+		staffTTL:            staffTTL,
+		notStaffTTL:         notStaffTTL,
 	}
 }
 
@@ -160,12 +189,20 @@ func (c *Cache) IsAuthorized(ctx context.Context, userID *commonpb.UserId, pubKe
 	return bytes.Equal(linkedUserID.Value, userID.Value), nil
 }
 
+// IsStaff holds the flag it reads for a fixed time from that read: a true for
+// staffTTL, so a revocation takes effect within minutes, and a false for
+// notStaffTTL, so a grant takes effect within the hour (see Cache). Errors
+// are not held.
 func (c *Cache) IsStaff(ctx context.Context, userID *commonpb.UserId) (bool, error) {
 	cached, ok := c.staffFlagCache.Get(string(userID.Value))
 	if !ok {
 		isStaff, err := c.db.IsStaff(ctx, userID)
 		if err == nil {
-			c.staffFlagCache.Set(string(userID.Value), isStaff)
+			ttl := c.notStaffTTL
+			if isStaff {
+				ttl = c.staffTTL
+			}
+			c.staffFlagCache.SetWithTTL(string(userID.Value), isStaff, ttl)
 		}
 		return isStaff, err
 	}

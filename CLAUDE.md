@@ -120,3 +120,9 @@ Two phases: `auth.Authenticator` verifies the Ed25519 signature (the request's `
 - Logging: `go.uber.org/zap`, loggers passed to constructors.
 - Goroutines: one started with a context that may carry a trace (any RPC or stream, OCP integration callback or traced worker tick, and anything they call) uses `ocp_metrics.NewGoroutineContext(ctx)`, once per goroutine, and only that context. ocp-server's `metrics` is always imported as `ocp_metrics`, in the last import block with the other OCP and flipcash2-server imports. New Relic keeps one span stack per transaction reference, so goroutines sharing one silently drop each other's spans.
 - Prisma optional fields are pointers (`*string`, `*int`).
+
+## Commits and PR titles
+
+- Commit subjects and PR titles use conventional commits: `type(scope): summary`, with the summary in the imperative and starting lowercase. Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `ci`, `build`. The scope is optional and names the area, e.g. `feat(chat): implement the BatchAdvancePointer RPC`. Mark a breaking change with `!` after the type or scope.
+- PRs are squash-merged, and GitHub appends `(#N)`. A PR with a single commit lands with that commit's subject; a PR with several lands with the PR title, which then summarizes the whole change. So every commit subject follows the format, not only the PR title.
+- History before December 2026 uses plain imperative titles (`Implement the BatchAdvancePointer RPC (#356)`). Leave it as it is.

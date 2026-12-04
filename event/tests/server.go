@@ -1409,13 +1409,19 @@ func (c *clientTestEnv) waitUntilStreamTerminationOrTimeout(t *testing.T, userID
 			pingCount += 1
 
 			if keepStreamAlive {
-				require.NoError(t, streamer.stream.Send(&eventpb.StreamEventsRequest{
+				err = streamer.stream.Send(&eventpb.StreamEventsRequest{
 					Type: &eventpb.StreamEventsRequest_Pong{
 						Pong: &eventpb.ClientPong{
 							Timestamp: timestamppb.Now(),
 						},
 					},
-				}))
+				})
+				// io.EOF means the server already ended the stream; its
+				// status is only available from the next Recv, which the
+				// loop checks for Aborted.
+				if err != io.EOF {
+					require.NoError(t, err)
+				}
 			}
 
 			if time.Since(start) > timeout {

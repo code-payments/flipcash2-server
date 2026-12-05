@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -1075,21 +1076,34 @@ func (e *serverEnv) mustLeaveChat(keys model.KeyPair, chatID *commonpb.ChatId) *
 }
 
 // rosterUpdatesOnChatTopic returns every RosterUpdate published on chatID's
-// topic, paired with the users each publish excluded, in publish order.
+// topic, paired with the users each publish excluded, in roster version order.
+// The bus delivers in no particular order, and clients apply roster updates by
+// version, so tests read them that way too.
 func (e *serverEnv) rosterUpdatesOnChatTopic(chatID *commonpb.ChatId) (updates []*chatpb.RosterUpdate, excludes [][]*commonpb.UserId) {
+	type withExcludes struct {
+		update   *chatpb.RosterUpdate
+		excludes []*commonpb.UserId
+	}
+	var all []withExcludes
 	for _, ev := range e.chatObserver.GetEvents(func(k *commonpb.ChatId) bool { return bytes.Equal(k.Value, chatID.Value) }) {
 		require.Equal(e.t, chatID.Value, ev.Event.ChatId.Value)
 		require.Equal(e.t, chatID.Value, ev.Event.Event.GetChatUpdate().GetChat().GetValue())
 		for _, u := range ev.Event.Event.GetChatUpdate().GetRosterUpdates().GetRosterUpdates() {
-			updates = append(updates, u)
-			excludes = append(excludes, ev.Event.ExcludeUserIds)
+			all = append(all, withExcludes{update: u, excludes: ev.Event.ExcludeUserIds})
 		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		return all[i].update.GetRosterSummary().GetVersion() < all[j].update.GetRosterSummary().GetVersion()
+	})
+	for _, u := range all {
+		updates = append(updates, u.update)
+		excludes = append(excludes, u.excludes)
 	}
 	return updates, excludes
 }
 
 // rosterUpdatesOnUserTopic returns every RosterUpdate for chatID published on
-// userID's topic, in publish order.
+// userID's topic, in roster version order (see rosterUpdatesOnChatTopic).
 func (e *serverEnv) rosterUpdatesOnUserTopic(userID *commonpb.UserId, chatID *commonpb.ChatId) []*chatpb.RosterUpdate {
 	var updates []*chatpb.RosterUpdate
 	for _, ev := range e.userObserver.GetEvents(func(k *commonpb.UserId) bool { return bytes.Equal(k.Value, userID.Value) }) {
@@ -1099,6 +1113,9 @@ func (e *serverEnv) rosterUpdatesOnUserTopic(userID *commonpb.UserId, chatID *co
 		}
 		updates = append(updates, update.GetRosterUpdates().GetRosterUpdates()...)
 	}
+	sort.SliceStable(updates, func(i, j int) bool {
+		return updates[i].GetRosterSummary().GetVersion() < updates[j].GetRosterSummary().GetVersion()
+	})
 	return updates
 }
 
@@ -3567,7 +3584,7 @@ func testServer_LeaveChat_ThenRejoin(t *testing.T, s chat.Store) {
 	require.NoError(t, protoutil.ProtoEqualError(&chatpb.RosterSummary{MemberCount: 2, Version: 2}, resp.Chat.GetRosterSummary()))
 	require.Len(t, e.getChat(e.keys, chatID).Metadata.Members, 1)
 
-	// Two transitions, two announcements on each topic, in order: named on
+	// Two transitions, two announcements on each topic, by version: named on
 	// the user's own, anonymous on the chat's.
 	e.waitForRosterUpdates(e.userID, chatID, 2)
 	toMembers, _ := e.rosterUpdatesOnChatTopic(chatID)
@@ -3579,7 +3596,9 @@ func testServer_LeaveChat_ThenRejoin(t *testing.T, s chat.Store) {
 	toSelf := e.rosterUpdatesOnUserTopic(e.userID, chatID)
 	require.Len(t, toSelf, 2)
 	require.NotNil(t, toSelf[0].GetMemberLeft())
+	require.Equal(t, uint64(1), toSelf[0].GetRosterSummary().GetVersion())
 	require.NotNil(t, toSelf[1].GetMemberJoined())
+	require.Equal(t, uint64(2), toSelf[1].GetRosterSummary().GetVersion())
 }
 
 // fakeModerator is a canned moderation.Client for server tests. Only the two
@@ -4912,7 +4931,7 @@ func dmViewerState(version uint64, mute *chatpb.MuteState) *chatpb.ViewerState {
 var dmMemberViewerState = dmViewerState(0, nil)
 
 // viewerStateUpdatesOnUserTopic returns every ViewerStateChanged for chatID
-// published on userID's topic, in publish order.
+// published on userID's topic, in viewer state version order.
 func (e *serverEnv) viewerStateUpdatesOnUserTopic(userID *commonpb.UserId, chatID *commonpb.ChatId) []*chatpb.ViewerState {
 	var states []*chatpb.ViewerState
 	for _, ev := range e.userObserver.GetEvents(func(k *commonpb.UserId) bool { return bytes.Equal(k.Value, userID.Value) }) {
@@ -4926,6 +4945,9 @@ func (e *serverEnv) viewerStateUpdatesOnUserTopic(userID *commonpb.UserId, chatI
 			}
 		}
 	}
+	// The bus delivers in no particular order, and clients apply a viewer
+	// state by version, so tests read them that way too.
+	sort.SliceStable(states, func(i, j int) bool { return states[i].GetVersion() < states[j].GetVersion() })
 	return states
 }
 

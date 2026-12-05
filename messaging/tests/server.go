@@ -1228,9 +1228,12 @@ func testServer_SendMessage_Idempotent(t *testing.T, badges badge.Store, blockli
 	require.Equal(t, first.Message.MessageId.Value+1, next.Message.MessageId.Value)
 
 	// The retried send must not re-run side effects (most importantly pushes, which
-	// ride the same broadcast). Wait for the follow-up message to reach userB, then
-	// check the first message was broadcast to them exactly once.
+	// ride the same broadcast). The bus delivers in no particular order, so wait
+	// for both messages to reach userB, give it a moment more for a duplicate to
+	// land, then check the first message was broadcast to them exactly once.
+	e.waitForNewMessage(e.userB, first.Message.MessageId.Value)
 	e.waitForNewMessage(e.userB, next.Message.MessageId.Value)
+	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, 1, e.countNewMessages(e.userB, first.Message.MessageId.Value))
 }
 

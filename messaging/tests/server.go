@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1227,9 +1228,12 @@ func testServer_SendMessage_Idempotent(t *testing.T, badges badge.Store, blockli
 	require.Equal(t, first.Message.MessageId.Value+1, next.Message.MessageId.Value)
 
 	// The retried send must not re-run side effects (most importantly pushes, which
-	// ride the same broadcast). Wait for the follow-up message to reach userB, then
-	// check the first message was broadcast to them exactly once.
+	// ride the same broadcast). The bus delivers in no particular order, so wait
+	// for both messages to reach userB, give it a moment more for a duplicate to
+	// land, then check the first message was broadcast to them exactly once.
+	e.waitForNewMessage(e.userB, first.Message.MessageId.Value)
 	e.waitForNewMessage(e.userB, next.Message.MessageId.Value)
+	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, 1, e.countNewMessages(e.userB, first.Message.MessageId.Value))
 }
 
@@ -7274,8 +7278,10 @@ func testServer_Reactions_Boost(t *testing.T, badges badge.Store, blocklists blo
 	require.True(t, credited)
 
 	// Both members see each boost once on the stream, with the totals after
-	// it: the emoji's and the actor's.
+	// it: the emoji's and the actor's. The two publishes race on the bus, so
+	// wait for both and read them by version, as a client applies them.
 	for _, recipient := range []*commonpb.UserId{e.userA, e.userB} {
+		e.waitForReactionUpdate(recipient, messagingpb.ReactionUpdate_BOOSTED, msgID.Value, fire, e.userB)
 		e.waitForReactionUpdate(recipient, messagingpb.ReactionUpdate_BOOSTED, msgID.Value, fire, e.userA)
 		var boosts []*messagingpb.ReactionUpdate
 		for _, u := range e.chatUpdatesFor(recipient) {
@@ -7289,6 +7295,7 @@ func testServer_Reactions_Boost(t *testing.T, badges badge.Store, blocklists blo
 			}
 		}
 		require.Len(t, boosts, 2)
+		slices.SortStableFunc(boosts, func(a, b *messagingpb.ReactionUpdate) int { return cmp.Compare(a.Version, b.Version) })
 		require.Equal(t, e.userB.Value, boosts[0].Actor.Value)
 		require.EqualValues(t, 2, boosts[0].Count, "B's boost added B's reaction")
 		require.InDelta(t, 5.0, boosts[0].BoostUsd, 1e-9)

@@ -1181,8 +1181,18 @@ func testParallelDrain(t *testing.T, s cluster.Store) {
 		const keyCount = 200
 		const releaseDelay = 10 * time.Millisecond
 
+		// Liveness far above any store stall: this test is about drain
+		// parallelism, not liveness. Under the fast config a heartbeat stall
+		// of 400ms during the acquire loop (a busy store, a JVM pause) makes
+		// Do refuse with SelfHealthy false, and a session-gap purge would
+		// shed the owned set before the drain.
+		mCfg := fastMembershipConfig()
+		mCfg.LivenessWindow = time.Minute
+		mCfg.SelfUnhealthyAfter = time.Minute
+		mCfg.SessionGapThreshold = time.Minute
+
 		slow := &slowReleaseStore{Store: s, delay: releaseDelay}
-		a := startNode(t, slow, "instance-a", fastMembershipConfig(), fastOwnershipConfig())
+		a := startNode(t, slow, "instance-a", mCfg, fastOwnershipConfig())
 		waitForLiveMembers(t, a, 1)
 
 		for i := range keyCount {

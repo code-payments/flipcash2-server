@@ -5477,6 +5477,9 @@ func testServer_StartChat_WithDescriptionAndCover(t *testing.T, s chat.Store) {
 	require.Equal(t, cover.Value, stored.CoverPictureBlobID.GetValue())
 
 	// The creation's announcement carries them too.
+	e.userObserver.WaitFor(t, func([]*event.KeyAndEvent[*commonpb.UserId, *eventpb.Event]) bool {
+		return len(e.rosterUpdatesOnUserTopic(e.userID, md.ChatId)) >= 1
+	})
 	updates := e.rosterUpdatesOnUserTopic(e.userID, md.ChatId)
 	require.Len(t, updates, 1)
 	announced := updates[0].GetMemberJoined().GetMetadata()

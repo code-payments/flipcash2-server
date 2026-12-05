@@ -410,6 +410,11 @@ func testSuspicionTakeover(t *testing.T, s cluster.Store) {
 		// final beat (as production.go does): a beat observed after the report
 		// invalidates it (by design), which would silently push this test onto
 		// the one-minute liveness-window path and past the Eventually budget.
+		// final may not be final, though: Stop cancels A's in-flight beat on
+		// the client, but the store can still apply it after this read. So
+		// every try below files the report again, as every failed forward
+		// does in production: a late beat then costs one suspicion window,
+		// not the test.
 		final, ok := memberCounter(t, s, "instance-a")
 		require.True(t, ok)
 		require.Eventually(t, func() bool {
@@ -424,6 +429,7 @@ func testSuspicionTakeover(t *testing.T, s cluster.Store) {
 		b.ownership.NoteUnreachable("instance-a")
 
 		require.Eventually(t, func() bool {
+			b.ownership.NoteUnreachable("instance-a")
 			var claim *cluster.Claim
 			err := b.ownership.Do(ctx, testNamespace, key, func(_ context.Context, c *cluster.Claim) error {
 				claim = c

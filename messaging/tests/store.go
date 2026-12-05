@@ -2943,9 +2943,26 @@ func recordedPointerKeysOf(pointers []*messagingpb.Pointer) []string {
 	return out
 }
 
-// at returns a deterministic timestamp offset by the given number of seconds
-// from a fixed epoch, in UTC.
+// atBase is the run's start time, read once per process and truncated to the
+// second, so every at(n) in a run is the same instant.
+var atBase = time.Now().UTC().Truncate(time.Second)
+
+// at returns a timestamp offset by the given number of seconds from the run's
+// start, in UTC. The base is near now, not a fixed date: the DynamoDB store
+// sets each idempotency marker to expire relative to its message's timestamp,
+// and DynamoDB Local reaps expired items within seconds, so a base in the past
+// lets a marker vanish mid-test and a replayed send create a second message.
 func at(seconds int64) time.Time {
+	return atBase.Add(time.Duration(seconds) * time.Second)
+}
+
+// fixedAt returns a deterministic timestamp offset by the given number of
+// seconds from a fixed epoch in November 2023, in UTC. The server tests use it
+// where a time must be in the past: a chat seeded with fixedAt(1) as its last
+// activity is always older than a message the Sender stamps with the server's
+// clock, which at(1) is not during a run's first second. None of them replays
+// a send, so no idempotency marker of theirs has to outlive its expiry.
+func fixedAt(seconds int64) time.Time {
 	return time.Unix(1_700_000_000+seconds, 0).UTC()
 }
 

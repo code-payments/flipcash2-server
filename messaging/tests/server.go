@@ -294,7 +294,7 @@ func newServerEnvWithTeam(t *testing.T, badges badge.Store, blocklists blocklist
 		ID:           env.chatID,
 		Type:         chatpb.ChatType_CONTACT_DM,
 		Members:      []*commonpb.UserId{env.userA, env.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	blobStore := blob_memory.NewInMemory()
@@ -332,7 +332,7 @@ func (e *serverEnv) useOpenGroup(chats chat.Store) {
 		ID:           e.chatID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 }
 
@@ -1424,7 +1424,7 @@ func testServer_SendReply(t *testing.T, badges badge.Store, blocklists blocklist
 	require.Equal(t, messagingpb.SendMessageResponse_DENIED, missingResp.Result)
 
 	// Replying to a non-replyable (system) message is denied.
-	systemMsg, _, err := messages.PutMessage(e.ctx, e.chatID, nil, systemContent("joined"), at(100), generateClientID(), false)
+	systemMsg, _, err := messages.PutMessage(e.ctx, e.chatID, nil, systemContent("joined"), fixedAt(100), generateClientID(), false)
 	require.NoError(t, err)
 	systemReplyResp, err := e.sendContent(e.keysB, replyContent(systemMsg.ID.Value, "to a system message"), generateClientID())
 	require.NoError(t, err)
@@ -1488,7 +1488,7 @@ func testServer_WidgetContent(t *testing.T, badges badge.Store, blocklists block
 	require.Equal(t, messagingpb.EditMessageResponse_DENIED, editToWidget.Result)
 
 	// The server sends one, as the team's welcome does.
-	widget, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, widgetContent("alice_1"), at(100), generateClientID(), false)
+	widget, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, widgetContent("alice_1"), fixedAt(100), generateClientID(), false)
 	require.NoError(t, err)
 
 	reply, err := e.sendContent(e.keysB, replyContent(widget.ID.Value, "thanks"), generateClientID())
@@ -1526,7 +1526,7 @@ func testServer_EncryptedContent(t *testing.T, badges badge.Store, blocklists bl
 		ID:           chatID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	sent, err := e.sendContentToChat(e.keysA, chatID, encryptedContent(1), generateClientID())
@@ -1665,7 +1665,7 @@ func testServer_EncryptedContent_NotInGroups(t *testing.T, badges badge.Store, b
 		ID:           groupID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	resp, err := e.sendContentToChat(e.keysA, groupID, encryptedContent(1), generateClientID())
@@ -1759,7 +1759,7 @@ func testServer_SendMessage_PublishedBeforeBookkeeping(t *testing.T, badges badg
 		ID:           groupID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	for _, tc := range []struct {
@@ -1959,7 +1959,7 @@ func testServer_SendBatch_SideEffects(t *testing.T, badges badge.Store, blocklis
 		ID:           dmID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	outgoing := []messaging.OutgoingMessage{
@@ -2113,7 +2113,7 @@ func testServer_SendBatch_Group(t *testing.T, badges badge.Store, blocklists blo
 		ID:           groupID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	sent, err := e.sender.SendBatch(e.ctx, groupID, []messaging.OutgoingMessage{
@@ -2160,7 +2160,7 @@ func testServer_SendBatch_RecordsGroupSenders(t *testing.T, badges badge.Store, 
 		ID:           groupID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	senders, err := chats.GetRecentSenders(e.ctx, groupID, 0)
@@ -2212,7 +2212,7 @@ func testServer_SendUserJoined(t *testing.T, badges badge.Store, blocklists bloc
 		ID:           groupID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	groupEvents := func() []*event.KeyAndEvent[*commonpb.ChatId, *eventpb.ChatEvent] {
 		return e.chatObserver.GetEvents(func(id *commonpb.ChatId) bool { return bytes.Equal(id.Value, groupID.Value) })
@@ -2326,7 +2326,7 @@ func testServer_SendMessage_TeamAccount(t *testing.T, badges badge.Store, blockl
 		ID:           dmID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, team},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	// feedEntry is the DM as the member's own DM feed lists it.
@@ -2394,7 +2394,7 @@ func testServer_TeamAccount_Refused(t *testing.T, badges badge.Store, blocklists
 			ID:           dmID,
 			Type:         chatType,
 			Members:      []*commonpb.UserId{e.userA, team},
-			LastActivity: at(1),
+			LastActivity: fixedAt(1),
 		}))
 		own, err := e.sender.Send(e.ctx, dmID, e.userA, textContent("hello"), generateClientID(), true)
 		require.NoError(t, err)
@@ -2456,7 +2456,7 @@ func testServer_GetCashMessageReturnStatus(t *testing.T, badges badge.Store, blo
 		ID:           dmChatID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	returnIntentID := generateReturnIntentID()
@@ -2508,7 +2508,7 @@ func testServer_GetCashMessageReturnStatus(t *testing.T, badges badge.Store, blo
 
 	// A deleted offer's tombstone offers nothing, though the store keeps its
 	// state.
-	_, err = messages.DeleteMessage(e.ctx, dmChatID, offered.MessageId, e.userA, at(2), offered.EventSequence)
+	_, err = messages.DeleteMessage(e.ctx, dmChatID, offered.MessageId, e.userA, fixedAt(2), offered.EventSequence)
 	require.NoError(t, err)
 	_, state, err := messages.GetCashMessageReturn(e.ctx, dmChatID, offered.MessageId)
 	require.NoError(t, err)
@@ -2611,7 +2611,7 @@ func testServer_EditMessage(t *testing.T, badges badge.Store, blocklists blockli
 
 	// A non-editable message the caller authored (seeded directly as a system
 	// message, which SendMessage won't accept) is rejected with CANNOT_EDIT.
-	sysMsg, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, systemContent("system"), at(50), generateClientID(), false)
+	sysMsg, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, systemContent("system"), fixedAt(50), generateClientID(), false)
 	require.NoError(t, err)
 	cannot, err := e.editMessage(e.keysA, sysMsg.ID, textContent("edited"), sysMsg.EventSequence)
 	require.NoError(t, err)
@@ -2686,7 +2686,7 @@ func testServer_DeleteMessage(t *testing.T, badges badge.Store, blocklists block
 
 	// A non-deletable message the caller authored (seeded directly as a system
 	// message, which SendMessage won't accept) is rejected with CANNOT_DELETE.
-	sysMsg, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, systemContent("system"), at(50), generateClientID(), false)
+	sysMsg, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, systemContent("system"), fixedAt(50), generateClientID(), false)
 	require.NoError(t, err)
 	cannot, err := e.deleteMessage(e.keysA, sysMsg.ID, sysMsg.EventSequence)
 	require.NoError(t, err)
@@ -2890,7 +2890,7 @@ func testServer_GetDelta_ResetRequired(t *testing.T, badges badge.Store, blockli
 	// broadcast overhead.
 	const seeded = 1001
 	for i := 0; i < seeded; i++ {
-		_, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, textContent("m"), at(int64(i+1)), generateClientID(), true)
+		_, _, err := messages.PutMessage(e.ctx, e.chatID, e.userA, textContent("m"), fixedAt(int64(i+1)), generateClientID(), true)
 		require.NoError(t, err)
 	}
 
@@ -2921,7 +2921,7 @@ func testServer_GetDelta_Batches(t *testing.T, badges badge.Store, blocklists bl
 		for b := 0; b < n; b++ {
 			inputs := make([]messaging.MessageInput, messaging.MaxMessagesPerPut)
 			for i := range inputs {
-				inputs[i] = messaging.MessageInput{SenderID: e.userA, Content: textContent("m"), Timestamp: at(int64(b*100 + i + 1)), ClientMessageID: generateClientID(), CountsTowardUnread: true}
+				inputs[i] = messaging.MessageInput{SenderID: e.userA, Content: textContent("m"), Timestamp: fixedAt(int64(b*100 + i + 1)), ClientMessageID: generateClientID(), CountsTowardUnread: true}
 			}
 			_, _, err := messages.PutMessages(e.ctx, e.chatID, inputs)
 			require.NoError(t, err)
@@ -3064,7 +3064,7 @@ func testServer_AdvancePointer_GroupNotBroadcast(t *testing.T, badges badge.Stor
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
 		Title:        "Pointers",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	sent, err := e.sendContentToChat(e.keysA, groupID, textContent("read me"), generateClientID())
@@ -3121,7 +3121,7 @@ func testServer_BatchAdvancePointer(t *testing.T, badges badge.Store, blocklists
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
 		Title:        "Pointers",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	// A group userB is not in.
 	otherGroupID := chat.MustGenerateGroupChatID()
@@ -3130,7 +3130,7 @@ func testServer_BatchAdvancePointer(t *testing.T, badges badge.Store, blocklists
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, userC},
 		Title:        "Not userB's",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	m1, err := e.sendEncrypted(e.keysA, generateClientID())
@@ -3290,7 +3290,7 @@ func testServer_AdvancePointer_UnreadSeq(t *testing.T, badges badge.Store, block
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
 		Title:        "Unread",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	putUncounted(groupID)
 	groupSent, err := e.sendContentToChat(e.keysA, groupID, textContent("read me"), generateClientID())
@@ -3655,7 +3655,7 @@ func testServer_Reactions_Errors(t *testing.T, badges badge.Store, blocklists bl
 	require.Nil(t, noop.Reaction)
 
 	// A non-reactable (system) message is rejected with CANNOT_REACT.
-	systemMsg, _, err := messages.PutMessage(e.ctx, e.chatID, nil, systemContent("joined"), at(100), generateClientID(), false)
+	systemMsg, _, err := messages.PutMessage(e.ctx, e.chatID, nil, systemContent("joined"), fixedAt(100), generateClientID(), false)
 	require.NoError(t, err)
 	cannot, err := e.addReaction(e.keysB, systemMsg.ID, emoji)
 	require.NoError(t, err)
@@ -3668,7 +3668,7 @@ func testServer_Reactions_Errors(t *testing.T, badges badge.Store, blocklists bl
 	capped, err := e.sendEncrypted(e.keysA, generateClientID())
 	require.NoError(t, err)
 	for i := 0; i < messaging.MaxReactionTypesPerMessage; i++ {
-		_, _, tooMany, err := messages.AddReaction(e.ctx, e.chatID, capped.Message.MessageId, e.userA, fmt.Sprintf("e-%d", i), at(int64(i+1)))
+		_, _, tooMany, err := messages.AddReaction(e.ctx, e.chatID, capped.Message.MessageId, e.userA, fmt.Sprintf("e-%d", i), fixedAt(int64(i+1)))
 		require.NoError(t, err)
 		require.False(t, tooMany)
 	}
@@ -3796,7 +3796,7 @@ func testServer_NonMember_Group_Reads(t *testing.T, badges badge.Store, blocklis
 		Members:                []*commonpb.UserId{e.userA},
 		Title:                  "Whales",
 		MinimumListenerBalance: &chat.MinimumBalance{Currency: "usd", NativeAmount: requirement},
-		LastActivity:           at(1),
+		LastActivity:           fixedAt(1),
 	}))
 	sent, err := e.sendContentToChat(e.keysA, groupID, textContent("whales only"), generateClientID())
 	require.NoError(t, err)
@@ -3958,7 +3958,7 @@ func testServer_NonMember_Group_Reads(t *testing.T, badges badge.Store, blocklis
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA},
 		Title:        "Legacy",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	openSent, err := e.sendContentToChat(e.keysA, openID, textContent("open to all"), generateClientID())
 	require.NoError(t, err)
@@ -4044,7 +4044,7 @@ func testServer_ViewMode(t *testing.T, badges badge.Store, blocklists blocklist.
 		Members:                []*commonpb.UserId{e.userA},
 		Title:                  "Whales",
 		MinimumListenerBalance: &chat.MinimumBalance{Currency: "usd", NativeAmount: requirement},
-		LastActivity:           at(1),
+		LastActivity:           fixedAt(1),
 	}))
 	const secret = "meet at the old bank at six, bring the cash"
 	textSent, err := e.sendContentToChat(e.keysA, groupID, textContent(secret), generateClientID())
@@ -4232,7 +4232,7 @@ func testServer_ViewMode(t *testing.T, badges badge.Store, blocklists blocklist.
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA},
 		Title:        "Legacy",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	openSent, err := e.sendContentToChat(e.keysA, openID, textContent("open to all"), generateClientID())
 	require.NoError(t, err)
@@ -4302,7 +4302,7 @@ func testServer_StaffOnlyGroup_Rules(t *testing.T, badges badge.Store, blocklist
 		Members:      []*commonpb.UserId{e.userA, e.userB},
 		Title:        "Staff",
 		IsStaffOnly:  true,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	// The staff member participates freely.
@@ -4418,7 +4418,7 @@ func testServer_PollWidget(t *testing.T, badges badge.Store, blocklists blocklis
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
 		CreatorID:    e.userA,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	unsent := e.putPoll(groupID, e.userA, false, time.Now().Add(time.Hour))
@@ -4575,7 +4575,7 @@ func testServer_PaymentRequestWidget(t *testing.T, badges badge.Store, blocklist
 			Type:         chatpb.ChatType_GROUP,
 			Members:      []*commonpb.UserId{e.userA, e.userB},
 			CreatorID:    e.userA,
-			LastActivity: at(1),
+			LastActivity: fixedAt(1),
 		}))
 	}
 
@@ -4762,7 +4762,7 @@ func (e *serverEnv) putPrivateGroup(chats chat.Store, others ...*commonpb.UserId
 		Title:        "Private",
 		IsPrivate:    true,
 		CreatorID:    e.userA,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	return groupID
 }
@@ -4799,7 +4799,7 @@ func testServer_OpenVersusPrivate_NonMember(t *testing.T, badges badge.Store, bl
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA},
 		Title:        "Open",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	openSent, err := e.sendContentToChat(e.keysA, openID, textContent("open to all"), generateClientID())
 	require.NoError(t, err)
@@ -4822,7 +4822,7 @@ func testServer_OpenVersusPrivate_NonMember(t *testing.T, badges badge.Store, bl
 		IsStaffOnly:  true,
 		IsPrivate:    true,
 		CreatorID:    e.userA,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	e.storeChatKey(chats, ruledID, e.userA)
 	ruledSent, err := e.sendContentToChat(e.keysA, ruledID, chatKeyEncryptedContent(1), generateClientID())
@@ -4985,7 +4985,7 @@ func (e *serverEnv) putTeamPrivateGroup(chats chat.Store, creator *commonpb.User
 		Title:        "Welcome",
 		IsPrivate:    true,
 		CreatorID:    creator,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}, []chat.MemberKeyEnvelope{{
 		UserID: e.userA,
 		Envelope: chat.KeyEnvelope{
@@ -5089,7 +5089,7 @@ func testServer_PrivateGroup_TeamCreated(t *testing.T, badges badge.Store, block
 		Title:        "Welcome",
 		IsPrivate:    true,
 		CreatorID:    other,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}
 	require.Error(t, chats.PutPrivateGroup(e.ctx, otherGroup, []chat.MemberKeyEnvelope{{
 		UserID: e.userA,
@@ -5166,7 +5166,7 @@ func testServer_SendMessage_TeamNotPushedInGroups(t *testing.T, badges badge.Sto
 		ID:           ordinary,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, team},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	sent, err := e.sendContentToChat(e.keysA, ordinary, textContent("hello"), generateClientID())
 	require.NoError(t, err)
@@ -5312,7 +5312,7 @@ func testServer_CreatorOnlyGroup_Rules(t *testing.T, badges badge.Store, blockli
 		Title:                "Announcements",
 		IsCreatorOnlySpeaker: true,
 		CreatorID:            e.userA,
-		LastActivity:         at(1),
+		LastActivity:         fixedAt(1),
 	}))
 
 	// The creator speaks.
@@ -5351,7 +5351,7 @@ func testServer_CreatorOnlyGroup_Rules(t *testing.T, badges badge.Store, blockli
 		Title:                "Elsewhere",
 		IsCreatorOnlySpeaker: true,
 		CreatorID:            e.userA,
-		LastActivity:         at(1),
+		LastActivity:         fixedAt(1),
 	}))
 	outsideResp, err := e.sendContentToChat(e.keysA, otherID, textContent("hello?"), generateClientID())
 	require.NoError(t, err)
@@ -5387,7 +5387,7 @@ func testServer_BalanceGatedGroup_Rules(t *testing.T, badges badge.Store, blockl
 		Members:                []*commonpb.UserId{e.userA, e.userB},
 		Title:                  "Whales",
 		MinimumListenerBalance: &chat.MinimumBalance{Currency: "usd", NativeAmount: requirement},
-		LastActivity:           at(1),
+		LastActivity:           fixedAt(1),
 	}))
 
 	// The member at the requirement participates freely.
@@ -5484,7 +5484,7 @@ func testServer_SpeakerBalanceGroup_Rules(t *testing.T, badges badge.Store, bloc
 		MinimumListenerBalance: &chat.MinimumBalance{Currency: "usd", NativeAmount: listenerRequirement},
 		MinimumSpeakerBalance:  &chat.MinimumBalance{Currency: "usd", NativeAmount: speakerRequirement},
 		CreatorID:              e.userA,
-		LastActivity:           at(1),
+		LastActivity:           fixedAt(1),
 	}))
 
 	// The member at the speaker requirement speaks.
@@ -5699,7 +5699,7 @@ func testServer_SendMessage_PushPerChatType(t *testing.T, badges badge.Store, bl
 			ID:           chatID,
 			Type:         chatType,
 			Members:      []*commonpb.UserId{e.userA, e.userB},
-			LastActivity: at(1),
+			LastActivity: fixedAt(1),
 		}))
 		resp, err := e.sendContentToChat(e.keysA, chatID, encryptedContent(ciphertext), generateClientID())
 		require.NoError(t, err)
@@ -5780,7 +5780,7 @@ func testServer_Reactions_GroupSelfReaction(t *testing.T, badges badge.Store, bl
 		Type:         chatpb.ChatType_GROUP,
 		Members:      members,
 		Title:        "Reactions",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	sent, err := e.sendContentToChat(e.keysA, chatID, textContent("react to me"), generateClientID())
@@ -5868,7 +5868,7 @@ func testServer_SendMessage_GroupChatPush(t *testing.T, badges badge.Store, bloc
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
 		Title:        "Trip Planning",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	resp, err := e.sendContentToChat(e.keysA, chatID, textContent("group hello"), generateClientID())
@@ -5908,7 +5908,7 @@ func testServer_SendMessage_GroupChatPush(t *testing.T, badges badge.Store, bloc
 		ID:           untitledID,
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	resp, err = e.sendContentToChat(e.keysA, untitledID, textContent("untitled hello"), generateClientID())
 	require.NoError(t, err)
@@ -5941,7 +5941,7 @@ func testServer_SendMessage_GroupPaymentPush(t *testing.T, badges badge.Store, b
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
 		Title:        "Trip Planning",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	amount := "$2.50"
@@ -6080,7 +6080,7 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC, userD, bystander},
 		Title:        "Trip Planning",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	// $1.50 to Bob and D, $1.00 to C: $4.00 in all.
@@ -6189,7 +6189,7 @@ func testServer_GroupCashMessage(t *testing.T, badges badge.Store, blocklists bl
 		Members:      []*commonpb.UserId{e.userA, e.userB},
 		Title:        "Trip Planning",
 		CreatorID:    e.userA,
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	cash := func() []*messagingpb.Content {
@@ -6250,7 +6250,7 @@ func testServer_SendMessage_SuppressedForBlockedSender(t *testing.T, badges badg
 		ID:           chatID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	// userB blocks userA: userB must no longer be pushed for userA's messages.
@@ -6330,7 +6330,7 @@ func testServer_SendMessage_GroupPushPaged(t *testing.T, badges badge.Store, blo
 				Type:         chatpb.ChatType_GROUP,
 				Members:      append([]*commonpb.UserId{e.userA}, others...),
 				Title:        "Paged",
-				LastActivity: at(1),
+				LastActivity: fixedAt(1),
 			}))
 
 			added, err := blocklists.Block(e.ctx, blocker, e.userA, time.Now())
@@ -6413,7 +6413,7 @@ func testServer_SendMessage_GroupPushPagesConcurrent(t *testing.T, badges badge.
 		Type:         chatpb.ChatType_GROUP,
 		Members:      append([]*commonpb.UserId{e.userA}, others...),
 		Title:        "Concurrent",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	hold := make(chan struct{})
@@ -6487,7 +6487,7 @@ func testServer_SendMessage_MutedRecipientsFlagged(t *testing.T, badges badge.St
 		ID:           dmID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	_, _, err := chats.SetMute(e.ctx, dmID, e.userB, chat.Mute{Forever: true})
 	require.NoError(t, err)
@@ -6512,7 +6512,7 @@ func testServer_SendMessage_MutedRecipientsFlagged(t *testing.T, badges badge.St
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC, userD},
 		Title:        "Mixed",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	_, _, err = chats.SetMute(e.ctx, groupID, userC, chat.Mute{Until: time.Now().Add(time.Hour)})
 	require.NoError(t, err)
@@ -6549,10 +6549,10 @@ func testServer_SendMessage_MutedRecipientsFlagged(t *testing.T, badges badge.St
 		ID:           lapsedID,
 		Type:         chatpb.ChatType_CONTACT_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	require.NoError(t, profiles.LinkPhoneNumber(e.ctx, e.userA, "+15551234567", &commonpb.Hash{Value: make([]byte, 32)}))
-	_, _, err = chats.SetMute(e.ctx, lapsedID, e.userB, chat.Mute{Until: at(1)})
+	_, _, err = chats.SetMute(e.ctx, lapsedID, e.userB, chat.Mute{Until: fixedAt(1)})
 	require.NoError(t, err)
 
 	resp, err = e.sendContentToChat(e.keysA, lapsedID, encryptedContent(2), generateClientID())
@@ -6601,7 +6601,7 @@ func testServer_SendMessage_ArchivedGroupMembersNotPushed(t *testing.T, badges b
 				Type:         chatpb.ChatType_GROUP,
 				Members:      append([]*commonpb.UserId{e.userA}, others...),
 				Title:        "Archived",
-				LastActivity: at(1),
+				LastActivity: fixedAt(1),
 			}))
 			c, err := chats.GetChatByID(e.ctx, groupID)
 			require.NoError(t, err)
@@ -6711,7 +6711,7 @@ func testServer_SendMessage_ArchivedDmRecipientNotPushed(t *testing.T, badges ba
 		ID:           dmID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	c, err := chats.GetChatByID(e.ctx, dmID)
 	require.NoError(t, err)
@@ -6801,7 +6801,7 @@ func testServer_SendMessage_ArchiveReadFailsOpen(t *testing.T, badges badge.Stor
 		ID:           dmID,
 		Type:         chatpb.ChatType_DM,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	dm, err := chats.GetChatByID(e.ctx, dmID)
 	require.NoError(t, err)
@@ -6830,7 +6830,7 @@ func testServer_SendMessage_ArchiveReadFailsOpen(t *testing.T, badges badge.Stor
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
 		Title:        "Trip Planning",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	group, err := chats.GetChatByID(e.ctx, groupID)
 	require.NoError(t, err)
@@ -6975,7 +6975,7 @@ func testServer_Reactions_OnMessageReads(t *testing.T, badges badge.Store, block
 		Type:         chatpb.ChatType_GROUP,
 		Members:      members,
 		Title:        "Reactions on reads",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	for i := 0; i < 3; i++ {
 		sent, err := e.sendContentToChat(e.keysB, groupID, textContent("react to me"), generateClientID())
@@ -7031,7 +7031,7 @@ func testServer_Reactions_OnMessageReads_Unavailable(t *testing.T, badges badge.
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
 		Title:        "Reactions unavailable",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 	for i := 0; i < 2; i++ {
 		sent, err := e.sendContentToChat(e.keysA, groupID, textContent("react to me"), generateClientID())
@@ -7128,7 +7128,7 @@ func testServer_Reactions_RemoveBoosted(t *testing.T, badges badge.Store, blockl
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
 		Title:        "Boosts",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	m, err := e.sendContentToChat(e.keysA, chatID, textContent("boosted"), generateClientID())
@@ -7246,7 +7246,7 @@ func testServer_Reactions_Boost(t *testing.T, badges badge.Store, blocklists blo
 		Type:         chatpb.ChatType_GROUP,
 		Members:      []*commonpb.UserId{e.userA, e.userB},
 		Title:        "Boosts",
-		LastActivity: at(1),
+		LastActivity: fixedAt(1),
 	}))
 
 	m, err := e.sendContentToChat(e.keysA, chatID, textContent("boost me"), generateClientID())

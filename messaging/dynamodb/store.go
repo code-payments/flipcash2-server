@@ -207,6 +207,13 @@ const (
 	// and the retries of its one send that poll.PrepareSend lets through rely
 	// on the marker to replay the message rather than write a second. Both
 	// floors are pinned by TestCmidTTL.
+	//
+	// It runs from the store's own clock, read by the attempt that writes the
+	// marker (first or retried, see PutMessages) and so after the send it
+	// serves began, never from the message's Timestamp. That is the caller's
+	// and may be any time: dated from a timestamp older than cmidTTL, a marker
+	// would be written already expired, TTL could reap it straight away, and
+	// the sender's retry would be written as a second message.
 	cmidTTL = 30 * 24 * time.Hour
 
 	// messages table attributes
@@ -481,8 +488,13 @@ func (s *store) PutMessages(
 		// are stale: stamp the retried attempt with a fresh reading of the
 		// clock, or time would run backwards against the IDs (see
 		// messaging.Store.PutMessages).
+		//
+		// The same reading dates this attempt's idempotency markers, whatever
+		// the timestamps (see cmidTTL), rounded up to the whole second TTL
+		// counts in so that rounding never shortens a marker's life.
+		now := time.Now().UTC()
+		markerExpiresAt := avN(uint64(now.Add(cmidTTL + time.Second - 1).Unix()))
 		if attempt > 0 {
-			now := time.Now().UTC()
 			for i := range timestamps {
 				timestamps[i] = now
 			}
@@ -547,7 +559,8 @@ func (s *store) PutMessages(
 		//        history and carrying its current event_seq;
 		// [2+2i] the idempotency marker. It is transient — only the message,
 		//        counter, and event-log entry are permanent — so it carries a
-		//        TTL for auto-reaping;
+		//        TTL for auto-reaping, cmidTTL from this attempt's clock
+		//        reading;
 		// and last, [1+2n] the append-only event-log entry for the whole
 		//        batch: one run row covering its n sends (see runItem), read as
 		//        a gapless event-ordered range for delta catch-up. Minted under
@@ -587,7 +600,7 @@ func (s *store) PutMessages(
 						attrPK:        avS(cmidPK(chatID, in.ClientMessageID)),
 						attrSK:        avS(skMarker),
 						attrSeq:       avN(nextSeq),
-						attrExpiresAt: avN(uint64(in.Timestamp.Add(cmidTTL).Unix())),
+						attrExpiresAt: markerExpiresAt,
 					},
 					ConditionExpression: aws.String(fmt.Sprintf("attribute_not_exists(%s)", attrPK)),
 				}},

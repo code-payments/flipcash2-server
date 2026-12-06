@@ -385,7 +385,10 @@ type Store interface {
 	// with created false, exactly as PutMessage answers a retried send, provided
 	// each was sent by the sender the retry names for it. An ID naming a
 	// message a different sender sent is ErrClientMessageIDTaken (see there),
-	// and nothing is persisted. A replay writes nothing, so what the retry
+	// and nothing is persisted. A store may forget an ID in time (the DynamoDB
+	// store after 30 days), but counts that time from its own write, never
+	// from the timestamp a message came with, which is the caller's to choose.
+	// A replay writes nothing, so what the retry
 	// carries is ignored, its ReturnIntentIDs and FromClient included: a
 	// retried send draws a fresh random return intent ID, and the one the
 	// first send stored is the one that stands (see CashMessageReturn), and a

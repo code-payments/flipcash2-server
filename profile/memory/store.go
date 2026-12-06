@@ -209,7 +209,8 @@ func (m *InMemoryStore) SetDisplayName(_ context.Context, id *commonpb.UserId, d
 
 	profile := m.ensureProfile(userIDCacheKey(id))
 
-	// TODO: Validate eventually
+	// Not validated here: Server.SetDisplayName (profile/server.go) refuses a blank
+	// name and runs moderation before calling the store.
 	profile.DisplayName = displayName
 
 	return nil

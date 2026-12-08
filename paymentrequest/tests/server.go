@@ -1938,7 +1938,7 @@ func testServer_Collection_List(t *testing.T, s paymentrequest.Store) {
 // testServer_Collection_Updates pins what is announced of a collection: the
 // request whole on creation, each contribution as the contributor's Payer and
 // the summary (published as the requested payment task does, see
-// paymentrequest.PublishContribution), and a close; so that applying them in
+// paymentrequest.Publisher.Contribution), and a close; so that applying them in
 // order yields the request exactly as it is read. Issuing an intent ID, a
 // repeated contribution and a refused MarkPaid announce nothing.
 func testServer_Collection_Updates(t *testing.T, s paymentrequest.Store) {

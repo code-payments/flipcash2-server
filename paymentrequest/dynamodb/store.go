@@ -27,8 +27,9 @@ import (
 //
 //	payment_requests  pk = "req#<request ID hex>", sk = requestSK
 //	                  (#meta), one item per request: type (N, see the type
-//	                  values below), creator and chat (B; the chat is the
-//	                  16-byte group chat ID), created_at (epoch nanos,
+//	                  values below), creator and chat (B; the chat ID at
+//	                  its own length, a group's 16 bytes or a DM's 32, which
+//	                  is what tells the two apart), created_at (epoch nanos,
 //	                  exactly: a creator's share is paid at created_at to the
 //	                  nanosecond, which PaymentRequest.Validate checks),
 //	                  details (B: the type's message marshalled: for a split
@@ -170,7 +171,7 @@ const (
 	attrSK             = "sk"              // S, requestSK for the request itself
 	attrType           = "type"            // N, see the type values
 	attrCreator        = "creator"         // B
-	attrChat           = "chat"            // B, the group chat ID (GSI hash of both section indexes)
+	attrChat           = "chat"            // B, the chat ID, a group's or a DM's (GSI hash of both section indexes)
 	attrCreatedAt      = "created_at"      // N, Unix nanos
 	attrDetails        = "details"         // B, the type's marshalled message
 	attrIntentIDs      = "intent_ids"      // M, hex debtor user ID → B payment intent ID

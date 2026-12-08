@@ -213,7 +213,8 @@ func GetReturnPayment(appMetadata []byte) *intentpb.ChatMetadata_ReturnPayment {
 // cash message names the payer and every recipient in the group, a reaction
 // boost, whose payer is shown on the reaction to the group and whose payees
 // are the group's creator and the message's sender, a requested payment,
-// whose cash message names the payer and the request's creator in the group,
+// whose cash message names the payer and the request's creator in the
+// request's chat, a group or a DM,
 // or a return payment, whose payer is the returned payment's receiver and
 // whose payee is its sender, both members of the DM it was made in. A contact
 // DM payment is not one, since its parties know each other by phone number; nor
@@ -578,18 +579,20 @@ func (i *Integration) validateGroupAppMetadata(ctx context.Context, intentRecord
 // carrying chat app metadata is a well-formed requested payment: a payment
 // into a payment request, exactly what it asks, to the request's creator. For
 // a split, that is a debtor paying their own unpaid share; for a collection,
-// a payer contributing its fixed amount, once. The task it schedules records
-// the payment against the request and posts one cash message into the group
-// as the payer, through the messaging Sender, which no rule gates, so every
+// a payer contributing its fixed amount, once. The request is in a group chat
+// or a DM (a DM's is a collection, which only its other member can pay). The
+// task it schedules records the payment against the request and posts one
+// cash message into the request's chat as the payer, through the messaging
+// Sender, which no rule gates, so every
 // gate is applied here, before any money moves, rather than by the task,
 // which could only drop the record of a payment already made. A multi payment
 // never carries one (see AllowCreation): a request pays one person.
 //
 // The checks, in order:
-//   - the chat ID is a group's (a validation error otherwise);
+//   - the chat ID is a group's or a DM's (a validation error otherwise);
 //   - the payment is a direct payment to a single destination;
 //   - the payer is a Flipcash user;
-//   - the request exists and was made in that group;
+//   - the request exists and was made in that chat;
 //   - the request is open as of now (paymentrequest.PaymentRequest.IsOpenAt:
 //     not completed, closed, or past its ends_at, if it has one; a collection
 //     with no ends_at never expires);
@@ -623,7 +626,10 @@ func (i *Integration) validateGroupAppMetadata(ctx context.Context, intentRecord
 // was a member when the GetPaymentIntentId RPC issued them an ID, and the
 // contract does not require the payer or the creator to be one now, so a
 // payer who has since left may still pay and a creator who has left is still
-// paid. Nor is there a floor beyond what is asked (at least the currency's
+// paid. In a DM, whose members are fixed by its ID, that makes the payer the
+// DM's other member: the creator never pays their own request, and only a
+// member is issued an ID. No DM payment fee applies either: the DM already
+// exists, and the payment opens nothing. Nor is there a floor beyond what is asked (at least the currency's
 // minimum transfer value when the request is created), nor a block check, as
 // for group payments. The payment is always shown as SENT (see
 // GetChatPaymentVerb).
@@ -640,8 +646,8 @@ func (i *Integration) validateRequestedPaymentAppMetadata(ctx context.Context, i
 	}
 
 	chatID := chatMetadata.GetChatId()
-	if !chat.IsGroupChatID(chatID) {
-		return ocp_transaction.NewIntentValidationError("chat id is not a group")
+	if !chat.IsGroupChatID(chatID) && len(chatID.GetValue()) != chat.DmChatIDSize {
+		return ocp_transaction.NewIntentValidationError("chat id is not a group or a dm")
 	}
 
 	payment, err := GetDirectPayment(intentRecord)

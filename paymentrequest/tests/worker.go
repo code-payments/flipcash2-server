@@ -15,6 +15,7 @@ import (
 	paymentrequestpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/paymentrequest/v1"
 
 	"github.com/code-payments/flipcash2-server/chat"
+	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/paymentrequest"
 )
 
@@ -28,6 +29,7 @@ func RunWorkerTests(t *testing.T, s paymentrequest.Store, teardown func()) {
 		testWorker_NotYetEnded,
 		testWorker_PaymentRacesExpiry,
 		testWorker_RetriesFailedExpire,
+		testWorker_ExpiresDueDmRequest,
 	} {
 		tf(t, s)
 		teardown()
@@ -374,4 +376,48 @@ func (h *hookStore) Expire(ctx context.Context, id *paymentrequestpb.PaymentRequ
 		hook()
 	}
 	return h.Store.Expire(ctx, id)
+}
+
+// testWorker_ExpiresDueDmRequest pins that a DM's dated collection expires
+// exactly as a group's: at its end, at its version, contributions kept,
+// filed in the DM's resolved section and off the queue.
+func testWorker_ExpiresDueDmRequest(t *testing.T, s paymentrequest.Store) {
+	ctx := context.Background()
+	worker := newTestWorker(t, s)
+
+	now := time.Now()
+	chatID := newDmChatID()
+	endsAt := dueEndsAt()
+	r := newCollectionRequest(chatID, &endsAt, 1)
+	require.NoError(t, s.Create(ctx, r))
+	payer := model.MustGenerateUserID()
+	_, changed, err := s.RecordContribution(ctx, r.ID, payer, paidByIntent(issueIntent(t, s, r, payer), now), now)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	before, err := s.Get(ctx, r.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, before.Version)
+	requireIDs(t, []*paymentrequest.PaymentRequest{r}, walk(t, s, chatID, paymentrequest.SectionOpen, 10))
+
+	processed, err := worker.Process(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, processed)
+
+	got, err := s.Get(ctx, r.ID)
+	require.NoError(t, err)
+	require.True(t, got.IsDM())
+	require.Equal(t, paymentrequest.StatusExpired, got.Status)
+	require.Equal(t, before.Version, got.Version)
+	require.EqualValues(t, 1, got.PayerCount)
+	require.True(t, mustEndsAt(r).Equal(*got.ClosedAt))
+	require.True(t, proto.Equal(before.ToProto(now), got.ToProto(now)))
+	require.NotNil(t, got.ToProto(now).GetDm())
+
+	require.Empty(t, walk(t, s, chatID, paymentrequest.SectionOpen, 10))
+	requireIDs(t, []*paymentrequest.PaymentRequest{r}, walk(t, s, chatID, paymentrequest.SectionResolved, 10))
+
+	processed, err = worker.Process(ctx)
+	require.NoError(t, err)
+	require.Zero(t, processed)
 }

@@ -404,3 +404,98 @@ func newCollection(endsAt *time.Time, currency string, amount float64) *paymentr
 	}
 	return collection
 }
+
+func newDmChatID() *commonpb.ChatId {
+	return &commonpb.ChatId{Value: append(model.MustGenerateUserID().Value, model.MustGenerateUserID().Value...)}
+}
+
+// TestValidate_ChatID pins the chats a request may be made in: a 16-byte
+// group chat ID or a 32-byte DM ID, and nothing else, with a DM's request a
+// collection alone.
+func TestValidate_ChatID(t *testing.T) {
+	createdAt := time.Now()
+	creator := model.MustGenerateUserID()
+
+	group, err := NewCollectionRequest(newID(), creator, newChatID(), newCollection(nil, "usd", 5), createdAt)
+	require.NoError(t, err)
+	require.False(t, group.IsDM())
+
+	dm, err := NewCollectionRequest(newID(), creator, newDmChatID(), newCollection(nil, "usd", 5), createdAt)
+	require.NoError(t, err)
+	require.True(t, dm.IsDM())
+	require.NoError(t, dm.Validate())
+
+	for _, n := range []int{0, 15, 17, 20, 31, 33} {
+		r := dm.Clone()
+		r.ChatID = &commonpb.ChatId{Value: make([]byte, n)}
+		require.Error(t, r.Validate(), n)
+	}
+
+	// A split is a group chat's alone: in a DM it is refused, by Validate and
+	// so by its constructor.
+	split := newSplit(createdAt.Add(time.Hour), creator, model.MustGenerateUserID())
+	_, err = NewSplitRequest(newID(), creator, newChatID(), split, createdAt)
+	require.NoError(t, err)
+	_, err = NewSplitRequest(newID(), creator, newDmChatID(), split, createdAt)
+	require.ErrorContains(t, err, "dm payment request must be a collection")
+
+	asSplit := dm.Clone()
+	asSplit.Collection = nil
+	asSplit.Split = newSplit(createdAt.Add(time.Hour), creator, model.MustGenerateUserID())
+	asSplit.PaymentIntentIDs = map[string][]byte{string(asSplit.Split.Shares[1].UserId.Value): make([]byte, PaymentIntentIDSize)}
+	asSplit.Split.Shares[0].Paid = &paymentrequestpb.Paid{
+		PaidAt: timestamppb.New(createdAt),
+		How:    &paymentrequestpb.Paid_Creator_{Creator: &paymentrequestpb.Paid_Creator{}},
+	}
+	require.ErrorContains(t, asSplit.Validate(), "dm payment request must be a collection")
+	asGroupSplit := asSplit.Clone()
+	asGroupSplit.ChatID = newChatID()
+	require.NoError(t, asGroupSplit.Validate())
+}
+
+// TestToProto_Dm pins that the kind is picked by the chat ID's length: a DM's
+// request is the dm arm, carrying its collection, and a group's the
+// group_chat arm.
+func TestToProto_Dm(t *testing.T) {
+	createdAt := time.Now()
+	creator := model.MustGenerateUserID()
+	chatID := newDmChatID()
+	endsAt := createdAt.Add(time.Hour)
+	r, err := NewCollectionRequest(newID(), creator, chatID, newCollection(&endsAt, "usd", 2.5), createdAt)
+	require.NoError(t, err)
+	r.PayerCount = 1
+	r.Version = 2
+
+	metadata := r.ToProto(createdAt)
+	require.NoError(t, metadata.Validate())
+	require.Nil(t, metadata.GetGroupChat())
+	require.NotNil(t, metadata.GetDm())
+	require.True(t, proto.Equal(chatID, metadata.GetDm().ChatId))
+	require.True(t, proto.Equal(r.Collection, metadata.GetDm().GetCollection()))
+	require.EqualValues(t, 2, metadata.Version)
+	require.Equal(t, paymentrequestpb.PaymentRequestStatus_PAYMENT_REQUEST_STATUS_OPEN, metadata.Status)
+	require.True(t, proto.Equal(&paymentrequestpb.PayerSummary{
+		PayerCount:       1,
+		PaidCount:        1,
+		NativeAmountPaid: 2.5,
+	}, metadata.PayerSummary))
+
+	// Past its ends_at it reads EXPIRED, as a group's does.
+	expired := r.ToProto(endsAt)
+	require.Equal(t, paymentrequestpb.PaymentRequestStatus_PAYMENT_REQUEST_STATUS_EXPIRED, expired.Status)
+	require.NotNil(t, expired.GetDm())
+
+	// The projection is a copy.
+	metadata.GetDm().GetCollection().GetFixed().NativeAmount = 99
+	metadata.GetDm().ChatId.Value[0] ^= 0xff
+	require.Equal(t, 2.5, r.Collection.GetFixed().NativeAmount)
+	require.NotEqual(t, metadata.GetDm().ChatId.Value[0], r.ChatID.Value[0])
+
+	// The same collection in a group is the group_chat arm.
+	group := r.Clone()
+	group.ChatID = newChatID()
+	groupMetadata := group.ToProto(createdAt)
+	require.Nil(t, groupMetadata.GetDm())
+	require.True(t, proto.Equal(group.ChatID, groupMetadata.GetGroupChat().ChatId))
+	require.True(t, proto.Equal(r.Collection, groupMetadata.GetGroupChat().GetCollection()))
+}

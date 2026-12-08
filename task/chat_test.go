@@ -63,7 +63,7 @@ func TestExecutor_SendContactDmPaymentMessage(t *testing.T) {
 	media := blob.NewIntegration(blobmemory.NewInMemory(), blobmemory.NewInMemoryStorage(), blobmemory.NewInMemoryAccessStore())
 	sender := messaging.NewSender(log, badges, chats, messages, profiles, blocklists, media, ocpData, push.NewNoOpPusher(), bus, chatBus, nil)
 	requests := paymentrequestmemory.NewInMemory()
-	executor := task.NewExecutor(accounts, chats, messages, requests, sender, ocpData, chatBus)
+	executor := task.NewExecutor(accounts, chats, messages, requests, sender, ocpData, chatBus, bus)
 	integration := intent.NewIntegration(accounts, chats, messages, profiles, requests, nil, nil, nil)
 
 	senderUserID := model.MustGenerateUserID()
@@ -236,7 +236,7 @@ func testExecutor_SendDmPaymentMessage(t *testing.T, location intentpb.ChatMetad
 	chats := chatmemory.NewInMemory([]*commonpb.UserId{teamUserID})
 	sender := messaging.NewSender(log, badges, chats, messages, profiles, blocklists, media, ocpData, push.NewNoOpPusher(), bus, chatBus, teamUserID)
 	requests := paymentrequestmemory.NewInMemory()
-	executor := task.NewExecutor(accounts, chats, messages, requests, sender, ocpData, chatBus)
+	executor := task.NewExecutor(accounts, chats, messages, requests, sender, ocpData, chatBus, bus)
 	integration := intent.NewIntegration(accounts, chats, messages, profiles, requests, nil, nil, nil)
 
 	chatID := chat.MustDeriveDmChatID(chatpb.ChatType_DM, senderUserID, recipientUserID)
@@ -543,16 +543,24 @@ type groupPaymentEnv struct {
 	executor    ocp_integration.TaskExecutor
 	integration ocp_integration.SubmitIntent
 
-	// chatObserver sees every event published on the chat-keyed bus.
+	// chatObserver sees every event published on the chat-keyed bus, and
+	// userObserver every event published on the user-keyed bus.
 	chatObserver *event.TestEventObserver[*commonpb.ChatId, *eventpb.ChatEvent]
+	userObserver *event.TestEventObserver[*commonpb.UserId, *eventpb.Event]
 }
 
 func newGroupPaymentEnv(t *testing.T) *groupPaymentEnv {
+	return newGroupPaymentEnvWithTeam(t, nil)
+}
+
+// newGroupPaymentEnvWithTeam is newGroupPaymentEnv with team as the Flipcash
+// team account the sender, and so the executor, knows (nil for none).
+func newGroupPaymentEnvWithTeam(t *testing.T, team *commonpb.UserId) *groupPaymentEnv {
 	ctx := context.Background()
 	log := zaptest.NewLogger(t)
 
 	accounts := accountmemory.NewInMemory()
-	chats := chatmemory.NewInMemory(nil)
+	chats := chatmemory.NewInMemory([]*commonpb.UserId{team})
 	messages := messagingmemory.NewInMemory()
 	profiles := profilememory.NewInMemory()
 	ocpData := ocp_data.NewTestDataProvider()
@@ -560,10 +568,12 @@ func newGroupPaymentEnv(t *testing.T) *groupPaymentEnv {
 	chatBus := event.NewBus[*commonpb.ChatId, *eventpb.ChatEvent]()
 	chatObserver := event.NewTestEventObserver[*commonpb.ChatId, *eventpb.ChatEvent]()
 	chatBus.AddHandler(chatObserver)
+	userObserver := event.NewTestEventObserver[*commonpb.UserId, *eventpb.Event]()
+	bus.AddHandler(userObserver)
 
 	media := blob.NewIntegration(blobmemory.NewInMemory(), blobmemory.NewInMemoryStorage(), blobmemory.NewInMemoryAccessStore())
-	sender := messaging.NewSender(log, badgememory.NewInMemory(), chats, messages, profiles, blocklistmemory.NewInMemory(), media, ocpData, push.NewNoOpPusher(), bus, chatBus, nil)
-	access := chat.NewAccess(chats, chat.NewRuleEvaluator(accounts, nil, chats, nil), chat.WithSpeakerAdmissionTTL(0))
+	sender := messaging.NewSender(log, badgememory.NewInMemory(), chats, messages, profiles, blocklistmemory.NewInMemory(), media, ocpData, push.NewNoOpPusher(), bus, chatBus, team)
+	access := chat.NewAccess(chats, chat.NewRuleEvaluator(accounts, nil, chats, team), chat.WithSpeakerAdmissionTTL(0))
 	requests := paymentrequestmemory.NewInMemory()
 
 	return &groupPaymentEnv{
@@ -573,10 +583,11 @@ func newGroupPaymentEnv(t *testing.T) *groupPaymentEnv {
 		messages:    messages,
 		requests:    requests,
 		ocpData:     ocpData,
-		executor:    task.NewExecutor(accounts, chats, messages, requests, sender, ocpData, chatBus),
+		executor:    task.NewExecutor(accounts, chats, messages, requests, sender, ocpData, chatBus, bus),
 		integration: intent.NewIntegration(accounts, chats, messages, profiles, requests, access, nil, nil),
 
 		chatObserver: chatObserver,
+		userObserver: userObserver,
 	}
 }
 
@@ -1555,8 +1566,9 @@ func TestExecutor_RecordRequestedPayment_ClosedSinceValidation(t *testing.T) {
 
 // A requested payment task fails, to be retried, rather than mark a share or
 // post a message it cannot make whole: for a payment that is not a requested
-// payment, one to several people, one naming a request that does not exist,
-// or one by a payer with no share.
+// payment, one to several people, one naming a chat the request was not made
+// in or no chat at all, one naming a request that does not exist, or one by a
+// payer with no share.
 func TestExecutor_RecordRequestedPayment_Mismatched(t *testing.T) {
 	e := newGroupPaymentEnv(t)
 
@@ -1577,7 +1589,14 @@ func TestExecutor_RecordRequestedPayment_Mismatched(t *testing.T) {
 	require.ErrorContains(t, e.executor.Execute(e.ctx, intent.NewRecordRequestedPaymentTask(multi)), "requested payment has 2 recipients")
 
 	toDm, _ := e.pay(t, requestedPaymentMetadata(chat.MustDeriveDmChatID(chatpb.ChatType_DM, payerUserID, creatorUserID), r.ID), payerKeys, creatorKeys)
-	require.ErrorContains(t, e.executor.Execute(e.ctx, intent.NewRecordRequestedPaymentTask(toDm)), "chat id is not a group")
+	require.ErrorContains(t, e.executor.Execute(e.ctx, intent.NewRecordRequestedPaymentTask(toDm)), "payment request was not made in the chat")
+
+	otherGroupID := e.putGroup(t, creatorUserID, payerUserID)
+	toOtherGroup, _ := e.pay(t, requestedPaymentMetadata(otherGroupID, r.ID), payerKeys, creatorKeys)
+	require.ErrorContains(t, e.executor.Execute(e.ctx, intent.NewRecordRequestedPaymentTask(toOtherGroup)), "payment request was not made in the chat")
+
+	toNeither, _ := e.pay(t, requestedPaymentMetadata(&commonpb.ChatId{Value: make([]byte, 20)}, r.ID), payerKeys, creatorKeys)
+	require.ErrorContains(t, e.executor.Execute(e.ctx, intent.NewRecordRequestedPaymentTask(toNeither)), "chat id is not a group or a dm")
 
 	missing := paymentrequest.MustDeriveID(creatorUserID, &paymentrequestpb.IdempotencyKey{Value: make([]byte, paymentrequest.IdempotencyKeySize)})
 	toMissing, _ := e.pay(t, requestedPaymentMetadata(groupID, missing), payerKeys, creatorKeys)
@@ -1887,6 +1906,152 @@ func TestExecutor_RecordRequestedPayment_Collection_Mismatched(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	requireRequestedCash(t, msgs[0], r, payerUserID, rawIntentID)
+}
+
+// putDm stores the DM between a and b.
+func (e *groupPaymentEnv) putDm(t *testing.T, a, b *commonpb.UserId) *commonpb.ChatId {
+	chatID := chat.MustDeriveDmChatID(chatpb.ChatType_DM, a, b)
+	require.NoError(t, e.chats.PutChat(e.ctx, &chat.Chat{
+		ID:           chatID,
+		Type:         chatpb.ChatType_DM,
+		Members:      []*commonpb.UserId{a, b},
+		LastActivity: time.Now(),
+	}))
+	return chatID
+}
+
+// dmRequestUpdates waits for r's PaymentRequestUpdates on each of members'
+// user topics to number n, then gives the buses a moment more and asserts
+// that no more arrived, that every member was given the same ones, each on a
+// valid ChatUpdate naming r's DM, that none of the others named in absent
+// was given any, and that nothing for r's DM was published on the chat bus.
+// It returns them in publish order.
+func (e *groupPaymentEnv) dmRequestUpdates(t *testing.T, r *paymentrequest.PaymentRequest, n int, members []*commonpb.UserId, absent ...*commonpb.UserId) []*paymentrequestpb.PaymentRequestUpdate {
+	collect := func(userID *commonpb.UserId) []*paymentrequestpb.PaymentRequestUpdate {
+		var updates []*paymentrequestpb.PaymentRequestUpdate
+		for _, ev := range e.userObserver.GetEvents(func(k *commonpb.UserId) bool { return bytes.Equal(k.Value, userID.Value) }) {
+			for _, u := range ev.Event.GetChatUpdate().GetPaymentRequestUpdates().GetPaymentRequestUpdates() {
+				if !bytes.Equal(u.PaymentRequestId.Value, r.ID.Value) {
+					continue
+				}
+				require.Equal(t, r.ChatID.Value, ev.Event.GetChatUpdate().GetChat().GetValue())
+				require.NoError(t, ev.Event.ValidateAll())
+				updates = append(updates, u)
+			}
+		}
+		return updates
+	}
+	if n > 0 {
+		e.userObserver.WaitFor(t, func([]*event.KeyAndEvent[*commonpb.UserId, *eventpb.Event]) bool {
+			for _, m := range members {
+				if len(collect(m)) < n {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+	first := collect(members[0])
+	require.Len(t, first, n)
+	for _, m := range members[1:] {
+		got := collect(m)
+		require.Len(t, got, n)
+		for i := range got {
+			require.True(t, proto.Equal(first[i], got[i]))
+		}
+	}
+	for _, a := range absent {
+		require.Empty(t, collect(a))
+	}
+	require.Empty(t, e.chatObserver.GetEvents(func(k *commonpb.ChatId) bool { return bytes.Equal(k.Value, r.ChatID.Value) }))
+	return first
+}
+
+// A collection made in a DM is recorded as a group's is: the other member's
+// contribution, once, leaving it open with the payer counted; its cash
+// message goes into the DM as the payer, to the creator, naming the request
+// and offering no return; and the update reaches both members' user topics,
+// never the chat bus.
+func TestExecutor_RecordRequestedPayment_DmCollection(t *testing.T) {
+	e := newGroupPaymentEnv(t)
+
+	creatorUserID, creatorKeys := e.bindUser(t)
+	payerUserID, payerKeys := e.bindUser(t)
+
+	dmID := e.putDm(t, creatorUserID, payerUserID)
+	r := e.putCollection(t, dmID, creatorUserID)
+	require.True(t, r.IsDM())
+
+	intentRecord, rawIntentID := e.contribute(t, r, payerKeys, creatorKeys)
+	task := e.scheduled(t, intentRecord)
+	assert.Equal(t, intent.TaskTypeRecordRequestedPayment, task.Type)
+	require.NoError(t, e.executor.Execute(e.ctx, task))
+
+	stored, err := e.requests.Get(e.ctx, r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, paymentrequest.StatusOpen, stored.Status)
+	assert.Nil(t, stored.ClosedAt)
+	assert.EqualValues(t, 2, stored.Version)
+	assert.EqualValues(t, 1, stored.PayerCount)
+	payer, err := e.requests.GetCollectionPayer(e.ctx, r.ID, payerUserID)
+	require.NoError(t, err)
+	assert.Equal(t, rawIntentID, payer.GetPaid().GetIntent().GetValue())
+
+	msgs, err := e.messages.GetMessages(e.ctx, dmID)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	requireRequestedCash(t, msgs[0], r, payerUserID, rawIntentID)
+	e.requireNoReturnOffer(t, msgs[0])
+
+	members := []*commonpb.UserId{creatorUserID, payerUserID}
+	updates := e.dmRequestUpdates(t, r, 1, members)
+	e.requireContributionUpdate(t, updates[0], stored, payerUserID)
+
+	// Re-execution changes nothing, posts nothing and announces nothing.
+	require.NoError(t, e.executor.Execute(e.ctx, task))
+	e.dmRequestUpdates(t, r, 1, members)
+	again, err := e.requests.Get(e.ctx, r.ID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, again.Version)
+	assert.EqualValues(t, 1, again.PayerCount)
+	msgs, err = e.messages.GetMessages(e.ctx, dmID)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	// A second payment is refused at validation (and could not reuse the
+	// first's intent ID, which OCP stores once).
+	second, _ := e.pay(t, requestedPaymentMetadata(dmID, r.ID), payerKeys, creatorKeys)
+	require.ErrorContains(t, e.integration.AllowCreation(e.ctx, second, nil, nil), "payer has already contributed")
+}
+
+// The executor never delivers a DM request's update to the team account
+// (sender's, see messaging.Sender.TeamAccount), whatever a task records: no
+// requested payment with the team is validated (see intent's tests), but one
+// recorded all the same is announced to the DM's other member alone.
+func TestExecutor_RecordRequestedPayment_DmCollection_Team(t *testing.T) {
+	team := model.MustGenerateUserID()
+	e := newGroupPaymentEnvWithTeam(t, team)
+	teamKeys := model.MustGenerateKeyPair()
+	_, err := e.accounts.Bind(e.ctx, team, teamKeys.Proto())
+	require.NoError(t, err)
+	creatorUserID, creatorKeys := e.bindUser(t)
+
+	dmID := e.putDm(t, creatorUserID, team)
+	r := e.putCollection(t, dmID, creatorUserID)
+
+	issued, err := e.requests.GetOrCreatePayerIntent(e.ctx, r.ID, team, mustNewPaymentIntentID(t))
+	require.NoError(t, err)
+	intentRecord, _ := e.payWithIntentID(t, requestedPaymentMetadata(dmID, r.ID), teamKeys, creatorKeys, issued.IntentID)
+	require.NoError(t, e.executor.Execute(e.ctx, intent.NewRecordRequestedPaymentTask(intentRecord)))
+
+	e.dmRequestUpdates(t, r, 1, []*commonpb.UserId{creatorUserID}, team)
+}
+
+func mustNewPaymentIntentID(t *testing.T) []byte {
+	intentID, err := paymentrequest.NewPaymentIntentID()
+	require.NoError(t, err)
+	return intentID
 }
 
 func returnPaymentMetadata(chatID *commonpb.ChatId, messageID *messagingpb.MessageId) *intentpb.ChatMetadata {

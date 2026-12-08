@@ -51,6 +51,8 @@ func RunStoreTests(t *testing.T, s paymentrequest.Store, teardown func()) {
 		testStore_Collection_PayersPage,
 		testStore_Collection_Concurrent,
 		testStore_Collection_SplitPathsRefused,
+		testStore_Dm_Collection,
+		testStore_Dm_SplitRefused,
 	} {
 		tf(t, s)
 		teardown()

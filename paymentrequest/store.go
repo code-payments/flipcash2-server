@@ -119,8 +119,8 @@ type Store interface {
 	// Get returns a request, or ErrNotFound.
 	Get(ctx context.Context, id *paymentrequestpb.PaymentRequestId) (*PaymentRequest, error)
 
-	// GetChatPage returns up to limit of the requests made in the group chat
-	// chatID in one section, in that section's order, strictly after cursor
+	// GetChatPage returns up to limit of the requests made in the chat
+	// chatID, a group chat or a DM, in one section, in that section's order, strictly after cursor
 	// (from the start when nil): the open section (stored open, with an
 	// ends_at) by ends_at ascending then ID ascending, and the resolved
 	// section (stored completed, closed or expired) by ClosedAt descending

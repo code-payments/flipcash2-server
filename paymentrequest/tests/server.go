@@ -82,6 +82,13 @@ func RunServerTests(t *testing.T, s paymentrequest.Store, teardown func()) {
 		testServer_Close,
 		testServer_MarkPaid,
 		testServer_Updates,
+		testServer_Dm_Create,
+		testServer_Dm_Create_Refused,
+		testServer_Dm_Pay,
+		testServer_Dm_Close,
+		testServer_Dm_Expired,
+		testServer_Dm_List,
+		testServer_Dm_Updates_Team,
 	} {
 		tf(t, s)
 		teardown()
@@ -2006,10 +2013,15 @@ type serverEnv struct {
 	moderator  *fakeModerator
 	clock      *fakeClock
 
-	// chatEventBus is the chat-keyed bus of the server last started, and
-	// chatObserver sees every event published on it.
+	// chatEventBus and userEventBus are the chat-keyed and user-keyed buses
+	// of the server last started, chatObserver and userObserver see every
+	// event published on each, and publisher announces on them as the
+	// server's own does (see contribute).
 	chatEventBus *event.Bus[*commonpb.ChatId, *eventpb.ChatEvent]
 	chatObserver *event.TestEventObserver[*commonpb.ChatId, *eventpb.ChatEvent]
+	userEventBus *event.Bus[*commonpb.UserId, *eventpb.Event]
+	userObserver *event.TestEventObserver[*commonpb.UserId, *eventpb.Event]
+	publisher    *paymentrequest.Publisher
 
 	// creator is the user who creates every group the env puts, but for the
 	// team's (see putTeamPrivateGroup).
@@ -2096,6 +2108,11 @@ func (e *serverEnv) start(requests paymentrequest.Store, opts ...paymentrequest.
 	e.chatEventBus = chatEventBus
 	e.chatObserver = event.NewTestEventObserver[*commonpb.ChatId, *eventpb.ChatEvent]()
 	chatEventBus.AddHandler(e.chatObserver)
+	userEventBus := event.NewBus[*commonpb.UserId, *eventpb.Event]()
+	e.userEventBus = userEventBus
+	e.userObserver = event.NewTestEventObserver[*commonpb.UserId, *eventpb.Event]()
+	userEventBus.AddHandler(e.userObserver)
+	e.publisher = paymentrequest.NewPublisher(e.chats, chatEventBus, userEventBus, e.teamConfig)
 	server := paymentrequest.NewServer(
 		log,
 		e.authz,
@@ -2104,6 +2121,7 @@ func (e *serverEnv) start(requests paymentrequest.Store, opts ...paymentrequest.
 		e.access,
 		e.moderator,
 		chatEventBus,
+		userEventBus,
 		e.teamConfig,
 		append([]paymentrequest.ServerOption{paymentrequest.WithClock(e.clock.Now)}, opts...)...,
 	)
@@ -2361,7 +2379,7 @@ func (e *serverEnv) contribute(u user, id *paymentrequestpb.PaymentRequestId) *p
 	r, changed, err := e.requests.RecordContribution(e.ctx, id, u.id, paid, e.clock.Now())
 	require.NoError(e.t, err)
 	require.True(e.t, changed)
-	paymentrequest.PublishContribution(e.chatEventBus, r, u.id, paid, e.clock.Now())
+	require.NoError(e.t, e.publisher.Contribution(e.ctx, r, u.id, paid, e.clock.Now()))
 	return paid
 }
 
@@ -2621,7 +2639,7 @@ func ApplyUpdates(t *testing.T, all []*paymentrequestpb.PaymentRequestUpdate) *p
 				require.True(t, found, "a paid share the request does not have")
 				paidShare = share
 			case *paymentrequestpb.PaymentRequestUpdate_Update_PayerUpdate:
-				if collection := local.GetGroupChat().GetCollection(); collection != nil {
+				if collection := collectionOf(local); collection != nil {
 					// A collection's contribution: the Payer alone, paid by
 					// a payment of the fixed amount, with nothing due.
 					require.Equal(t, 0, i, "a contribution's payer update that is not first")

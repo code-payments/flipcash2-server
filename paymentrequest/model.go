@@ -57,7 +57,7 @@
 //
 // Nothing a creator chose is editable after creation: not the text, currency,
 // deadline, shares nor amount. Every change is announced, best effort, on the
-// chat's event stream (see PublishCreated); clients order copies by
+// chat's event stream (see Publisher); clients order copies by
 // PaymentRequest.Version and refetch to reconcile one they missed.
 package paymentrequest
 

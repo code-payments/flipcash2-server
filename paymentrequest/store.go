@@ -170,7 +170,7 @@ type Store interface {
 	// and ClosedAt as they were, even when the hand mark completed it. The
 	// request returned cannot tell those two apart (both are COMPLETED, the
 	// share paid by a payment), which is why completed is reported: it is what
-	// announcing the change needs (see PublishSharePaid).
+	// announcing the change needs (see Publisher.SharePaid).
 	PayShare(ctx context.Context, id *paymentrequestpb.PaymentRequestId, userID *commonpb.UserId, paid *paymentrequestpb.Paid, now time.Time) (r *PaymentRequest, changed, completed bool, err error)
 
 	// Close closes a request open as of now: status closed, ClosedAt now,

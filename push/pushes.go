@@ -564,8 +564,9 @@ const pollGroupMessagePushBodyFormat = "%s created a poll"
 
 // paymentRequestGroupMessagePushBodyFormat is the push body for a message
 // sending a payment request in a group, with the sender's display name in it
-// ("Alice is requesting money from the group"). Only a group carries payment
-// requests, so a DM has no such body.
+// ("Alice is requesting money from the group"). Only a public group carries
+// a payment request in plaintext, so a DM, whose requests travel inside
+// encrypted content and get its generic push, has no such body.
 const paymentRequestGroupMessagePushBodyFormat = "%s is requesting money from the group"
 
 // renderDmMessagePushBody renders the push body for a DM message. ok is false
@@ -613,7 +614,8 @@ func renderDmMessagePushBody(ctx context.Context, ocpData ocp_data.Provider, mes
 // full (see maxChatPushBytes). A profile share is the profile's link. ok is
 // false for a variant that doesn't produce a push here, which includes a poll
 // and a payment request: a group renders its own body for each, and a DM
-// carries neither.
+// carries neither in plaintext (its payment requests travel inside encrypted
+// content).
 func renderWidgetPushBody(widget *messagingpb.WidgetContent) (body string, ok bool) {
 	switch w := widget.Type.(type) {
 	case *messagingpb.WidgetContent_ShareProfile:

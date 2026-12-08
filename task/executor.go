@@ -29,15 +29,21 @@ type Executor struct {
 	sender   *messaging.Sender
 	ocpData  ocp_data.Provider
 
-	chatEventBus *event.Bus[*commonpb.ChatId, *eventpb.ChatEvent]
+	// requestEvents announces a recorded requested payment (see
+	// recordRequestedPayment).
+	requestEvents *paymentrequest.Publisher
 }
 
 // NewExecutor constructs the task executor. messages is the messaging store,
 // written to mark a payment's return offer returned (see
 // sendReturnPaymentMessage); requests is the payment request store, written to
 // record a requested payment (a split's share paid, or a collection's
-// contribution), and chatEventBus the chat-keyed event bus the record is
-// announced on (see recordRequestedPayment).
+// contribution). The record is announced (see paymentrequest.Publisher) on
+// chatEventBus, the chat-keyed event bus, for a request in a group, and on
+// userEventBus, the user-keyed one, to each member but the team account
+// (sender's, see messaging.Sender.TeamAccount) for a request in a DM. Both
+// buses are required, so no parent builds an Executor without deciding where
+// a DM's updates go.
 func NewExecutor(
 	accounts account.Store,
 	chats chat.Store,
@@ -46,15 +52,16 @@ func NewExecutor(
 	sender *messaging.Sender,
 	ocpData ocp_data.Provider,
 	chatEventBus *event.Bus[*commonpb.ChatId, *eventpb.ChatEvent],
+	userEventBus *event.Bus[*commonpb.UserId, *eventpb.Event],
 ) ocp_integration.TaskExecutor {
 	return &Executor{
-		accounts:     accounts,
-		chats:        chats,
-		messages:     messages,
-		requests:     requests,
-		sender:       sender,
-		ocpData:      ocpData,
-		chatEventBus: chatEventBus,
+		accounts:      accounts,
+		chats:         chats,
+		messages:      messages,
+		requests:      requests,
+		sender:        sender,
+		ocpData:       ocpData,
+		requestEvents: paymentrequest.NewPublisher(chats, chatEventBus, userEventBus, sender.TeamAccount()),
 	}
 }
 

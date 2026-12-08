@@ -269,10 +269,10 @@ func (s *Server) SendMessage(ctx context.Context, req *messagingpb.SendMessageRe
 
 	// A payment request may be sent only by its creator, in its chat, but
 	// whatever its status and any number of times: it is live from creation,
-	// and sending it writes nothing on it (see canSendPaymentRequest). A
-	// private group's plaintext was refused above, as for a poll, and its
-	// requests travel inside encrypted content; a DM that reaches this is
-	// refused, since a request is only ever made in a group.
+	// and sending it writes nothing on it (see canSendPaymentRequest). Only a
+	// public group reaches this: a private group's plaintext, and a DM's, was
+	// refused above, as for a poll, and their requests travel inside encrypted
+	// content, which the server cannot check.
 	if requestID := sentPaymentRequestID(req.Content); requestID != nil {
 		allowed, err := canSendPaymentRequest(ctx, s.requests, req.ChatId, userID, requestID)
 		if err != nil {

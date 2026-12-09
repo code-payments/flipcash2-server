@@ -1440,11 +1440,11 @@ func testServer_SampleChatters(t *testing.T, s chat.Store) {
 	e.profiles.displayNames[string(creator.Value)] = "Creator"
 	e.blocklist.block(e.userID, blocked)
 
-	e.recordSend(groupID, earlier, at(10))
-	e.recordSend(groupID, departed, at(25))
-	e.recordSend(groupID, recent, at(30))
-	e.recordSend(groupID, blocked, at(40))
-	e.recordSend(groupID, e.userID, at(50))
+	e.recordSend(groupID, earlier, RecentAt(10))
+	e.recordSend(groupID, departed, RecentAt(25))
+	e.recordSend(groupID, recent, RecentAt(30))
+	e.recordSend(groupID, blocked, RecentAt(40))
+	e.recordSend(groupID, e.userID, RecentAt(50))
 	_, _, err := s.RemoveGroupMember(e.ctx, groupID, departed, false)
 	require.NoError(t, err)
 
@@ -1458,17 +1458,17 @@ func testServer_SampleChatters(t *testing.T, s chat.Store) {
 	require.True(t, resp.Chatters[0].IsCreator)
 	require.Nil(t, resp.Chatters[0].LastSentAt)
 	require.Equal(t, "Creator", resp.Chatters[0].UserProfile.DisplayName)
-	for i, want := range []time.Time{at(50), at(40), at(30), at(10)} {
+	for i, want := range []time.Time{RecentAt(50), RecentAt(40), RecentAt(30), RecentAt(10)} {
 		chatter := resp.Chatters[i+1]
 		require.False(t, chatter.IsCreator)
 		require.True(t, chatter.LastSentAt.AsTime().Equal(want), "chatter %d", i+1)
 	}
 
 	// A creator who sends stays first, at their send.
-	e.recordSend(groupID, creator, at(60))
+	e.recordSend(groupID, creator, RecentAt(60))
 	resp = e.sampleChatters(e.keys, groupID)
 	require.Equal(t, [][]byte{creator.Value, e.userID.Value, blocked.Value, recent.Value, earlier.Value}, sampledUserIDs(resp.Chatters))
-	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(at(60)))
+	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(RecentAt(60)))
 
 	// Someone who rejoins is back at their last send.
 	_, _, err = s.AddGroupMembers(e.ctx, groupID, []*commonpb.UserId{departed})
@@ -1493,7 +1493,7 @@ func testServer_SampleChatters(t *testing.T, s chat.Store) {
 	resp = e.sampleChatters(e.keys, legacy)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, resp.Result)
 	require.Empty(t, resp.Chatters)
-	e.recordSend(legacy, e.userID, at(5))
+	e.recordSend(legacy, e.userID, RecentAt(5))
 	resp = e.sampleChatters(e.keys, legacy)
 	require.Equal(t, [][]byte{e.userID.Value}, sampledUserIDs(resp.Chatters))
 }
@@ -1509,7 +1509,7 @@ func testServer_SampleChatters_Size(t *testing.T, s chat.Store) {
 	}
 	groupID := e.putGroupWithCreator("Busy", creator, senders...)
 	for i := range 19 {
-		e.recordSend(groupID, senders[i], at(int64(i+1)))
+		e.recordSend(groupID, senders[i], RecentAt(int64(i+1)))
 	}
 	resp := e.sampleChatters(e.keys, groupID)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, resp.Result)
@@ -1519,7 +1519,7 @@ func testServer_SampleChatters_Size(t *testing.T, s chat.Store) {
 	// More senders, and the sample keeps the creator and the 19 most
 	// recent, and says there are more.
 	for i := 19; i < len(senders); i++ {
-		e.recordSend(groupID, senders[i], at(int64(i+1)))
+		e.recordSend(groupID, senders[i], RecentAt(int64(i+1)))
 	}
 	resp = e.sampleChatters(e.keys, groupID)
 	require.Len(t, resp.Chatters, 20)
@@ -1548,7 +1548,7 @@ func testServer_SampleChatters_Window(t *testing.T, s chat.Store) {
 		case 90:
 			sender = stayed[1]
 		}
-		e.recordSend(groupID, sender, at(int64(window-i)))
+		e.recordSend(groupID, sender, RecentAt(int64(window-i)))
 	}
 	resp := e.sampleChatters(e.keys, groupID)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, resp.Result)
@@ -1558,11 +1558,11 @@ func testServer_SampleChatters_Window(t *testing.T, s chat.Store) {
 
 	// A creator who sent before everyone in the window is still shown at
 	// their send.
-	e.recordSend(groupID, creator, at(0))
+	e.recordSend(groupID, creator, RecentAt(0))
 	resp = e.sampleChatters(e.keys, groupID)
 	require.Equal(t, [][]byte{creator.Value, stayed[0].Value, stayed[1].Value}, sampledUserIDs(resp.Chatters))
 	require.True(t, resp.Chatters[0].IsCreator)
-	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(at(0)))
+	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(RecentAt(0)))
 }
 
 func testServer_SampleChatters_Activity(t *testing.T, s chat.Store) {
@@ -1577,7 +1577,7 @@ func testServer_SampleChatters_Activity(t *testing.T, s chat.Store) {
 	day := 24 * time.Hour
 	var score, last time.Time
 	for d := range 7 {
-		sentAt := at(0).Add(time.Duration(d) * day)
+		sentAt := RecentAt(0).Add(time.Duration(d) * day)
 		e.recordSend(groupID, regular, sentAt)
 		score, last = chat.NextActivityScore(score, last, sentAt), sentAt
 	}
@@ -1631,7 +1631,7 @@ func testServer_SampleChatters_Gates(t *testing.T, s chat.Store) {
 	// someone with no auth at all, the member's own place in it included.
 	creator := model.MustGenerateUserID()
 	public := e.putGroupWithCreator("Public", creator)
-	e.recordSend(public, e.userID, at(5))
+	e.recordSend(public, e.userID, RecentAt(5))
 	member := e.sampleChatters(e.keys, public)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, member.Result)
 	require.Equal(t, [][]byte{creator.Value, e.userID.Value}, sampledUserIDs(member.Chatters))
@@ -1675,13 +1675,13 @@ func testServer_GetMentionSuggestions(t *testing.T, s chat.Store) {
 	e.blocklist.block(e.userID, blocked)
 	e.blocklist.block(blocker, e.userID)
 
-	e.recordSend(groupID, earlier, at(10))
-	e.recordSend(groupID, departed, at(25))
-	e.recordSend(groupID, recent, at(30))
-	e.recordSend(groupID, blocked, at(40))
-	e.recordSend(groupID, blocker, at(45))
-	e.recordSend(groupID, nameless, at(50))
-	e.recordSend(groupID, e.userID, at(60))
+	e.recordSend(groupID, earlier, RecentAt(10))
+	e.recordSend(groupID, departed, RecentAt(25))
+	e.recordSend(groupID, recent, RecentAt(30))
+	e.recordSend(groupID, blocked, RecentAt(40))
+	e.recordSend(groupID, blocker, RecentAt(45))
+	e.recordSend(groupID, nameless, RecentAt(50))
+	e.recordSend(groupID, e.userID, RecentAt(60))
 	_, _, err := s.RemoveGroupMember(e.ctx, groupID, departed, false)
 	require.NoError(t, err)
 
@@ -1696,10 +1696,10 @@ func testServer_GetMentionSuggestions(t *testing.T, s chat.Store) {
 		username string
 		sentAt   time.Time
 	}{
-		{"blocker", at(45)},
-		{"recent", at(30)},
-		{"departed", at(25)},
-		{"earlier", at(10)},
+		{"blocker", RecentAt(45)},
+		{"recent", RecentAt(30)},
+		{"departed", RecentAt(25)},
+		{"earlier", RecentAt(10)},
 	} {
 		require.Equal(t, want.username, resp.Suggestions[i].UserProfile.GetUsername().GetValue())
 		require.True(t, resp.Suggestions[i].LastSentAt.AsTime().Equal(want.sentAt))
@@ -1722,7 +1722,7 @@ func testServer_GetMentionSuggestions_Size(t *testing.T, s chat.Store) {
 	for i := range senders {
 		userIDs[i] = model.MustGenerateUserID()
 		e.profiles.usernames[string(userIDs[i].Value)] = fmt.Sprintf("user_%d", i)
-		e.recordSend(groupID, userIDs[i], at(int64(i+1)))
+		e.recordSend(groupID, userIDs[i], RecentAt(int64(i+1)))
 	}
 
 	resp := e.getMentionSuggestions(e.keys, groupID)
@@ -8087,8 +8087,8 @@ func testServer_Moderation_MentionSuggestions(t *testing.T, s chat.Store) {
 	e.profiles.usernames[string(silenced.Value)] = "silenced"
 	e.profiles.usernames[string(banned.Value)] = "banned"
 	chatID := e.putOwnedGroup("Group", nil, silenced, banned)
-	e.recordSend(chatID, silenced, at(10))
-	e.recordSend(chatID, banned, at(20))
+	e.recordSend(chatID, silenced, RecentAt(10))
+	e.recordSend(chatID, banned, RecentAt(20))
 
 	require.Equal(t, chatpb.SilenceUserResponse_OK, e.mustSilenceUser(e.keys, chatID, silenced, silenceForever()))
 	require.Equal(t, chatpb.BanUserResponse_OK, e.mustBanUser(e.keys, chatID, banned))

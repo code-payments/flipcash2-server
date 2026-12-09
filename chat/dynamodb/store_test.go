@@ -49,9 +49,11 @@ func TestChat_DynamoDBStore(t *testing.T) {
 	// The stores newStore builds share testStore's tables, so its teardown
 	// resets theirs too.
 	newStore := func(excludedFromFeed []*commonpb.UserId) chat.Store {
-		return NewInDynamoDB(testEnv.Client, chatsTable, dmInboxTable, groupMembersTable, userStateTable, activityTable, keyEnvelopesTable, lobbiesTable, featuredGroupsTable, holdingsTable, invitesTable, pinsTable, excludedFromFeed)
+		return guardExpiry(NewInDynamoDB(testEnv.Client, chatsTable, dmInboxTable, groupMembersTable, userStateTable, activityTable, keyEnvelopesTable, lobbiesTable, featuredGroupsTable, holdingsTable, invitesTable, pinsTable, excludedFromFeed), activityTable)
 	}
-	tests.RunStoreTests(t, testStore, newStore, teardown)
+	// Every store the suite uses reaps expired activity records after each
+	// RecordSend; the teardown resets the unwrapped one.
+	tests.RunStoreTests(t, guardExpiry(testStore, activityTable), newStore, teardown)
 }
 
 // TestChat_DynamoDBExclusionOutlivesConfig checks that a DM's exclusion from

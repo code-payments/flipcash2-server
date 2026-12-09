@@ -72,15 +72,17 @@ func testUpdateExistingToken(t *testing.T, store push.Store) {
 	err := store.AddToken(ctx, userID, appInstallID, pushpb.TokenType_FCM_APNS, "token1")
 	require.NoError(t, err)
 
-	// Update token
-	err = store.AddToken(ctx, userID, appInstallID, pushpb.TokenType_FCM_APNS, "token2")
+	// Re-register the install with a new value and a new type: both are
+	// replaced, since the pusher routes by type.
+	err = store.AddToken(ctx, userID, appInstallID, pushpb.TokenType_FCM_ANDROID, "token2")
 	require.NoError(t, err)
 
 	// Verify updated token
 	tokens, err := store.GetTokens(ctx, userID)
 	require.NoError(t, err)
-	assert.Len(t, tokens, 1)
+	require.Len(t, tokens, 1)
 	assert.Equal(t, "token2", tokens[0].Token)
+	assert.Equal(t, pushpb.TokenType_FCM_ANDROID, tokens[0].Type)
 }
 
 // testDeleteToken verifies DeleteToken removes only the user's token for the

@@ -2523,6 +2523,26 @@ func at(seconds int64) time.Time {
 	return time.Unix(1_700_000_000+seconds, 0).UTC()
 }
 
+// recentBase is the epoch of RecentAt, fixed once per process.
+var recentBase = sync.OnceValue(func() time.Time {
+	return time.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second).UTC()
+})
+
+// RecentAt returns a timestamp offset by the given number of seconds from a
+// base about 30 days before the test run, in UTC. The base is fixed once per
+// process and truncated to the second, so two calls with the same offset
+// agree.
+//
+// Use it, not at, for every send passed to Store.RecordSend. A recorded send
+// expires chat.ActivityRetention after its time, so one dated from at's 2023
+// epoch has already expired when it is written, and a store that expires
+// records in the background (DynamoDB TTL) may delete it before the test reads
+// it back. A recent base keeps every record live for the whole test, even a
+// send some days past it.
+func RecentAt(seconds int64) time.Time {
+	return recentBase().Add(time.Duration(seconds) * time.Second)
+}
+
 func generateDmChatID() *commonpb.ChatId {
 	return &commonpb.ChatId{Value: randomBytes(chat.DmChatIDSize)}
 }
@@ -3073,9 +3093,9 @@ func testStore_Activity_RecentSenders(t *testing.T, s chat.Store) {
 		user *commonpb.UserId
 		at   time.Time
 	}{
-		{a, at(100)},
-		{b, at(300)},
-		{c, at(200)},
+		{a, RecentAt(100)},
+		{b, RecentAt(300)},
+		{c, RecentAt(200)},
 	} {
 		recorded, err := s.RecordSend(ctx, group.ID, send.user, send.at)
 		require.NoError(t, err)
@@ -3085,27 +3105,27 @@ func testStore_Activity_RecentSenders(t *testing.T, s chat.Store) {
 	// Most recently sent first, whole when unbounded.
 	senders, err = s.GetRecentSenders(ctx, group.ID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, b, at(300), c, at(200), a, at(100))
+	requireRecentSenders(t, senders, b, RecentAt(300), c, RecentAt(200), a, RecentAt(100))
 
 	// A limit keeps the most recent.
 	senders, err = s.GetRecentSenders(ctx, group.ID, 2)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, b, at(300), c, at(200))
+	requireRecentSenders(t, senders, b, RecentAt(300), c, RecentAt(200))
 
 	// A later send moves its sender to the front.
-	recorded, err := s.RecordSend(ctx, group.ID, a, at(400))
+	recorded, err := s.RecordSend(ctx, group.ID, a, RecentAt(400))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	senders, err = s.GetRecentSenders(ctx, group.ID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, a, at(400), b, at(300), c, at(200))
+	requireRecentSenders(t, senders, a, RecentAt(400), b, RecentAt(300), c, RecentAt(200))
 
 	// A point read finds one user's record, whatever its rank; a user with
 	// no record, or a group that does not exist, has none; groups only.
 	lastSentAt, ok, err := s.GetLastSentAt(ctx, group.ID, c)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.True(t, lastSentAt.Equal(at(200)))
+	require.True(t, lastSentAt.Equal(RecentAt(200)))
 	_, ok, err = s.GetLastSentAt(ctx, group.ID, model.MustGenerateUserID())
 	require.NoError(t, err)
 	require.False(t, ok)
@@ -3123,15 +3143,15 @@ func testStore_Activity_Throttle(t *testing.T, s chat.Store) {
 	user := model.MustGenerateUserID()
 	interval := chat.ActivityRecordInterval
 
-	recorded, err := s.RecordSend(ctx, groupID, user, at(1000))
+	recorded, err := s.RecordSend(ctx, groupID, user, RecentAt(1000))
 	require.NoError(t, err)
 	require.True(t, recorded)
 
 	// Within the interval: not recorded, and the record keeps its time.
 	for _, sentAt := range []time.Time{
-		at(1000),
-		at(1000).Add(interval / 2),
-		at(1000).Add(interval - time.Millisecond),
+		RecentAt(1000),
+		RecentAt(1000).Add(interval / 2),
+		RecentAt(1000).Add(interval - time.Millisecond),
 	} {
 		recorded, err = s.RecordSend(ctx, groupID, user, sentAt)
 		require.NoError(t, err)
@@ -3139,20 +3159,20 @@ func testStore_Activity_Throttle(t *testing.T, s chat.Store) {
 	}
 	senders, err := s.GetRecentSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, user, at(1000))
+	requireRecentSenders(t, senders, user, RecentAt(1000))
 
 	// A send older than the record never moves it back.
-	recorded, err = s.RecordSend(ctx, groupID, user, at(1000).Add(-time.Hour))
+	recorded, err = s.RecordSend(ctx, groupID, user, RecentAt(1000).Add(-time.Hour))
 	require.NoError(t, err)
 	require.False(t, recorded)
 
 	// A full interval later is recorded.
-	recorded, err = s.RecordSend(ctx, groupID, user, at(1000).Add(interval))
+	recorded, err = s.RecordSend(ctx, groupID, user, RecentAt(1000).Add(interval))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	senders, err = s.GetRecentSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, user, at(1000).Add(interval))
+	requireRecentSenders(t, senders, user, RecentAt(1000).Add(interval))
 }
 
 func testStore_Activity_Precision(t *testing.T, s chat.Store) {
@@ -3162,12 +3182,12 @@ func testStore_Activity_Precision(t *testing.T, s chat.Store) {
 	user := model.MustGenerateUserID()
 
 	// Recorded at millisecond precision.
-	recorded, err := s.RecordSend(ctx, groupID, user, at(10).Add(1_234_567*time.Microsecond))
+	recorded, err := s.RecordSend(ctx, groupID, user, RecentAt(10).Add(1_234_567*time.Microsecond))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	senders, err := s.GetRecentSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, user, at(10).Add(1_234*time.Millisecond))
+	requireRecentSenders(t, senders, user, RecentAt(10).Add(1_234*time.Millisecond))
 
 	_, err = s.RecordSend(ctx, groupID, user, time.Unix(0, 0))
 	require.Error(t, err)
@@ -3181,7 +3201,7 @@ func testStore_Activity_Scope(t *testing.T, s chat.Store) {
 	groupID := chat.MustGenerateGroupChatID()
 	other := chat.MustGenerateGroupChatID()
 	user := model.MustGenerateUserID()
-	recorded, err := s.RecordSend(ctx, groupID, user, at(50))
+	recorded, err := s.RecordSend(ctx, groupID, user, RecentAt(50))
 	require.NoError(t, err)
 	require.True(t, recorded)
 
@@ -3189,13 +3209,13 @@ func testStore_Activity_Scope(t *testing.T, s chat.Store) {
 	senders, err := s.GetRecentSenders(ctx, other, 0)
 	require.NoError(t, err)
 	require.Empty(t, senders)
-	recorded, err = s.RecordSend(ctx, other, user, at(50))
+	recorded, err = s.RecordSend(ctx, other, user, RecentAt(50))
 	require.NoError(t, err)
 	require.True(t, recorded, "the throttle is per group")
 
 	// Groups only.
 	dmID := generateDmChatID()
-	_, err = s.RecordSend(ctx, dmID, user, at(50))
+	_, err = s.RecordSend(ctx, dmID, user, RecentAt(50))
 	require.Error(t, err)
 	_, err = s.GetRecentSenders(ctx, dmID, 0)
 	require.Error(t, err)
@@ -3216,7 +3236,7 @@ func testStore_Activity_Concurrent(t *testing.T, s chat.Store) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = s.RecordSend(ctx, groupID, user, at(70))
+			results[i], errs[i] = s.RecordSend(ctx, groupID, user, RecentAt(70))
 		}()
 	}
 	wg.Wait()
@@ -3231,8 +3251,8 @@ func testStore_Activity_Concurrent(t *testing.T, s chat.Store) {
 	require.Equal(t, 1, recordedCount)
 	senders, err := s.GetRecentSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, user, at(70))
-	require.True(t, senders[0].ActivityScore.Equal(at(70)), "scored once")
+	requireRecentSenders(t, senders, user, RecentAt(70))
+	require.True(t, senders[0].ActivityScore.Equal(RecentAt(70)), "scored once")
 }
 
 func testStore_Activity_Score(t *testing.T, s chat.Store) {
@@ -3251,18 +3271,18 @@ func testStore_Activity_Score(t *testing.T, s chat.Store) {
 	}
 
 	// A first send scores its own time.
-	recorded, err := s.RecordSend(ctx, groupID, user, at(100))
+	recorded, err := s.RecordSend(ctx, groupID, user, RecentAt(100))
 	require.NoError(t, err)
 	require.True(t, recorded)
-	require.True(t, score().Equal(at(100)))
+	require.True(t, score().Equal(RecentAt(100)))
 
 	// Each recorded send moves the score once, by the formula, against the
 	// send before it.
-	want, last := at(100), at(100)
+	want, last := RecentAt(100), RecentAt(100)
 	for _, sentAt := range []time.Time{
-		at(100).Add(interval),
-		at(100).Add(3 * interval),
-		at(100).Add(24 * time.Hour),
+		RecentAt(100).Add(interval),
+		RecentAt(100).Add(3 * interval),
+		RecentAt(100).Add(24 * time.Hour),
 	} {
 		recorded, err = s.RecordSend(ctx, groupID, user, sentAt)
 		require.NoError(t, err)
@@ -3270,22 +3290,22 @@ func testStore_Activity_Score(t *testing.T, s chat.Store) {
 		want, last = chat.NextActivityScore(want, last, sentAt), sentAt
 		require.True(t, score().Equal(want), "after send at %v: got %v, want %v", sentAt, score(), want)
 	}
-	require.True(t, want.After(at(100).Add(24*time.Hour)), "the score runs ahead of the last send")
+	require.True(t, want.After(RecentAt(100).Add(24*time.Hour)), "the score runs ahead of the last send")
 
 	// A throttled send moves nothing.
-	recorded, err = s.RecordSend(ctx, groupID, user, at(100).Add(24*time.Hour).Add(interval/2))
+	recorded, err = s.RecordSend(ctx, groupID, user, RecentAt(100).Add(24*time.Hour).Add(interval/2))
 	require.NoError(t, err)
 	require.False(t, recorded)
 	require.True(t, score().Equal(want))
 
 	// A frequent sender outranks a one-off sender who sent after them.
 	other := model.MustGenerateUserID()
-	recorded, err = s.RecordSend(ctx, groupID, other, at(100).Add(25*time.Hour))
+	recorded, err = s.RecordSend(ctx, groupID, other, RecentAt(100).Add(25*time.Hour))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	senders, err := s.GetRecentSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, other, at(100).Add(25*time.Hour), user, at(100).Add(24*time.Hour))
+	requireRecentSenders(t, senders, other, RecentAt(100).Add(25*time.Hour), user, RecentAt(100).Add(24*time.Hour))
 	require.True(t, senders[1].ActivityScore.After(senders[0].ActivityScore))
 }
 
@@ -3304,7 +3324,7 @@ func testStore_Activity_ScoreConcurrent(t *testing.T, s chat.Store) {
 	const writers = 4
 	sendTimes := make([]time.Time, writers)
 	for i := range writers {
-		sendTimes[i] = at(1000).Add(time.Duration(i) * time.Hour)
+		sendTimes[i] = RecentAt(1000).Add(time.Duration(i) * time.Hour)
 	}
 	var wg sync.WaitGroup
 	results := make([]bool, writers)
@@ -3338,7 +3358,7 @@ func testStore_Activity_ScoreConcurrent(t *testing.T, s chat.Store) {
 	// stores under test read current data.)
 	for range 5 {
 		groupID := chat.MustGenerateGroupChatID()
-		earlier, later := at(2000), at(2000).Add(time.Hour)
+		earlier, later := RecentAt(2000), RecentAt(2000).Add(time.Hour)
 		var wg sync.WaitGroup
 		var errEarlier, errLater error
 		var recordedLater bool
@@ -3374,32 +3394,32 @@ func testStore_Activity_ActiveSenders(t *testing.T, s chat.Store) {
 
 	// A regular who sent daily for a week, a user who sent once after them,
 	// and one who sent once before.
-	recorded, err := s.RecordSend(ctx, groupID, quiet, at(0))
+	recorded, err := s.RecordSend(ctx, groupID, quiet, RecentAt(0))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	for d := range 7 {
-		recorded, err := s.RecordSend(ctx, groupID, regular, at(0).Add(time.Duration(d+1)*day))
+		recorded, err := s.RecordSend(ctx, groupID, regular, RecentAt(0).Add(time.Duration(d+1)*day))
 		require.NoError(t, err)
 		require.True(t, recorded)
 	}
-	recorded, err = s.RecordSend(ctx, groupID, oneOff, at(0).Add(8*day))
+	recorded, err = s.RecordSend(ctx, groupID, oneOff, RecentAt(0).Add(8*day))
 	require.NoError(t, err)
 	require.True(t, recorded)
 
 	// By recency the one-off sender leads; by activity the regular does.
 	senders, err = s.GetRecentSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, oneOff, at(0).Add(8*day), regular, at(0).Add(7*day), quiet, at(0))
+	requireRecentSenders(t, senders, oneOff, RecentAt(0).Add(8*day), regular, RecentAt(0).Add(7*day), quiet, RecentAt(0))
 	senders, err = s.GetActiveSenders(ctx, groupID, 0)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, regular, at(0).Add(7*day), oneOff, at(0).Add(8*day), quiet, at(0))
+	requireRecentSenders(t, senders, regular, RecentAt(0).Add(7*day), oneOff, RecentAt(0).Add(8*day), quiet, RecentAt(0))
 	require.True(t, senders[0].ActivityScore.After(senders[1].ActivityScore))
-	require.True(t, senders[1].ActivityScore.Equal(at(0).Add(8*day)))
+	require.True(t, senders[1].ActivityScore.Equal(RecentAt(0).Add(8*day)))
 
 	// A limit keeps the most active.
 	senders, err = s.GetActiveSenders(ctx, groupID, 2)
 	require.NoError(t, err)
-	requireRecentSenders(t, senders, regular, at(0).Add(7*day), oneOff, at(0).Add(8*day))
+	requireRecentSenders(t, senders, regular, RecentAt(0).Add(7*day), oneOff, RecentAt(0).Add(8*day))
 
 	// Records belong to their group; groups only.
 	senders, err = s.GetActiveSenders(ctx, chat.MustGenerateGroupChatID(), 0)

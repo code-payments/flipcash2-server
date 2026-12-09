@@ -15,6 +15,7 @@ import (
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 
 	"github.com/code-payments/flipcash2-server/chat"
+	"github.com/code-payments/flipcash2-server/chat/tests"
 	"github.com/code-payments/flipcash2-server/model"
 )
 
@@ -27,11 +28,14 @@ func TestChat_ActivityScoreLegacyRecords(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, CreateTables(ctx, testEnv.Client, chatsTable, dmInboxTable, groupMembersTable, userStateTable, activityTable, keyEnvelopesTable, lobbiesTable, featuredGroupsTable, holdingsTable, invitesTable, pinsTable))
 
-	testStore := NewInDynamoDB(testEnv.Client, chatsTable, dmInboxTable, groupMembersTable, userStateTable, activityTable, keyEnvelopesTable, lobbiesTable, featuredGroupsTable, holdingsTable, invitesTable, pinsTable, nil)
-	defer testStore.(*store).reset()
+	unwrapped := NewInDynamoDB(testEnv.Client, chatsTable, dmInboxTable, groupMembersTable, userStateTable, activityTable, keyEnvelopesTable, lobbiesTable, featuredGroupsTable, holdingsTable, invitesTable, pinsTable, nil)
+	defer unwrapped.(*store).reset()
+	testStore := guardExpiry(unwrapped, activityTable)
 
 	groupID := chat.MustGenerateGroupChatID()
-	lastSentAt := time.Unix(1_700_000_000, 0).UTC()
+	// Recent, so its records are not already expired, which the store's expiry
+	// sweep would delete (see tests.RecentAt).
+	lastSentAt := tests.RecentAt(0)
 
 	unscored := model.MustGenerateUserID()
 	trailing := model.MustGenerateUserID()

@@ -24,9 +24,10 @@ import (
 //     switch: it is Link's default flow. Every flow that verifies without a
 //     sign-in, or by deposits, is off: Auth Type Select, Automated
 //     Micro-deposits, Instant Micro-deposits, Same-Day Micro-deposits, and
-//     Database Match / Database Insights. Reroute to Credentials is FORCED,
-//     so a user who reaches a manual entry point at a bank that supports
-//     sign-in is sent to sign in.
+//     Database Match / Database Insights. Reroute to Credentials, which
+//     sends a user from manual entry to signing in, is OFF: with those
+//     flows off there is no manual entry to be sent from, and Plaid refuses
+//     any other value then (INVALID_FIELD, observed in the Sandbox).
 //
 // Two of those are not fully in this request's hands. Plaid documents that
 // when the Dashboard's Account Verification pane is enabled, its settings
@@ -41,12 +42,20 @@ import (
 // and keeps the same account_filters, which Plaid accepts in update mode
 // only with account selection on. It sends no webhook: Plaid ignores it in
 // update mode, since an Item's webhook is changed with /item/webhook/update.
+//
+// Which accounts a user may pick is a Dashboard setting too: the Link
+// customization's Account Select must be Multi select. With its "Require
+// all" setting, a user shares every checking and savings account they have,
+// and account selection in update mode shows them all ticked and locked
+// (observed in the Sandbox). A bank that signs users in on its own site may
+// offer its own choice, which applies whatever this setting is. The same
+// customization holds the purpose Link tells users their data is for.
 var (
 	linkCountryCodes        = []string{"US"}
 	linkProducts            = []string{ProductAuth}
 	linkConsentedProducts   = []string{ProductIdentity}
 	linkDepositorySubtypes  = []string{AccountSubtypeChecking, AccountSubtypeSavings}
-	linkRerouteToCredential = "FORCED"
+	linkRerouteToCredential = "OFF"
 )
 
 const linkLanguage = "en"

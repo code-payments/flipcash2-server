@@ -195,6 +195,10 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 		if len(req.Products) == 0 {
 			return nil, mustErrorSpec("MISSING_FIELDS")
 		}
+		if reroute, ok := req.Auth["reroute_to_credentials"]; ok && reroute != "OFF" &&
+			req.Auth["same_day_microdeposits_enabled"] != true && req.Auth["database_insights_enabled"] != true {
+			return nil, mustErrorSpec("INVALID_FIELD")
+		}
 		if req.Update != nil {
 			return nil, mustErrorSpec("INVALID_FIELD")
 		}
@@ -223,14 +227,17 @@ func (s *Server) publicTokenExchange(body []byte, requestID string) (any, *error
 		return nil, mustErrorSpec("MISSING_FIELDS")
 	}
 	pt, ok := s.publicTokens[req.PublicToken]
-	if !ok || pt.used || !s.now().Before(pt.expires) {
+	if !ok || !s.now().Before(pt.expires) {
 		return nil, mustErrorSpec(plaid.CodeInvalidPublicToken)
 	}
-	pt.used = true
-
 	it := s.items[pt.itemID]
-	it.accessToken = s.nextID("access-sandbox")
-	s.accessTokens[it.accessToken] = it.id
+	if it.removed {
+		return nil, mustErrorSpec(plaid.CodeInvalidPublicToken)
+	}
+	if it.accessToken == "" {
+		it.accessToken = s.nextID("access-sandbox")
+		s.accessTokens[it.accessToken] = it.id
+	}
 
 	return map[string]any{
 		"access_token": it.accessToken,
@@ -350,14 +357,23 @@ func (s *Server) processorTokenCreate(body []byte, requestID string) (any, *erro
 	if spec != nil {
 		return nil, spec
 	}
-	found := false
+	if it.err != nil {
+		return nil, it.err
+	}
+	eligible := false
 	for _, a := range it.accounts {
 		if a.id == req.AccountID {
-			found = true
+			eligible = a.accountType == plaid.AccountTypeDepository &&
+				(a.subtype == plaid.AccountSubtypeChecking || a.subtype == plaid.AccountSubtypeSavings)
 		}
 	}
-	if !found {
+	if !eligible {
 		return nil, mustErrorSpec(plaid.CodeInvalidAccountID)
+	}
+	for _, p := range s.processorTokens {
+		if p.ItemID == it.id && p.AccountID == req.AccountID && p.Processor == req.Processor {
+			return map[string]any{"processor_token": p.Token, "request_id": requestID}, nil
+		}
 	}
 	token := s.nextID("processor-sandbox")
 	s.processorTokens[token] = ProcessorToken{Token: token, ItemID: it.id, AccountID: req.AccountID, Processor: req.Processor}

@@ -9,6 +9,11 @@
 // PLAID_REDIRECT_URI and PLAID_ANDROID_PACKAGE_NAME are optional; when set
 // they must be registered in Plaid's Dashboard, and link tokens carry them.
 //
+// PLAID_PROCESSOR names the processor TestSandbox_ProcessorTokens asks for
+// tokens for, Coinbase when unset. It must be enabled for the keys' team,
+// under Developers > Integrations in Plaid's Dashboard; while Coinbase cannot
+// be (as of 2026-12), any other stands in for it.
+//
 // It creates Items with Plaid's Sandbox test user at Sandbox institutions
 // only, and removes every Item it creates (in cleanup too, should a step
 // fail). Nothing it logs carries a token.
@@ -35,9 +40,8 @@ const (
 	// sandboxTANInstitutionID is Sandbox's Chase, whose accounts carry
 	// persistent account IDs.
 	sandboxTANInstitutionID = "ins_56"
-	// sandboxProcessor is a processor from /processor/token/create's
-	// documented list, which (as of 2026-11) does not name Coinbase.
-	sandboxProcessor = "dwolla"
+	// sandboxProcessor is Coinbase, as /processor/token/create names it.
+	sandboxProcessor = "coinbase"
 )
 
 func sandboxClient(t *testing.T) (*plaid.Client, *plaid.Sandbox) {
@@ -94,15 +98,19 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 
 	publicToken, exchange := sandboxItem(t, c, sandbox, sandboxInstitutionID)
 
-	// A public token is single-use.
-	_, err := c.ExchangePublicToken(ctx, publicToken)
-	assert.True(t, plaid.IsInvalidPublicToken(err), "exchanging a public token again: %v", err)
+	// A public token exchanged again answers with the same Item.
+	again, err := c.ExchangePublicToken(ctx, publicToken)
+	require.NoError(t, err)
+	assert.Equal(t, exchange.ItemID, again.ItemID)
+	assert.True(t, exchange.AccessToken == again.AccessToken, "exchanging again returns the same access token")
 
 	item, err := c.GetItem(ctx, exchange.AccessToken)
 	require.NoError(t, err)
 	assert.Equal(t, exchange.ItemID, item.ItemID)
 	assert.Equal(t, sandboxInstitutionID, item.InstitutionID)
 	assert.Nil(t, item.Error)
+	// How the accounts were verified is known as soon as they are linked.
+	assert.Equal(t, "INSTANT_AUTH", item.AuthMethod)
 
 	inst, err := c.GetInstitution(ctx, item.InstitutionID)
 	require.NoError(t, err)
@@ -111,21 +119,10 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	accounts, err := c.GetAccounts(ctx, exchange.AccessToken)
 	require.NoError(t, err)
 	assert.Equal(t, exchange.ItemID, accounts.Item.ItemID)
-	var checking *plaid.Account
-	for i, a := range accounts.Accounts {
+	require.NotEmpty(t, accounts.Accounts)
+	for _, a := range accounts.Accounts {
 		assert.NotEmpty(t, a.AccountID)
-		if a.Type == plaid.AccountTypeDepository && a.Subtype == plaid.AccountSubtypeChecking && checking == nil {
-			checking = &accounts.Accounts[i]
-		}
 	}
-	require.NotNil(t, checking, "the Sandbox user has a checking account")
-
-	processorToken, err := c.CreateProcessorToken(ctx, exchange.AccessToken, checking.AccountID, sandboxProcessor)
-	require.NoError(t, err)
-	assert.NotEmpty(t, processorToken)
-
-	_, err = c.CreateProcessorToken(ctx, exchange.AccessToken, "not-an-account", sandboxProcessor)
-	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidAccountID), "unknown account: %v", err)
 
 	update, err := c.CreateUpdateLinkToken(ctx, "plaid-sandbox-test-user", exchange.AccessToken, plaid.PlatformIOS)
 	require.NoError(t, err)
@@ -154,22 +151,92 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	assert.True(t, plaid.IsItemNotFound(err), "/item/remove after removal: %v", err)
 	_, err = c.CreateUpdateLinkToken(ctx, "plaid-sandbox-test-user", exchange.AccessToken, plaid.PlatformIOS)
 	assert.True(t, plaid.IsItemNotFound(err), "update link token after removal: %v", err)
+	_, err = c.ExchangePublicToken(ctx, publicToken)
+	assert.True(t, plaid.IsInvalidPublicToken(err), "exchanging a removed item's public token: %v", err)
 
 	_, err = c.GetInstitution(ctx, "ins_does_not_exist")
 	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidInstitution), "unknown institution: %v", err)
 }
 
-func TestSandbox_PersistentAccountID(t *testing.T) {
+// TestSandbox_ProcessorTokens checks that each account on one Item gets a
+// processor token of its own. It needs the processor enabled for the keys'
+// team (see PLAID_PROCESSOR above).
+func TestSandbox_ProcessorTokens(t *testing.T) {
 	c, sandbox := sandboxClient(t)
-	_, exchange := sandboxItem(t, c, sandbox, sandboxTANInstitutionID)
+	ctx := context.Background()
+	processor := os.Getenv("PLAID_PROCESSOR")
+	if processor == "" {
+		processor = sandboxProcessor
+	}
+	_, exchange := sandboxItem(t, c, sandbox, sandboxInstitutionID)
 
-	accounts, err := c.GetAccounts(context.Background(), exchange.AccessToken)
+	checking := depositoryAccount(t, c, exchange.AccessToken, plaid.AccountSubtypeChecking)
+	savings := depositoryAccount(t, c, exchange.AccessToken, plaid.AccountSubtypeSavings)
+
+	tokens := make(map[string]struct{})
+	for _, a := range []plaid.Account{checking, savings} {
+		token, err := c.CreateProcessorToken(ctx, exchange.AccessToken, a.AccountID, processor)
+		require.NoError(t, err, "is %s enabled under Integrations in Plaid's Dashboard?", processor)
+		assert.NotEmpty(t, token)
+		tokens[token] = struct{}{}
+	}
+	assert.Equal(t, 2, len(tokens), "each account has a token of its own")
+
+	again, err := c.CreateProcessorToken(ctx, exchange.AccessToken, checking.AccountID, processor)
 	require.NoError(t, err)
-	sawPersistent := false
+	assert.Contains(t, tokens, again, "asking again returns the same token")
+
+	// An account on another Item, and one that cannot move money.
+	_, other := sandboxItem(t, c, sandbox, sandboxInstitutionID)
+	elsewhere := depositoryAccount(t, c, other.AccessToken, plaid.AccountSubtypeChecking)
+	cd := depositoryAccount(t, c, exchange.AccessToken, "cd")
+	for _, a := range []plaid.Account{elsewhere, cd} {
+		_, err = c.CreateProcessorToken(ctx, exchange.AccessToken, a.AccountID, processor)
+		assert.True(t, plaid.IsCode(err, plaid.CodeInvalidAccountID), "ineligible account: %v", err)
+	}
+
+	require.NoError(t, sandbox.ResetLogin(ctx, exchange.AccessToken))
+	_, err = c.CreateProcessorToken(ctx, exchange.AccessToken, checking.AccountID, processor)
+	assert.True(t, plaid.IsItemLoginRequired(err), "item needing login: %v", err)
+}
+
+// TestSandbox_RelinkedBank checks what a bank linked twice shares with
+// itself: the Item and account IDs are new, and at a TAN institution the
+// persistent account IDs are the same.
+func TestSandbox_RelinkedBank(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		institutionID string
+		persistent    bool
+	}{
+		{"persistent account ids", sandboxTANInstitutionID, true},
+		{"none", sandboxInstitutionID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sandbox := sandboxClient(t)
+			_, first := sandboxItem(t, c, sandbox, tc.institutionID)
+			_, second := sandboxItem(t, c, sandbox, tc.institutionID)
+			assert.NotEqual(t, first.ItemID, second.ItemID)
+
+			before := depositoryAccount(t, c, first.AccessToken, plaid.AccountSubtypeChecking)
+			after := depositoryAccount(t, c, second.AccessToken, plaid.AccountSubtypeChecking)
+			assert.Equal(t, before.Mask, after.Mask)
+			assert.NotEqual(t, before.AccountID, after.AccountID)
+			assert.Equal(t, tc.persistent, before.PersistentAccountID != "")
+			assert.Equal(t, before.PersistentAccountID, after.PersistentAccountID)
+		})
+	}
+}
+
+// depositoryAccount returns an Item's first depository account of subtype.
+func depositoryAccount(t *testing.T, c *plaid.Client, accessToken, subtype string) plaid.Account {
+	accounts, err := c.GetAccounts(context.Background(), accessToken)
+	require.NoError(t, err)
 	for _, a := range accounts.Accounts {
-		if a.Type == plaid.AccountTypeDepository && a.PersistentAccountID != "" {
-			sawPersistent = true
+		if a.Type == plaid.AccountTypeDepository && a.Subtype == subtype {
+			return a
 		}
 	}
-	assert.True(t, sawPersistent, "a TAN institution's depository accounts carry persistent account ids")
+	require.FailNow(t, "the Sandbox user has no such account", subtype)
+	return plaid.Account{}
 }

@@ -44,9 +44,10 @@ type processorTokenCreateResponse struct {
 }
 
 // ExchangePublicToken exchanges the public token Link's onSuccess returned
-// for the new Item's access token and ID. A public token can be exchanged
-// once, within 30 minutes; otherwise Plaid answers INVALID_PUBLIC_TOKEN
-// (IsInvalidPublicToken).
+// for the new Item's access token and ID. A public token expires after 30
+// minutes, and an unknown or expired one is INVALID_PUBLIC_TOKEN
+// (IsInvalidPublicToken). Exchanging one again returns the same Item and
+// access token (see the package doc).
 func (c *Client) ExchangePublicToken(ctx context.Context, publicToken string) (*PublicTokenExchange, error) {
 	return trace(ctx, "ExchangePublicToken", func() (*PublicTokenExchange, error) {
 		if err := requireNonEmpty("public token", publicToken); err != nil {
@@ -142,7 +143,11 @@ func (c *Client) GetInstitution(ctx context.Context, institutionID string) (*Ins
 
 // CreateProcessorToken creates a processor token for one account on an
 // Item, for the payment processor processor (Plaid's name for it, e.g.
-// "dwolla"). An account no longer on the Item is INVALID_ACCOUNT_ID.
+// "dwolla"). Each account on an Item has its own, and asking for one again
+// returns the same token. An account no longer on the Item, or one that
+// cannot move money (anything but checking and savings, say), is
+// INVALID_ACCOUNT_ID, an Item in error fails with its error, and a processor
+// not enabled for Flipcash in Plaid's Dashboard is INVALID_PRODUCT.
 func (c *Client) CreateProcessorToken(ctx context.Context, accessToken, accountID, processor string) (string, error) {
 	return trace(ctx, "CreateProcessorToken", func() (string, error) {
 		if err := requireNonEmpty("access token", accessToken); err != nil {

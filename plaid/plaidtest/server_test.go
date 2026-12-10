@@ -141,15 +141,21 @@ func TestFake_UpdateLinkToken(t *testing.T) {
 	assert.True(t, plaid.IsItemNotFound(err))
 }
 
-func TestFake_PublicTokenSingleUseAndExpiry(t *testing.T) {
+func TestFake_PublicTokenReuseAndExpiry(t *testing.T) {
 	s, api, clk := newFake(t)
 	ctx := context.Background()
 
 	publicToken, _ := s.CreatePublicToken(plaidtest.ItemSpec{})
-	_, err := api.ExchangePublicToken(ctx, publicToken)
+	first, err := api.ExchangePublicToken(ctx, publicToken)
 	require.NoError(t, err)
+	again, err := api.ExchangePublicToken(ctx, publicToken)
+	require.NoError(t, err)
+	assert.Equal(t, first.AccessToken, again.AccessToken)
+	assert.Equal(t, first.ItemID, again.ItemID)
+
+	require.NoError(t, api.RemoveItem(ctx, first.AccessToken))
 	_, err = api.ExchangePublicToken(ctx, publicToken)
-	assert.True(t, plaid.IsInvalidPublicToken(err), "a public token is single-use")
+	assert.True(t, plaid.IsInvalidPublicToken(err), "a removed Item's public token is refused")
 
 	publicToken, _ = s.CreatePublicToken(plaidtest.ItemSpec{})
 	clk.Advance(plaidtest.PublicTokenLifetime)
@@ -258,7 +264,7 @@ func TestFake_Accounts(t *testing.T) {
 func TestFake_ProcessorTokens(t *testing.T) {
 	s, api, _ := newFake(t)
 	ctx := context.Background()
-	exchange := link(t, s, api, plaidtest.ItemSpec{Accounts: []plaidtest.AccountSpec{{}, {}}})
+	exchange := link(t, s, api, plaidtest.ItemSpec{Accounts: []plaidtest.AccountSpec{{}, {}, {Subtype: "cd"}}})
 	ids := s.AccountIDs(exchange.ItemID)
 
 	token, err := api.CreateProcessorToken(ctx, exchange.AccessToken, ids[0], "dwolla")
@@ -267,12 +273,31 @@ func TestFake_ProcessorTokens(t *testing.T) {
 		{Token: token, ItemID: exchange.ItemID, AccountID: ids[0], Processor: "dwolla"},
 	}, s.ProcessorTokens(exchange.ItemID))
 
+	// The same account gets the same token again, another one its own.
+	again, err := api.CreateProcessorToken(ctx, exchange.AccessToken, ids[0], "dwolla")
+	require.NoError(t, err)
+	assert.Equal(t, token, again)
+	other, err := api.CreateProcessorToken(ctx, exchange.AccessToken, ids[1], "dwolla")
+	require.NoError(t, err)
+	assert.NotEqual(t, token, other)
+	require.Len(t, s.ProcessorTokens(exchange.ItemID), 2)
+
 	_, err = api.CreateProcessorToken(ctx, exchange.AccessToken, "acct-unknown", "dwolla")
 	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidAccountID))
+	_, err = api.CreateProcessorToken(ctx, exchange.AccessToken, ids[2], "dwolla")
+	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidAccountID), "a CD cannot move money")
+
+	// An Item in error gives none.
+	s.SetItemError(exchange.ItemID, plaid.CodeItemLoginRequired)
+	_, err = api.CreateProcessorToken(ctx, exchange.AccessToken, ids[0], "dwolla")
+	assert.True(t, plaid.IsItemLoginRequired(err))
+	s.ClearItemError(exchange.ItemID)
 
 	// A changed account id leaves the old one unusable, and its tokens dead.
 	newID := s.ChangeAccountID(exchange.ItemID, ids[0])
-	assert.Empty(t, s.ProcessorTokens(exchange.ItemID))
+	assert.Equal(t, []plaidtest.ProcessorToken{
+		{Token: other, ItemID: exchange.ItemID, AccountID: ids[1], Processor: "dwolla"},
+	}, s.ProcessorTokens(exchange.ItemID))
 	_, err = api.CreateProcessorToken(ctx, exchange.AccessToken, ids[0], "dwolla")
 	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidAccountID))
 	_, err = api.CreateProcessorToken(ctx, exchange.AccessToken, newID, "dwolla")

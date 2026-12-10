@@ -53,18 +53,27 @@
 //     with the error instead. Item.Error.Err converts it so the same
 //     predicates apply.
 //   - A public token expires 30 minutes after Link returns it, and an
-//     unknown or expired one fails INVALID_PUBLIC_TOKEN. Plaid's docs do
-//     not say what exchanging one a second time does; the fake and the
-//     plaidsandbox test take it to fail INVALID_PUBLIC_TOKEN too, so a
-//     caller must not count on exchanging twice.
+//     unknown or expired one fails INVALID_PUBLIC_TOKEN. Exchanging one a
+//     second time before then returns the same access token and Item, and
+//     INVALID_PUBLIC_TOKEN once the Item is removed. Plaid's docs do not say
+//     so (observed in the Sandbox, where the plaidsandbox test checks it),
+//     so a caller may retry an exchange whose result it lost within the 30
+//     minutes, but needs an answer for a retry that is refused. It also
+//     means a successful exchange is not proof of a new Item: a caller
+//     checks the Item ID against the ones it holds before it treats the
+//     Item as new, or removes it.
 //   - A link token expires after 4 hours for a new link and 30 minutes in
 //     update mode (LinkToken.Expiration says which).
 //   - An account_id is stable only while Plaid can reconcile the account
 //     with the bank; Plaid assigns a new one when it cannot (a renamed
-//     account, say), and a re-linked bank gets new ones. Closed accounts
-//     drop out of /accounts/get. persistent_account_id survives both, but
-//     only at banks that issue tokenized account numbers (Chase, PNC, US
-//     Bank), and is empty elsewhere.
+//     account, say), and a re-linked bank gets new ones. So does an account
+//     the user stops sharing in update mode and later shares again, on the
+//     same Item; repairing an Item keeps them (both observed in the
+//     Sandbox). Link does not let the user stop sharing every account.
+//     Closed accounts drop out of /accounts/get.
+//     persistent_account_id survives all of these, but only at banks that
+//     issue tokenized account numbers (Chase, PNC, US Bank), and is empty
+//     elsewhere.
 //   - consent_expiration_time is set only at the few US banks whose OAuth
 //     consent expires.
 //   - Plaid rate-limits per Item and per endpoint (ITEM_GET_LIMIT,

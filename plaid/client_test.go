@@ -184,7 +184,7 @@ func TestCreateLinkToken_IOS(t *testing.T) {
 			"instant_match_enabled":           true,
 			"same_day_microdeposits_enabled":  false,
 			"instant_microdeposits_enabled":   false,
-			"reroute_to_credentials":          "FORCED",
+			"reroute_to_credentials":          "OFF",
 			"database_match_enabled":          false,
 			"database_insights_enabled":       false,
 		},

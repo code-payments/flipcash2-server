@@ -35,15 +35,24 @@
 //     institution is INVALID_INSTITUTION.
 //   - persistent_account_id is sent only for accounts that have one.
 //
+// What was observed in Plaid's Sandbox and its docs do not say:
+//
+//   - A new link's auth.reroute_to_credentials may be anything but OFF only
+//     with same-day micro-deposits or Database Insights on; otherwise it is
+//     INVALID_FIELD.
+//   - Exchanging a public token again before it expires returns the same
+//     access token and Item; once the Item is removed, it is
+//     INVALID_PUBLIC_TOKEN.
+//   - /processor/token/create returns the same token for the same account
+//     and processor, fails with the Item's error when it is in one, and is
+//     INVALID_ACCOUNT_ID for an account other than checking or savings.
+//
 // Where the fake decides what Plaid's docs leave open:
 //
-//   - A public token is single-use: exchanging it again is
-//     INVALID_PUBLIC_TOKEN.
 //   - /accounts/get on an Item with no accounts left, and no error set, is
 //     NO_ACCOUNTS.
 //   - In update mode, products or an auth object are refused
 //     INVALID_FIELD (Plaid's docs say not to send them).
-//   - /processor/token/create ignores the Item's error.
 //   - /link/token/create in update mode does not care whether the Item is
 //     in error; it refuses only a removed or unknown Item.
 //   - Link itself is not modelled: CreatePublicToken stands for a user
@@ -125,7 +134,6 @@ type account struct {
 type publicToken struct {
 	itemID  string
 	expires time.Time
-	used    bool
 }
 
 // errorSpec is a Plaid error as the fake answers it.

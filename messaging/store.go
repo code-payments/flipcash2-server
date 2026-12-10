@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -34,6 +35,24 @@ var ErrEventSequenceConflict = errors.New("message event sequence conflict")
 // catches a mix only: a batch whose every ID was spent, by one earlier batch
 // or by several sends, is a replay (see Store.PutMessages).
 var ErrPartialReplay = errors.New("batch client message ids partly reused")
+
+// ErrClientMessageIDTaken is returned by Store.PutMessages when a batch whose
+// every client message ID names an existing message is not its senders' own
+// retry: some message's ID names a message a different sender sent, a user's
+// ID a system message's, or the reverse (see ValidateReplay). Idempotency
+// answers a sender's retry with what their first send created; it never
+// answers one sender's send with another's message, which would drop the
+// send without saying so. Nothing is persisted, and the ID stays where it is:
+// for as long as the store remembers it, a later send in the chat that
+// carries it from anyone but that message's sender is refused the same way,
+// or with ErrPartialReplay when the batch also carries IDs not yet spent.
+//
+// The IDs of some server-authored messages are derived from what the server
+// sends them for (see e.g. Sender.SendUserJoined), so a member who derives one
+// first and sends with it makes the server's own send fail here, every time it
+// is retried. That is accepted: it is refused where it is seen, instead of
+// being answered with the member's message as if the server's had been sent.
+var ErrClientMessageIDTaken = errors.New("client message id names another sender's message")
 
 // ErrEmptyBatch, ErrBatchTooLarge, ErrMissingClientMessageID and
 // ErrDuplicateClientMessageID are Store.PutMessages' shape errors (see ValidateMessageInputs). Every store
@@ -101,7 +120,8 @@ type MessageRef struct {
 }
 
 // MessageInput is one message of a send, as Store.PutMessages takes it: what
-// PutMessage takes per message, minus the chat, which a batch shares.
+// PutMessage takes per message, minus the chat, which a batch shares, plus
+// what only a batch carries, ReturnIntentID and FromClient.
 type MessageInput struct {
 	SenderID           *commonpb.UserId // nil for a system message
 	Content            []*messagingpb.Content
@@ -119,6 +139,16 @@ type MessageInput struct {
 	// CashContent.payment_return.offer (ErrInvalidReturnOffer). nil for
 	// every other message.
 	ReturnIntentID *commonpb.IntentId
+
+	// FromClient reports that a user's client sent the message, with the
+	// SendMessage RPC, so ClientMessageID is that client's: the store keeps
+	// it on the message (Message.ClientMessageID) in the send's write, and
+	// every read of the message carries it. False for every message the
+	// server writes, whose ClientMessageID serves only as the send's
+	// idempotency key and is kept nowhere but there. A replay writes
+	// nothing, so it returns what the first send kept, whatever the retry
+	// says.
+	FromClient bool
 }
 
 // NewReturnIntentID draws a cash message's return intent ID
@@ -211,6 +241,21 @@ func ValidateMessageInputs(inputs []MessageInput) error {
 	return nil
 }
 
+// ValidateReplay checks that a batch whose every client message ID names an
+// existing message is its senders' own retry: each input's SenderID is the
+// sender of the message its ID names, both nil for a system message.
+// ErrClientMessageIDTaken otherwise. msgs are the named messages, in batch
+// order, one per input. Stores call it on the replay path, before answering,
+// so one sender's send is never answered with another's message.
+func ValidateReplay(inputs []MessageInput, msgs []*Message) error {
+	for i, in := range inputs {
+		if !bytes.Equal(in.SenderID.GetValue(), msgs[i].SenderID.GetValue()) {
+			return ErrClientMessageIDTaken
+		}
+	}
+	return nil
+}
+
 // returnOfferMatches reports whether a message's return offer as clients see
 // it (CashContent.payment_return.offer) and as the server keeps it
 // (ReturnIntentID) agree: a message with a ReturnIntentID is a single cash
@@ -281,18 +326,19 @@ var StoredPointerTypes = []messagingpb.Pointer_Type{
 // Store persists chat messages and message-history pointers.
 //
 // Each chat has its own gapless message ID sequence. Sends are made idempotent
-// by a client-generated message ID, so a retried send returns the originally
-// persisted message rather than assigning a new ID.
+// by a client-generated message ID, so a sender's retried send returns the
+// originally persisted message rather than assigning a new ID.
 type Store interface {
 	// PutMessage assigns the next gapless message ID for the chat and persists
 	// the message, returning the persisted message with its assigned ID and
 	// unread sequence.
 	//
 	// It is idempotent on (chatID, clientMessageID): a retried send with the
-	// same client message ID returns the originally persisted message without
-	// assigning a new ID. created reports whether this call persisted the
-	// message (false on a retry), so callers can skip one-time side effects
-	// like pushes.
+	// same client message ID, by the same sender, returns the originally
+	// persisted message without assigning a new ID, and one by any other
+	// sender is ErrClientMessageIDTaken. created reports whether this call
+	// persisted the message (false on a retry), so callers can skip one-time
+	// side effects like pushes.
 	//
 	// countsTowardUnread controls the unread sequence: when true the message's
 	// unread_seq is the previous value + 1; when false it carries the previous
@@ -300,7 +346,8 @@ type Store interface {
 	//
 	// senderID may be nil to denote a system message.
 	//
-	// It is PutMessages with a batch of one.
+	// It is PutMessages with a batch of one, whose message is not FromClient,
+	// so it keeps no client message ID on the message.
 	PutMessage(
 		ctx context.Context,
 		chatID *commonpb.ChatId,
@@ -328,14 +375,25 @@ type Store interface {
 	// and no two servers' clocks agree exactly. The result carries the
 	// timestamps stored, which are the ones a caller must go on to use.
 	//
+	// A message whose input is FromClient keeps its client message ID
+	// (Message.ClientMessageID) from this write on, through every edit and
+	// delete, and every read of it returns it; every other message keeps
+	// none.
+	//
 	// Idempotency is the batch's, on its client message IDs: a retry whose
 	// every ID already names a message returns those messages (in batch order)
-	// with created false, exactly as PutMessage answers a retried send. A
-	// replay writes nothing, so what the retry carries is ignored, its
-	// ReturnIntentIDs included: a retried send draws a fresh random ID, and
-	// the one the first send stored is the one that stands (see
-	// CashMessageReturn). The
-	// replay is judged per ID, not per original batch: the IDs may have been
+	// with created false, exactly as PutMessage answers a retried send, provided
+	// each was sent by the sender the retry names for it. An ID naming a
+	// message a different sender sent is ErrClientMessageIDTaken (see there),
+	// and nothing is persisted. A store may forget an ID in time (the DynamoDB
+	// store after 30 days), but counts that time from its own write, never
+	// from the timestamp a message came with, which is the caller's to choose.
+	// A replay writes nothing, so what the retry
+	// carries is ignored, its ReturnIntentIDs and FromClient included: a
+	// retried send draws a fresh random return intent ID, and the one the
+	// first send stored is the one that stands (see CashMessageReturn), and a
+	// replayed message carries a client message ID exactly when its first
+	// send kept one. The replay is judged per ID, not per original batch: the IDs may have been
 	// spent by several earlier sends, so a replay's messages need not be
 	// consecutive, nor in ID order when the retry lists its IDs in another
 	// order. Only a fresh write promises consecutive IDs. A batch is judged
@@ -447,6 +505,16 @@ type Store interface {
 	// the case a lagging read would report as missing.
 	MessageExists(ctx context.Context, chatID *commonpb.ChatId, messageID *messagingpb.MessageId) (bool, error)
 
+	// GetMessageUnreadSeq returns a message's unread_seq (see Message), with
+	// exists false and unreadSeq 0 when the chat holds no such message. It is
+	// MessageExists that also returns the one value a READ pointer advance
+	// records (see AdvancePointer), for the AdvancePointer RPC's check of its
+	// target: like MessageExists it reads no content, and it is strongly
+	// consistent for the same reason. A message's unread_seq is fixed at its
+	// send (an edit or delete leaves it as it was), so the value never goes
+	// stale.
+	GetMessageUnreadSeq(ctx context.Context, chatID *commonpb.ChatId, messageID *messagingpb.MessageId) (unreadSeq uint64, exists bool, err error)
+
 	// GetMessages returns a page of messages for a chat ordered by message ID
 	// (ascending by default), paged via the provided query options. The paging
 	// token's value is the message ID of the last message from the previous
@@ -534,6 +602,13 @@ type Store interface {
 
 	// GetPointers returns all delivered/read pointers for a chat. Returns an
 	// empty result (no error) when the chat has no pointers.
+	//
+	// A READ pointer carries the unread_seq recorded with it (UnreadSeq; see
+	// AdvancePointer) only when that record was made for the pointer's
+	// current value. One last advanced before unread_seq was recorded, or
+	// moved since by a writer that does not record it (an older server in a
+	// rolling deploy or after a rollback), carries none until it next
+	// advances. A DELIVERED pointer never carries one.
 	GetPointers(ctx context.Context, chatID *commonpb.ChatId) ([]*messagingpb.Pointer, error)
 
 	// GetPointersForChats returns the stored pointers (StoredPointerTypes) for the
@@ -544,7 +619,8 @@ type Store interface {
 	// scanning each chat's partition; since those are the only types ever stored,
 	// this is exhaustive. Chats with no matching pointers are absent from the map
 	// and duplicate (chat, member) pairs collapse. Returns an empty map (no error)
-	// when refs is empty.
+	// when refs is empty. A READ pointer carries its recorded unread_seq on the
+	// terms GetPointers' does.
 	GetPointersForChats(ctx context.Context, refs []PointerRef) (map[string][]*messagingpb.Pointer, error)
 
 	// AdvancePointer moves a member's pointer of the given type forward to
@@ -556,17 +632,32 @@ type Store interface {
 	// may answer a no-op without reaching storage at all. Callers act on a
 	// pointer only when it advanced.
 	//
-	// It does not verify that newValue references an existing message. Callers
-	// with a caller-supplied newValue must check existence first (see
-	// MessageExists and the AdvancePointer RPC); callers that already know the
-	// message exists — e.g. the sender's own READ pointer right after PutMessage
-	// returns the message it just wrote — can advance directly.
+	// unreadSeq is the unread_seq of the message at newValue, used by a READ
+	// advance alone (a DELIVERED one ignores it). A READ advance records it
+	// together with newValue, the value it belongs to, in the same conditional
+	// write that moves the pointer, so it lands exactly when the pointer moves
+	// and a no-op records nothing. The returned pointer carries it as
+	// UnreadSeq, and so do the reads for as long as the pointer stays at
+	// newValue (see GetPointers). Nothing fills it in later: a pointer last
+	// advanced before it was recorded goes without until its next advance.
+	//
+	// It does not verify that newValue references an existing message, nor
+	// that unreadSeq is that message's, and a READ advance has no way to
+	// record nothing: whatever it is given is recorded and served as the
+	// message's unread_seq, 0 included. A READ caller must therefore hold the
+	// real value; one that cannot get it should not advance. Callers with a
+	// caller-supplied newValue must check existence first, reading the
+	// unread_seq with it for a READ advance (see GetMessageUnreadSeq and the
+	// AdvancePointer RPC); callers that already hold the message — e.g. the
+	// sender's own READ pointer right after PutMessage returns the message it
+	// just wrote — can advance directly with its UnreadSeq.
 	AdvancePointer(
 		ctx context.Context,
 		chatID *commonpb.ChatId,
 		userID *commonpb.UserId,
 		pointerType messagingpb.Pointer_Type,
 		newValue *messagingpb.MessageId,
+		unreadSeq uint64,
 	) (*messagingpb.Pointer, bool, error)
 
 	// AddReaction records userID's reaction with emoji on a message and returns

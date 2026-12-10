@@ -20,7 +20,6 @@ import (
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/intent"
 	"github.com/code-payments/flipcash2-server/messaging"
-	"github.com/code-payments/flipcash2-server/paymentrequest"
 	ocp_intent "github.com/code-payments/ocp-server/ocp/data/intent"
 	ocp_task "github.com/code-payments/ocp-server/ocp/data/task"
 )
@@ -235,9 +234,12 @@ func (e *Executor) recordReactionBoost(ctx context.Context, record *ocp_task.Rec
 
 // recordRequestedPayment records a requested payment against its payment
 // request, as paid by the payment's intent as of when the intent was created,
-// then injects one cash message into the group as the payer, naming the
-// request's creator as its single receiver and carrying the request's ID. A
-// returned error means the task is retried with backoff.
+// then injects one cash message into the request's chat, a group or a DM, as
+// the payer, naming the request's creator as its single receiver and carrying
+// the request's ID. In a DM the message offers no return: only the payment
+// that opens a DM does (see sendDmPaymentMessageOfType), and a request is
+// made only in a DM that already exists. A returned error means the task is
+// retried with backoff.
 //
 // The request is read first, for its type, which never changes: for a split,
 // the payment marks the payer's share paid (paymentrequest.Store.PayShare,
@@ -245,13 +247,13 @@ func (e *Executor) recordReactionBoost(ctx context.Context, record *ocp_task.Rec
 // collection, it records the payer's contribution
 // (paymentrequest.Store.RecordContribution, which never ends a collection).
 //
-// Nothing about the request or the group is checked again: the request being
+// Nothing about the request or the chat is checked again: the request being
 // open, the payer's unpaid share or their not having contributed, the amount,
 // the currency and the payee were judged when the payment was validated (see
 // intent.Integration), and the payment has happened since. So the payment is
 // recorded whatever the request's status now (a close or an expiry in between
 // must not lose a payment; the store records a payment whatever the status),
-// and the message lands whoever has left the group. A share the creator
+// and the message lands whoever has left a group. A share the creator
 // marked paid by hand in between is replaced by this payment (see
 // paymentrequest.PaidShareSupersedes), so the record shows the money that
 // arrived. A share already paid by this payment, or a contribution already
@@ -259,13 +261,15 @@ func (e *Executor) recordReactionBoost(ctx context.Context, record *ocp_task.Rec
 // message is still sent: the money moved either way, and the message records
 // that it did.
 //
-// A record that changed the request is announced on the group's topic
-// (paymentrequest.PublishSharePaid, or PublishContribution) before the
-// message is sent; a no-op is not, since a change is announced at the version
-// it produced and a repeat does not know which version that was. A record
-// whose run stopped before announcing it is therefore never announced, and
-// clients reconcile it from the cash message, which is durable and names the
-// request.
+// A record that changed the request is announced (paymentrequest.Publisher's
+// SharePaid, or Contribution: on a group's topic, or to a DM's members) before
+// the message is sent; a no-op is not, since a change is announced at the
+// version it produced and a repeat does not know which version that was. A
+// record whose run stopped before announcing it is therefore never announced,
+// and clients reconcile it from the cash message, which is durable and names
+// the request. That includes a DM's announcement whose read of the DM's
+// members failed, which fails the run: its retry records nothing new and
+// sends the message.
 //
 // The payment is recorded before the message is sent, so a failure between
 // the two is retried as a no-op record and then the one message; the reverse
@@ -276,8 +280,9 @@ func (e *Executor) recordReactionBoost(ctx context.Context, record *ocp_task.Rec
 // sendCashMessage). Concurrent runs of the task are safe for the same
 // reasons: the store's writes are conditional, so one records and announces
 // and the other is a no-op, and the sends dedupe. Refusals that a validated
-// payment never produces (a request that does not exist, a payer with no
-// share, a payment to several people) are returned like any failure, so they
+// payment never produces (a request that does not exist, or that was made in
+// another chat than the one the payment names, a payer with no share, a
+// payment to several people) are returned like any failure, so they
 // are retried and surfaced rather than dropping the record of a payment that
 // was made. That includes a payment whose intent is not the one the store
 // holds for the payer (the store refuses it, see
@@ -303,8 +308,8 @@ func (e *Executor) recordRequestedPayment(ctx context.Context, record *ocp_task.
 	}
 
 	chatID := payment.chatMetadata.GetChatId()
-	if !chat.IsGroupChatID(chatID) {
-		return errors.New("chat id is not a group")
+	if !chat.IsGroupChatID(chatID) && len(chatID.GetValue()) != chat.DmChatIDSize {
+		return errors.New("chat id is not a group or a dm")
 	}
 
 	requestID := requested.GetPaymentRequestId()
@@ -313,6 +318,13 @@ func (e *Executor) recordRequestedPayment(ctx context.Context, record *ocp_task.
 		// paymentrequest.ErrNotFound included: a validated payment never
 		// produces it, so it is surfaced, not dropped.
 		return fmt.Errorf("failed to get payment request: %w", err)
+	}
+	// The message lands in the chat the payment names, which validation
+	// held to the request's; a payment naming any other, which only a path
+	// that skipped validation produces, is refused here too, rather than
+	// recorded with its message posted into a chat the request is not in.
+	if !bytes.Equal(r.ChatID.GetValue(), chatID.GetValue()) {
+		return errors.New("payment request was not made in the chat")
 	}
 
 	// The payment was made when its intent was created, not when this task
@@ -335,7 +347,9 @@ func (e *Executor) recordRequestedPayment(ctx context.Context, record *ocp_task.
 			return fmt.Errorf("failed to record contribution: %w", err)
 		}
 		if changed {
-			paymentrequest.PublishContribution(e.chatEventBus, r, payment.senderUserID, paid, now)
+			if err := e.requestEvents.Contribution(ctx, r, payment.senderUserID, paid, now); err != nil {
+				return fmt.Errorf("failed to announce contribution: %w", err)
+			}
 		}
 	} else {
 		r, changed, completed, err := e.requests.PayShare(ctx, requestID, payment.senderUserID, paid, now)
@@ -346,7 +360,9 @@ func (e *Executor) recordRequestedPayment(ctx context.Context, record *ocp_task.
 			return fmt.Errorf("failed to mark share paid: %w", err)
 		}
 		if changed {
-			paymentrequest.PublishSharePaid(e.chatEventBus, r, payment.senderUserID, completed, now)
+			if err := e.requestEvents.SharePaid(ctx, r, payment.senderUserID, completed, now); err != nil {
+				return fmt.Errorf("failed to announce share paid: %w", err)
+			}
 		}
 	}
 
@@ -530,9 +546,13 @@ type cashReturn struct {
 // effects are Send's.
 //
 // Idempotency under at-least-once delivery comes from the messaging layer:
-// sends dedupe on (chatID, clientMessageID), and the client message ID is the
-// task's UUID, which is stable across retries. A replayed send keeps the
-// message and return ID the first send stored.
+// sends dedupe on (chatID, clientMessageID) for the same sender, and the
+// client message ID is the task's UUID and the sender the payer, both stable
+// across retries. A replayed send keeps the message and return ID the first
+// send stored. A send whose ID names another sender's message would be
+// refused (messaging.ErrClientMessageIDTaken) on every retry, but the task's
+// UUID is drawn at random and reaches no client, so no one else can send
+// with it first.
 func (e *Executor) sendCashMessage(ctx context.Context, chatID *commonpb.ChatId, payment *chatPayment, ret cashReturn) error {
 	cash := &messagingpb.CashContent{
 		IntentId:    &commonpb.IntentId{Value: payment.rawIntentID},

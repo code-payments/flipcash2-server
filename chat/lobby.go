@@ -22,6 +22,7 @@ import (
 
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/push"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // The lobby: how a user is admitted to a private group (see Chat.IsPrivate and
@@ -528,12 +529,12 @@ func (s *Server) hydrateLobbyMembers(ctx context.Context, entries []LobbyEntry) 
 	publicKeys := make([]*commonpb.PublicKey, len(entries))
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		publicProfiles, err = s.profiles.GetLimitedPublicProfilesForRow(gctx, userIDs)
+		publicProfiles, err = s.profiles.GetLimitedPublicProfilesForRow(ocp_metrics.NewGoroutineContext(gctx), userIDs)
 		return err
 	})
 	for i, userID := range userIDs {
 		g.Go(func() error {
-			keys, err := s.accounts.GetPubKeys(gctx, userID)
+			keys, err := s.accounts.GetPubKeys(ocp_metrics.NewGoroutineContext(gctx), userID)
 			if err != nil {
 				return err
 			}
@@ -578,7 +579,7 @@ func (s *Server) sendLobbyPush(ctx context.Context, log *zap.Logger, send func(c
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lobbyPushTimeout)
 	go func() {
 		defer cancel()
-		if err := send(ctx); err != nil {
+		if err := send(ocp_metrics.NewGoroutineContext(ctx)); err != nil {
 			log.With(zap.Error(err)).Warn("Failure sending lobby push")
 		}
 	}()

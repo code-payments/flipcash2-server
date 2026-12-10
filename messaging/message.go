@@ -24,7 +24,23 @@ import (
 	"github.com/code-payments/flipcash2-server/paymentrequest"
 	"github.com/code-payments/flipcash2-server/poll"
 	"github.com/code-payments/flipcash2-server/redact"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
+
+// maxMessagesPerPage is the most messages a GetMessages page carries: the
+// response's validated cap on its MessageBatch.
+const maxMessagesPerPage = 100
+
+// pageOptions converts a request's QueryOptions into store options, with the
+// page size clamped to max. A request's page_size may be larger than the
+// response can carry (common.v1.QueryOptions allows up to 1024), and a larger
+// page would cost the full read and then fail the response's validation, so
+// it is clamped rather than refused, as QueryOptions allows ("Server may
+// choose to return less items").
+func pageOptions(protoOptions *commonpb.QueryOptions, max int) []database.QueryOption {
+	opts := database.FromProtoQueryOptions(protoOptions)
+	return append(opts, database.WithLimit(min(database.ApplyQueryOptions(opts...).Limit, max)))
+}
 
 func (s *Server) GetMessage(ctx context.Context, req *messagingpb.GetMessageRequest) (*messagingpb.GetMessageResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
@@ -86,8 +102,7 @@ func (s *Server) GetMessages(ctx context.Context, req *messagingpb.GetMessagesRe
 		}
 		msgs, err = s.messages.GetMessagesByRefs(ctx, refs)
 	} else {
-		opts := database.FromProtoQueryOptions(req.GetOptions())
-		msgs, err = s.messages.GetMessages(ctx, req.ChatId, opts...)
+		msgs, err = s.messages.GetMessages(ctx, req.ChatId, pageOptions(req.GetOptions(), maxMessagesPerPage)...)
 	}
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure getting messages")
@@ -133,7 +148,9 @@ func (s *Server) present(ctx context.Context, log *zap.Logger, read messageRead,
 		wg        sync.WaitGroup
 		reactions map[uint64]*messagingpb.ReactionSummary
 	)
-	wg.Go(func() { reactions = s.reactionSummariesBestEffort(ctx, log, read, msgs) })
+	wg.Go(func() {
+		reactions = s.reactionSummariesBestEffort(ocp_metrics.NewGoroutineContext(ctx), log, read, msgs)
+	})
 	protos, err := presentMessages(ctx, log, s.media, read.reading, msgs)
 	wg.Wait()
 	if err != nil {
@@ -252,10 +269,10 @@ func (s *Server) SendMessage(ctx context.Context, req *messagingpb.SendMessageRe
 
 	// A payment request may be sent only by its creator, in its chat, but
 	// whatever its status and any number of times: it is live from creation,
-	// and sending it writes nothing on it (see canSendPaymentRequest). A
-	// private group's plaintext was refused above, as for a poll, and its
-	// requests travel inside encrypted content; a DM that reaches this is
-	// refused, since a request is only ever made in a group.
+	// and sending it writes nothing on it (see canSendPaymentRequest). Only a
+	// public group reaches this: a private group's plaintext, and a DM's, was
+	// refused above, as for a poll, and their requests travel inside encrypted
+	// content, which the server cannot check.
 	if requestID := sentPaymentRequestID(req.Content); requestID != nil {
 		allowed, err := canSendPaymentRequest(ctx, s.requests, req.ChatId, userID, requestID)
 		if err != nil {
@@ -277,14 +294,27 @@ func (s *Server) SendMessage(ctx context.Context, req *messagingpb.SendMessageRe
 		return &messagingpb.SendMessageResponse{Result: messagingpb.SendMessageResponse_DENIED}, nil
 	}
 
-	msgProto, err := s.sender.Send(ctx, req.ChatId, userID, req.Content, req.ClientMessageId, true)
-	if err != nil {
+	// The one send marked FromClient: the caller's client message ID is kept
+	// on the message and carried on every copy of it, so the caller's clients
+	// can match each copy to their pending send (see Message.client_message_id).
+	sent, err := s.sender.SendBatch(ctx, req.ChatId, []OutgoingMessage{{
+		SenderID:           userID,
+		Content:            req.Content,
+		ClientMessageID:    req.ClientMessageId,
+		CountsTowardUnread: true,
+		FromClient:         true,
+	}})
+	if errors.Is(err, ErrClientMessageIDTaken) {
+		// The ID names a message another sender sent in this chat, so this is
+		// no retry of the caller's, and is not answered with that message.
+		return &messagingpb.SendMessageResponse{Result: messagingpb.SendMessageResponse_DENIED}, nil
+	} else if err != nil {
 		return nil, err
 	}
 
 	return &messagingpb.SendMessageResponse{
 		Result:  messagingpb.SendMessageResponse_OK,
-		Message: msgProto,
+		Message: sent[0],
 	}, nil
 }
 

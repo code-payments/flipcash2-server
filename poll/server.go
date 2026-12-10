@@ -18,12 +18,12 @@ import (
 	moderationpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/moderation/v1"
 	pollpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/poll/v1"
 
-	ocp_data "github.com/code-payments/ocp-server/ocp/data"
-
 	"github.com/code-payments/flipcash2-server/auth"
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/moderation"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
+	ocp_data "github.com/code-payments/ocp-server/ocp/data"
 )
 
 // getPollsChatConcurrency bounds how many chats GetPolls checks the caller's
@@ -39,10 +39,12 @@ const getPollsChatConcurrency = 8
 //     the standing also says whether the chat takes the poll's text in
 //     plaintext (a public group) or encrypted under the chat key (a keyed
 //     private group).
-//   - Seeing a poll is reading the chat in full (Access.CanListen): its
+//   - Seeing a poll is reading the chat in full (Access.CanListen, asked
+//     through Access.Reads, which remembers a group member briefly): its
 //     members, and a non-member of a public group who satisfies its listener
 //     rules. An unsent poll is its creator's alone (see Poll.Live).
-//   - Voting is a member's alone (Access.IsMember), whatever the chat's
+//   - Voting is a member's alone (Access.IsMember, asked of the Access
+//     itself, so membership is read from the store), whatever the chat's
 //     speaker rules: a member who cannot send in the chat still votes.
 type Server struct {
 	log *zap.Logger
@@ -392,7 +394,7 @@ func (s *Server) GetPoll(ctx context.Context, req *pollpb.GetPollRequest) (*poll
 		return &pollpb.GetPollResponse{Result: pollpb.GetPollResponse_NOT_FOUND}, nil
 	}
 
-	canListen, err := s.access.CanListen(ctx, p.ChatID, userID)
+	canListen, err := s.access.Reads().CanListen(ctx, p.ChatID, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")
@@ -451,7 +453,7 @@ func (s *Server) GetPolls(ctx context.Context, req *pollpb.GetPollsRequest) (*po
 	eg.SetLimit(getPollsChatConcurrency)
 	for i, chatID := range chatIDs {
 		eg.Go(func() error {
-			canListen, err := s.access.CanListen(egCtx, chatID, userID)
+			canListen, err := s.access.Reads().CanListen(ocp_metrics.NewGoroutineContext(egCtx), chatID, userID)
 			listens[i] = canListen
 			return err
 		})

@@ -410,6 +410,11 @@ func testSuspicionTakeover(t *testing.T, s cluster.Store) {
 		// final beat (as production.go does): a beat observed after the report
 		// invalidates it (by design), which would silently push this test onto
 		// the one-minute liveness-window path and past the Eventually budget.
+		// final may not be final, though: Stop cancels A's in-flight beat on
+		// the client, but the store can still apply it after this read. So
+		// every try below files the report again, as every failed forward
+		// does in production: a late beat then costs one suspicion window,
+		// not the test.
 		final, ok := memberCounter(t, s, "instance-a")
 		require.True(t, ok)
 		require.Eventually(t, func() bool {
@@ -424,6 +429,7 @@ func testSuspicionTakeover(t *testing.T, s cluster.Store) {
 		b.ownership.NoteUnreachable("instance-a")
 
 		require.Eventually(t, func() bool {
+			b.ownership.NoteUnreachable("instance-a")
 			var claim *cluster.Claim
 			err := b.ownership.Do(ctx, testNamespace, key, func(_ context.Context, c *cluster.Claim) error {
 				claim = c
@@ -1175,8 +1181,18 @@ func testParallelDrain(t *testing.T, s cluster.Store) {
 		const keyCount = 200
 		const releaseDelay = 10 * time.Millisecond
 
+		// Liveness far above any store stall: this test is about drain
+		// parallelism, not liveness. Under the fast config a heartbeat stall
+		// of 400ms during the acquire loop (a busy store, a JVM pause) makes
+		// Do refuse with SelfHealthy false, and a session-gap purge would
+		// shed the owned set before the drain.
+		mCfg := fastMembershipConfig()
+		mCfg.LivenessWindow = time.Minute
+		mCfg.SelfUnhealthyAfter = time.Minute
+		mCfg.SessionGapThreshold = time.Minute
+
 		slow := &slowReleaseStore{Store: s, delay: releaseDelay}
-		a := startNode(t, slow, "instance-a", fastMembershipConfig(), fastOwnershipConfig())
+		a := startNode(t, slow, "instance-a", mCfg, fastOwnershipConfig())
 		waitForLiveMembers(t, a, 1)
 
 		for i := range keyCount {
@@ -1386,13 +1402,15 @@ func testIdleRelease(t *testing.T, s cluster.Store) {
 		require.Len(t, a.ownership.OwnedKeys(testNamespace), 1)
 
 		// The unused claim is flushed and released, keeping the claim table to
-		// the active working set.
+		// the active working set. The key leaves OwnedKeys only after
+		// ReleaseClaim has returned, so wait on that, not on the store: the
+		// store delete is seen first.
 		require.Eventually(t, func() bool {
-			_, err := s.GetClaim(ctx, testNamespace, key)
-			return errors.Is(err, cluster.ErrClaimNotFound)
+			return len(a.releasedKeys()) == 1 && len(a.ownership.OwnedKeys(testNamespace)) == 0
 		}, 5*time.Second, 10*time.Millisecond)
 		require.Equal(t, []string{string(key)}, a.releasedKeys())
-		require.Empty(t, a.ownership.OwnedKeys(testNamespace))
+		_, err := s.GetClaim(ctx, testNamespace, key)
+		require.ErrorIs(t, err, cluster.ErrClaimNotFound)
 
 		// The next demand re-acquires transparently.
 		var claim *cluster.Claim

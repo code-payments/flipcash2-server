@@ -14,6 +14,7 @@ import (
 
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/model"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // broadcastTimeout bounds the synchronous part of a chat update: loading a
@@ -119,7 +120,7 @@ func (s *Sender) publishChatUpdate(
 	// already out on the event bus above, so the caller has nothing left to
 	// wait for, and a group send's latency no longer scales with its
 	// membership.
-	go s.pushSentMessages(ctx, log, chatID, members, sent)
+	go s.pushSentMessages(ocp_metrics.NewGoroutineContext(ctx), log, chatID, members, sent)
 }
 
 // sentMessages returns the messages an update introduces: the message_sent

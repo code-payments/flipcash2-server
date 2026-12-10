@@ -16,24 +16,32 @@ import (
 
 // Cache wraps a chat.Store, caching what is fixed at a chat's creation and so
 // can never go stale: DM membership checks, a DM's member list, a DM's opening
-// intent (see GetDmOpeningIntentID), and a private group's rules read (its creator and privacy; see GetGroupRules). A public
-// group's rules are not held, since an edit may change them. A DM's
-// membership never changes, so a confirmed DM
-// member, and the DM's member pair, are safe to cache. Group membership is
-// mutable — and can be mutated by other processes, which this cache can never
-// observe — so group membership checks and member lists always defer to the
-// backing store. The rest of the store is passed straight through, viewer
-// state (archives and restrictions included), activity reads, key
-// envelopes, invites and pins included: a user's state is theirs, or their
-// group creator's, to change at any time, a group's recent senders change
-// with every send, and both reads are already one strongly consistent query,
-// so nothing of either is held.
+// intent (see GetDmOpeningIntentID), and a private group's rules read (its
+// creator and privacy; see GetGroupRules). A public group's rules are not
+// held, since an edit may change them. A DM's membership never changes, so a
+// confirmed DM member, and the DM's member pair, are safe to cache. Group
+// membership is mutable — and can be mutated by other processes, which this
+// cache can never observe — so group membership checks and member lists always
+// defer to the backing store. (Above the store, chat.Access remembers a
+// positive group membership for a few seconds on its Reads view, for reads of
+// a chat's content alone; see chat.Access. Nothing here does.) The rest of the
+// store is passed straight through, viewer state (archives and restrictions
+// included), activity reads, key envelopes, invites and pins included: a
+// user's state is theirs, or their group creator's, to change at any time, a
+// group's recent senders change with every send, and both reads are already
+// one strongly consistent query, so nothing of either is held.
 //
 // One thing is held that is not fixed at creation: a lower bound on each
 // activity record, so a throttled send costs no store request (see
-// RecordSend). It can
-// be out of date but never wrong in the direction that matters, because the
-// record only moves forward.
+// RecordSend). It can be out of date but never wrong in the direction that
+// matters, because the record only moves forward.
+//
+// Nothing is held for the life of the process. What is fixed at creation is
+// never stale, but a process sees every chat its users touch, so each of
+// those entries is dropped once it has gone unread for idleTTL, which bounds
+// the cache by what is in use rather than by everything ever read. An entry
+// that is dropped costs its next read one store request, and is held again
+// from it.
 type Cache struct {
 	db                chat.Store
 	memberCache       *ttlcache.Cache
@@ -43,6 +51,10 @@ type Cache struct {
 	sendActivityCache *ttlcache.Cache
 }
 
+// idleTTL is how long an entry fixed at creation is held after its last read
+// (see Cache).
+const idleTTL = time.Hour
+
 func NewInCache(db chat.Store) chat.Store {
 	sendActivityCache := ttlcache.NewCache()
 	// An entry stops being able to answer a send once its interval is up, so
@@ -51,12 +63,20 @@ func NewInCache(db chat.Store) chat.Store {
 	sendActivityCache.SkipTtlExtensionOnHit(true)
 	return &Cache{
 		db:                db,
-		memberCache:       ttlcache.NewCache(),
-		dmMembersCache:    ttlcache.NewCache(),
-		openingCache:      ttlcache.NewCache(),
-		rulesCache:        ttlcache.NewCache(),
+		memberCache:       newIdleCache(),
+		dmMembersCache:    newIdleCache(),
+		openingCache:      newIdleCache(),
+		rulesCache:        newIdleCache(),
 		sendActivityCache: sendActivityCache,
 	}
+}
+
+// newIdleCache returns a cache whose entries are dropped once unread for
+// idleTTL; a read extends an entry's life (see Cache).
+func newIdleCache() *ttlcache.Cache {
+	c := ttlcache.NewCache()
+	c.SetTTL(idleTTL)
+	return c
 }
 
 func (c *Cache) PutChat(ctx context.Context, ch *chat.Chat) error {
@@ -194,8 +214,8 @@ func (c *Cache) GetGroupRosterSummaries(ctx context.Context, chatIDs []*commonpb
 	return c.db.GetGroupRosterSummaries(ctx, chatIDs)
 }
 
-// GetGroupRules is cached for a private group, forever, and never for a
-// public one. A private group's read is its creator and its privacy, with no
+// GetGroupRules is cached for a private group, until it goes unread for
+// idleTTL, and never for a public one. A private group's read is its creator and its privacy, with no
 // rules (see chat.RuleSet), all fixed at creation, so a cached entry is never
 // stale. A public group's minimum balances may be changed by an edit (see
 // chat.GroupEdit) made by any process, which this cache could never observe,
@@ -221,8 +241,11 @@ func (c *Cache) GetGroupRules(ctx context.Context, chatID *commonpb.ChatId) (cha
 }
 
 func (c *Cache) IsMember(ctx context.Context, chatID *commonpb.ChatId, userID *commonpb.UserId) (bool, error) {
-	// Group membership is mutable, so it is never cached: a stale positive
-	// would let a removed member keep reading and sending.
+	// Group membership is mutable, so it is never cached here: a stale
+	// positive would let a removed member keep reading and sending, and every
+	// gate on a write or a send reads through this. Only chat.Access's Reads
+	// view remembers a positive, briefly and for reads alone (see
+	// chat.Access).
 	if chat.IsGroupChatID(chatID) {
 		return c.db.IsMember(ctx, chatID, userID)
 	}

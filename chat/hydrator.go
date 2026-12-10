@@ -18,6 +18,7 @@ import (
 
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/redact"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // Hydrator builds chats' proto metadata (see hydrate): the one projection of
@@ -205,7 +206,10 @@ const (
 //
 // Pointers are populated for every hydrated member: both parties of a DM, and
 // the viewer in a group. The viewer's own READ pointer is what lets a client
-// compute its unread count. Other group members' pointers are stored but never
+// compute its unread count, from the unread_seq it usually carries (see
+// messaging.Store.AdvancePointer) and the last message's, with no fetch of
+// the message at the pointer. Pointers pass through as the messaging reader
+// returns them. Other group members' pointers are stored but never
 // surfaced: they are not broadcast in real time (see
 // messaging.Server.AdvancePointer), and hydrating them would cost two keyed
 // reads per member, growing with the roster.
@@ -390,61 +394,61 @@ func (h *Hydrator) hydrate(ctx context.Context, viewerID *commonpb.UserId, stand
 	g, gctx := errgroup.WithContext(ctx)
 	if len(msgRefs) > 0 {
 		g.Go(func() (err error) {
-			lastMessages, err = h.messaging.LastMessages(gctx, msgRefs)
+			lastMessages, err = h.messaging.LastMessages(ocp_metrics.NewGoroutineContext(gctx), msgRefs)
 			return err
 		})
 	}
 	g.Go(func() (err error) {
-		rosterSummaries, err = h.chats.GetGroupRosterSummaries(gctx, groupChatIDs)
+		rosterSummaries, err = h.chats.GetGroupRosterSummaries(ocp_metrics.NewGoroutineContext(gctx), groupChatIDs)
 		return err
 	})
 	if len(pointerRefs) > 0 {
 		g.Go(func() (err error) {
-			pointers, err = h.messaging.Pointers(gctx, pointerRefs)
+			pointers, err = h.messaging.Pointers(ocp_metrics.NewGoroutineContext(gctx), pointerRefs)
 			return err
 		})
 	}
 	if len(seqChatIDs) > 0 {
 		g.Go(func() (err error) {
-			latestEventSeqs, err = h.messaging.LatestEventSequences(gctx, seqChatIDs)
+			latestEventSeqs, err = h.messaging.LatestEventSequences(ocp_metrics.NewGoroutineContext(gctx), seqChatIDs)
 			return err
 		})
 	}
 	g.Go(func() (err error) {
-		phoneNumbersByUserId, err = h.profiles.GetPhoneNumbers(gctx, privateProfileUserIDs)
+		phoneNumbersByUserId, err = h.profiles.GetPhoneNumbers(ocp_metrics.NewGoroutineContext(gctx), privateProfileUserIDs)
 		return err
 	})
 	g.Go(func() (err error) {
-		publicProfilesByUserId, err = h.profiles.GetLimitedPublicProfilesForRow(gctx, userIDs)
+		publicProfilesByUserId, err = h.profiles.GetLimitedPublicProfilesForRow(ocp_metrics.NewGoroutineContext(gctx), userIDs)
 		return err
 	})
 	if len(peerIDs) > 0 {
 		g.Go(func() (err error) {
-			blockedPeers, err = h.blocklist.GetBlocked(gctx, viewerID, peerIDs)
+			blockedPeers, err = h.blocklist.GetBlocked(ocp_metrics.NewGoroutineContext(gctx), viewerID, peerIDs)
 			return err
 		})
 	}
 	if standing.IsMember {
 		g.Go(func() (err error) {
-			viewerStates, err = h.chats.GetViewerStates(gctx, viewerID, chatIDs)
+			viewerStates, err = h.chats.GetViewerStates(ocp_metrics.NewGoroutineContext(gctx), viewerID, chatIDs)
 			return err
 		})
 	}
 	if len(pictureBlobIDs) > 0 {
 		g.Go(func() (err error) {
-			pictureRenditions, err = h.media.ResolveRenditions(gctx, pictureBlobIDs)
+			pictureRenditions, err = h.media.ResolveRenditions(ocp_metrics.NewGoroutineContext(gctx), pictureBlobIDs)
 			return err
 		})
 	}
 	if len(lobbyChatIDs) > 0 {
 		g.Go(func() (err error) {
-			lobbyEntries, err = h.chats.GetLobbyEntries(gctx, viewerID, lobbyChatIDs)
+			lobbyEntries, err = h.chats.GetLobbyEntries(ocp_metrics.NewGoroutineContext(gctx), viewerID, lobbyChatIDs)
 			return err
 		})
 	}
 	if len(holdingsChatIDs) > 0 {
 		g.Go(func() (err error) {
-			holdings, err = h.chats.GetGroupHoldings(gctx, holdingsChatIDs)
+			holdings, err = h.chats.GetGroupHoldings(ocp_metrics.NewGoroutineContext(gctx), holdingsChatIDs)
 			return err
 		})
 	}
@@ -452,7 +456,8 @@ func (h *Hydrator) hydrate(ctx context.Context, viewerID *commonpb.UserId, stand
 		// The latest pinned messages are named by the summaries, so the two
 		// reads are one after the other, together beside the rest.
 		g.Go(func() (err error) {
-			pinSummaries, err = h.chats.GetPinSummaries(gctx, chatIDs)
+			ctx := ocp_metrics.NewGoroutineContext(gctx)
+			pinSummaries, err = h.chats.GetPinSummaries(ctx, chatIDs)
 			if err != nil {
 				return err
 			}
@@ -462,7 +467,7 @@ func (h *Hydrator) hydrate(ctx context.Context, viewerID *commonpb.UserId, stand
 					refs = append(refs, MessageRef{ChatID: chatID, MessageID: latest.MessageID})
 				}
 			}
-			pinnedMessages, err = readPinnedMessages(gctx, h.messaging, reading, nil, refs)
+			pinnedMessages, err = readPinnedMessages(ctx, h.messaging, reading, nil, refs)
 			return err
 		})
 	}

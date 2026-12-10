@@ -1597,10 +1597,16 @@ func TestIntegration_AllowCreation_RequestedPayment(t *testing.T) {
 		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(groupID, request, payerKeys, creatorKeys, "eur", 0.9), nil, nil), "request's currency")
 	})
 
+	// A group's request paid naming the DM between the payer and the
+	// creator is a request paid in a chat it was not made in; a chat ID
+	// that is neither a group's nor a DM's is refused outright.
 	t.Run("denied_dm_chat_id", func(t *testing.T) {
 		dmChatID := chat.MustDeriveDmChatID(chatpb.ChatType_DM, payerUserID, creatorUserID)
 		err := e.integration.AllowCreation(e.ctx, pay(dmChatID, request, payerKeys, creatorKeys, "usd", 1.0), nil, nil)
-		require.ErrorContains(t, err, "not a group")
+		require.ErrorContains(t, err, "payment request was not made in the chat")
+
+		err = e.integration.AllowCreation(e.ctx, pay(&commonpb.ChatId{Value: make([]byte, 20)}, request, payerKeys, creatorKeys, "usd", 1.0), nil, nil)
+		require.ErrorContains(t, err, "not a group or a dm")
 	})
 
 	// The request must have been made in the chat the payment names, even
@@ -2030,6 +2036,114 @@ func TestIntegration_AllowCreation_RequestedPayment_Collection(t *testing.T) {
 		require.NoError(t, err)
 		record.AppMetadata = appMetadata
 		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, record, nil, nil), "only supported for reaction boosts and group payments")
+	})
+}
+
+// A collection made in a DM is paid exactly as a group's is, by the DM's
+// other member alone, once, under the intent ID issued to them, naming the
+// DM it was made in, with no DM fee; and never by or to the team account.
+func TestIntegration_AllowCreation_RequestedPayment_DmCollection(t *testing.T) {
+	e := newIntegrationEnv(t)
+
+	creatorUserID, creatorKeys := e.bindUser(t)
+	payerUserID, payerKeys := e.bindUser(t)
+	outsiderUserID, outsiderKeys := e.bindUser(t)
+
+	putDm := func(a, b *commonpb.UserId) *commonpb.ChatId {
+		chatID := chat.MustDeriveDmChatID(chatpb.ChatType_DM, a, b)
+		require.NoError(t, e.chats.PutChat(e.ctx, &chat.Chat{
+			ID:      chatID,
+			Type:    chatpb.ChatType_DM,
+			Members: []*commonpb.UserId{a, b},
+		}))
+		return chatID
+	}
+	dmID := putDm(creatorUserID, payerUserID)
+	endsAt := time.Now().Add(time.Hour)
+
+	newCollection := func(amount float64) *paymentrequest.PaymentRequest {
+		r := e.putCollection(t, dmID, creatorUserID, "usd", endsAt, time.Now(), amount)
+		require.True(t, r.IsDM())
+		return r
+	}
+	pay := func(chatID *commonpb.ChatId, r *paymentrequest.PaymentRequest, from, to model.KeyPair, amount float64, intentID []byte) *ocp_intent.Record {
+		record := dmPaymentIntentRecord(t, requestedPaymentMetadata(chatID, r.ID), base58.Encode(from.Public()), base58.Encode(to.Public()))
+		record.SendPublicPaymentMetadata.ExchangeCurrency = currency_lib.Code("usd")
+		record.SendPublicPaymentMetadata.NativeAmount = amount
+		record.IntentId = base58.Encode(intentID)
+		return record
+	}
+
+	// The other member pays, under the ID issued to them, any amount the
+	// collection asks: no DM fee applies to a DM that exists.
+	t.Run("valid", func(t *testing.T) {
+		r := newCollection(1.0)
+		require.NoError(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, payerKeys, creatorKeys, 1.0, e.issue(t, r, payerUserID)), nil, nil))
+
+		small := newCollection(0.01)
+		require.NoError(t, e.integration.AllowCreation(e.ctx, pay(dmID, small, payerKeys, creatorKeys, 0.01, e.issue(t, small, payerUserID)), nil, nil))
+
+		tasks, err := e.integration.GetTasksToSchedule(e.ctx, pay(dmID, r, payerKeys, creatorKeys, 1.0, e.issue(t, r, payerUserID)))
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		assert.Equal(t, intent.TaskTypeRecordRequestedPayment, tasks[0].Type)
+	})
+
+	// Once recorded, a second payment is refused, even under the same ID.
+	t.Run("denied_second_payment", func(t *testing.T) {
+		r := newCollection(1.0)
+		intentID := e.issue(t, r, payerUserID)
+		require.NoError(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, payerKeys, creatorKeys, 1.0, intentID), nil, nil))
+		_, changed, err := e.requests.RecordContribution(e.ctx, r.ID, payerUserID, &paymentrequestpb.Paid{
+			PaidAt: timestamppb.Now(),
+			How:    &paymentrequestpb.Paid_Intent{Intent: &commonpb.IntentId{Value: intentID}},
+		}, time.Now())
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, payerKeys, creatorKeys, 1.0, intentID), nil, nil), "payer has already contributed")
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, payerKeys, creatorKeys, 1.0, model.MustGenerateKeyPair().Public()), nil, nil), "payer has already contributed")
+	})
+
+	// The payment must name the DM the request was made in: not another DM
+	// of the payer's or the creator's, nor a group both are in.
+	t.Run("denied_wrong_chat", func(t *testing.T) {
+		r := newCollection(1.0)
+		intentID := e.issue(t, r, payerUserID)
+		for name, chatID := range map[string]*commonpb.ChatId{
+			"the payer's other dm":   putDm(payerUserID, outsiderUserID),
+			"the creator's other dm": putDm(creatorUserID, outsiderUserID),
+			"a shared group":         e.putGroup(t, creatorUserID, payerUserID),
+		} {
+			require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(chatID, r, payerKeys, creatorKeys, 1.0, intentID), nil, nil), "payment request was not made in the chat", name)
+		}
+
+		// And a group's request is not paid naming a DM.
+		groupID := e.putGroup(t, creatorUserID, payerUserID)
+		inGroup := e.putCollection(t, groupID, creatorUserID, "usd", endsAt, time.Now(), 1.0)
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, inGroup, payerKeys, creatorKeys, 1.0, e.issue(t, inGroup, payerUserID)), nil, nil), "payment request was not made in the chat")
+	})
+
+	// The creator never pays their own request, and no one else was issued
+	// an ID, so the other member alone pays.
+	t.Run("denied_others", func(t *testing.T) {
+		r := newCollection(1.0)
+		payerID := e.issue(t, r, payerUserID)
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, creatorKeys, creatorKeys, 1.0, payerID), nil, nil), "payer is the request's creator")
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, outsiderKeys, creatorKeys, 1.0, payerID), nil, nil), "payer was issued no payment intent id")
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, payerKeys, outsiderKeys, 1.0, payerID), nil, nil), "payment must be to the request's creator")
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(dmID, r, payerKeys, creatorKeys, 2.0, payerID), nil, nil), "payment must pay the collection's amount exactly")
+	})
+
+	// No request is made in a DM with the team account, but were one stored
+	// there, it is paid neither by the team nor to it.
+	t.Run("team_account", func(t *testing.T) {
+		teamDm := putDm(creatorUserID, e.team)
+
+		toTeam := e.putCollection(t, teamDm, e.team, "usd", endsAt, time.Now(), 1.0)
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(teamDm, toTeam, creatorKeys, e.teamKeys, 1.0, e.issue(t, toTeam, creatorUserID)), nil, nil), "flipcash team")
+
+		byTeam := e.putCollection(t, teamDm, creatorUserID, "usd", endsAt, time.Now(), 1.0)
+		require.ErrorContains(t, e.integration.AllowCreation(e.ctx, pay(teamDm, byTeam, e.teamKeys, creatorKeys, 1.0, e.issue(t, byTeam, e.team)), nil, nil), "flipcash team")
 	})
 }
 

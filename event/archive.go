@@ -16,6 +16,7 @@ import (
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/cluster"
 	"github.com/code-payments/flipcash2-server/model"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // A user stream and the user's archive (see chat/archive.go and the proto's
@@ -137,7 +138,7 @@ func (s *Server) followArchiveRequest(ctx context.Context, log *zap.Logger, sess
 	var membershipsErr error
 	var reads sync.WaitGroup
 	reads.Go(func() {
-		memberships, membershipsErr = s.chats.GetGroupMembershipsForUser(ctx, userID, chat.FolderArchived)
+		memberships, membershipsErr = s.chats.GetGroupMembershipsForUser(ocp_metrics.NewGoroutineContext(ctx), userID, chat.FolderArchived)
 	})
 	archives, archivesErr := s.chats.GetArchivedChats(ctx, userID)
 	reads.Wait()

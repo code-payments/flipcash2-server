@@ -7,9 +7,8 @@ import (
 	"google.golang.org/api/androidpublisher/v3"
 	"google.golang.org/api/option"
 
-	"github.com/code-payments/ocp-server/metrics"
-
 	"github.com/code-payments/flipcash2-server/iap"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -34,7 +33,7 @@ func NewAndroidVerifier(serviceAccountJSON []byte, pkgName string) iap.Verifier 
 }
 
 func (v *AndroidVerifier) VerifyReceipt(ctx context.Context, receipt, product string) (bool, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "VerifyReceipt")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "VerifyReceipt")
 	defer tracer.End()
 
 	res, err := func() (bool, error) {
@@ -77,7 +76,7 @@ func (v *AndroidVerifier) VerifyReceipt(ctx context.Context, receipt, product st
 }
 
 func (m *AndroidVerifier) GetReceiptIdentifier(ctx context.Context, receipt string) ([]byte, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "GetReceiptIdentifier")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "GetReceiptIdentifier")
 	defer tracer.End()
 
 	// For Android, the receipt is usually a purchase token.

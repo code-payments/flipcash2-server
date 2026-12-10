@@ -487,7 +487,9 @@ func (s *Server) chatAsSeenBy(ctx context.Context, log *zap.Logger, c *Chat, use
 	// members are on it — and otherwise by a keyed membership check rather
 	// than a scan of the member list, so a group's membership is never
 	// enumerated on behalf of a caller who turns out not to be a member — and,
-	// for a non-member of a group, the listener rules.
+	// for a non-member of a group, the listener rules. It is asked of the
+	// Access itself, never its Reads view: the metadata reports membership
+	// back, and a user who just left must not be told they are still in.
 	standing, err := s.access.ListenerStandingWithChat(ctx, c, userID, mode)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining chat standing")

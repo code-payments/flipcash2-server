@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -72,6 +73,7 @@ func RunServerTests(t *testing.T, badges badge.Store, blocklists blocklist.Store
 		// Messaging
 		testServer_SendAndGet,
 		testServer_SendMessage_Idempotent,
+		testServer_ClientMessageID,
 		testServer_SendReply,
 		testServer_SendMessage_DisallowedContent,
 		testServer_SendMedia,
@@ -98,6 +100,7 @@ func RunServerTests(t *testing.T, badges badge.Store, blocklists blocklist.Store
 		testServer_GetMessage_NotFound,
 		testServer_GetMessages_NotFound,
 		testServer_GetMessages_Paging,
+		testServer_PageSizeClamped,
 		testServer_GetMessages_ByIDs,
 		testServer_GetDelta,
 		testServer_GetDelta_ResetRequired,
@@ -107,6 +110,8 @@ func RunServerTests(t *testing.T, badges badge.Store, blocklists blocklist.Store
 		testServer_AdvancePointer,
 		testServer_AdvancePointer_PointerTypes,
 		testServer_AdvancePointer_GroupNotBroadcast,
+		testServer_AdvancePointer_UnreadSeq,
+		testServer_BatchAdvancePointer,
 		// Reactions
 		testServer_Reactions,
 		testServer_Reactions_Reactors,
@@ -565,6 +570,12 @@ func (e *serverEnv) advancePointerInChat(keys model.KeyPair, chatID *commonpb.Ch
 	return e.client.AdvancePointer(e.ctx, req)
 }
 
+func (e *serverEnv) batchAdvancePointer(keys model.KeyPair, advances ...*messagingpb.BatchAdvancePointerRequest_Advance) (*messagingpb.BatchAdvancePointerResponse, error) {
+	req := &messagingpb.BatchAdvancePointerRequest{Advances: advances}
+	require.NoError(e.t, keys.Auth(req, &req.Auth))
+	return e.client.BatchAdvancePointer(e.ctx, req)
+}
+
 // --- reactions ---
 
 func (e *serverEnv) addReaction(keys model.KeyPair, msgID *messagingpb.MessageId, emoji string) (*messagingpb.AddReactionResponse, error) {
@@ -779,6 +790,38 @@ func (e *serverEnv) waitForPointerUpdate(recipient *commonpb.UserId, pointerType
 	e.waitForChatUpdate(recipient, func(u *eventpb.ChatUpdate) bool {
 		return u.PointerUpdates != nil && hasPointer(u.PointerUpdates.Pointers, pointerType, actor, value)
 	})
+}
+
+// pointerUpdate blocks until recipient observes actor's pointer of the given
+// type advanced to value, and returns the pointer the update carried.
+func (e *serverEnv) pointerUpdate(recipient *commonpb.UserId, pointerType messagingpb.Pointer_Type, actor *commonpb.UserId, value uint64) *messagingpb.Pointer {
+	var found *messagingpb.Pointer
+	e.waitForChatUpdate(recipient, func(u *eventpb.ChatUpdate) bool {
+		if u.PointerUpdates == nil {
+			return false
+		}
+		for _, p := range u.PointerUpdates.Pointers {
+			if p.Type == pointerType && bytes.Equal(p.UserId.Value, actor.Value) && p.Value.Value == value {
+				found = p
+				return true
+			}
+		}
+		return false
+	})
+	return found
+}
+
+// storedPointer returns actor's stored pointer of the given type in the chat,
+// or nil when they have none.
+func (e *serverEnv) storedPointer(messages messaging.Store, chatID *commonpb.ChatId, pointerType messagingpb.Pointer_Type, actor *commonpb.UserId) *messagingpb.Pointer {
+	pointers, err := messages.GetPointers(e.ctx, chatID)
+	require.NoError(e.t, err)
+	for _, p := range pointers {
+		if p.Type == pointerType && bytes.Equal(p.UserId.Value, actor.Value) {
+			return p
+		}
+	}
+	return nil
 }
 
 // countPointerUpdates returns how many observed broadcasts carried actor's
@@ -1172,15 +1215,176 @@ func testServer_SendMessage_Idempotent(t *testing.T, badges badge.Store, blockli
 	require.NoError(t, err)
 	require.Equal(t, first.Message.MessageId.Value, again.Message.MessageId.Value)
 
+	// Another member's send carrying A's ID is no retry of A's: it is DENIED
+	// rather than answered with A's message. The next send taking the very
+	// next ID shows it persisted nothing.
+	denied, err := e.send(e.keysB, "not mine", clientID)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_DENIED, denied.Result)
+	require.Nil(t, denied.Message)
+
 	next, err := e.send(e.keysA, "hi again", generateClientID())
 	require.NoError(t, err)
 	require.Equal(t, first.Message.MessageId.Value+1, next.Message.MessageId.Value)
 
 	// The retried send must not re-run side effects (most importantly pushes, which
-	// ride the same broadcast). Wait for the follow-up message to reach userB, then
-	// check the first message was broadcast to them exactly once.
+	// ride the same broadcast). The bus delivers in no particular order, so wait
+	// for both messages to reach userB, give it a moment more for a duplicate to
+	// land, then check the first message was broadcast to them exactly once.
+	e.waitForNewMessage(e.userB, first.Message.MessageId.Value)
 	e.waitForNewMessage(e.userB, next.Message.MessageId.Value)
+	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, 1, e.countNewMessages(e.userB, first.Message.MessageId.Value))
+}
+
+// testServer_ClientMessageID: a message a user sends with SendMessage carries
+// the client message ID it was sent with on every copy, the send's response
+// and its retry's, the live event, the push, GetMessage, GetMessages and
+// GetDelta reads by any member, and an edit of it. A message the server
+// writes carries none, whether sent as a user or as the system, and neither
+// does a redacted copy.
+func testServer_ClientMessageID(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+	e.useOpenGroup(chats)
+	require.NoError(t, profiles.SetDisplayName(e.ctx, e.userA, "Alice"))
+
+	// sentEvent waits for the message_sent event of msgID to reach userB and
+	// returns its message.
+	sentEvent := func(msgID uint64) *messagingpb.Message {
+		t.Helper()
+		var found *messagingpb.Message
+		e.waitForChatUpdate(e.userB, func(u *eventpb.ChatUpdate) bool {
+			for _, ev := range u.GetEvents().GetEvents() {
+				for _, mut := range ev.GetMutations() {
+					if s := mut.GetMessageSent(); s != nil && s.MessageId.Value == msgID {
+						found = s
+						return true
+					}
+				}
+			}
+			return false
+		})
+		return found
+	}
+	// pushed waits for the push of msgID and returns the message it carries.
+	pushed := func(msgID uint64) *messagingpb.Message {
+		t.Helper()
+		var found *messagingpb.Message
+		require.Eventually(t, func() bool {
+			for _, p := range e.pusher.snapshot() {
+				if m := p.payload.GetChatMetadata().GetMessage(); m.GetMessageId().GetValue() == msgID {
+					found = m
+					return true
+				}
+			}
+			return false
+		}, 5*time.Second, 10*time.Millisecond)
+		return found
+	}
+
+	// The client's send carries its ID back, on the response, the event and
+	// the push alike, and its retry is answered with the same message.
+	clientID := generateClientID()
+	sent, err := e.send(e.keysA, "hello", clientID)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, sent.Result)
+	require.Equal(t, clientID.Value, sent.Message.GetClientMessageId().GetValue())
+	require.NoError(t, sent.Message.Validate())
+	again, err := e.send(e.keysA, "hello", clientID)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(sent.Message, again.Message))
+	msgID := sent.Message.MessageId.Value
+	require.True(t, proto.Equal(sent.Message, sentEvent(msgID)))
+	require.True(t, proto.Equal(sent.Message, pushed(msgID)))
+
+	// Server-authored sends carry none, as a user through Send or SendBatch
+	// or as the system, though each has a client message ID of its own.
+	byServer, err := e.sender.Send(e.ctx, e.chatID, e.userA, textContent("as alice"), generateClientID(), true)
+	require.NoError(t, err)
+	require.Nil(t, byServer.ClientMessageId)
+	batch, err := e.sender.SendBatch(e.ctx, e.chatID, []messaging.OutgoingMessage{
+		{SenderID: e.userA, Content: textContent("batched"), ClientMessageID: generateClientID(), CountsTowardUnread: true},
+	})
+	require.NoError(t, err)
+	require.Nil(t, batch[0].ClientMessageId)
+	require.NoError(t, e.sender.SendUserJoined(e.ctx, e.chatID, e.userB, chat.JoinedDirectly(), 1))
+	serverIDs := []uint64{byServer.MessageId.Value, batch[0].MessageId.Value, batch[0].MessageId.Value + 1}
+	joined, err := messages.GetMessage(e.ctx, e.chatID, &messagingpb.MessageId{Value: serverIDs[2]})
+	require.NoError(t, err)
+	require.NotNil(t, joined.Content[0].GetSystem().GetUserJoined())
+	for _, id := range serverIDs {
+		require.Nil(t, sentEvent(id).ClientMessageId, "message %d", id)
+	}
+	require.Nil(t, pushed(byServer.MessageId.Value).ClientMessageId)
+	require.Nil(t, pushed(batch[0].MessageId.Value).ClientMessageId)
+
+	// An edit keeps it, on the response and the edit's event.
+	edited, err := e.editMessage(e.keysA, sent.Message.MessageId, textContent("hello, edited"), sent.Message.EventSequence)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.EditMessageResponse_OK, edited.Result)
+	require.Equal(t, clientID.Value, edited.Message.GetClientMessageId().GetValue())
+	e.waitForChatUpdate(e.userB, func(u *eventpb.ChatUpdate) bool {
+		for _, ev := range u.GetEvents().GetEvents() {
+			for _, mut := range ev.GetMutations() {
+				if m := mut.GetMessageEdited(); m != nil && m.MessageId.Value == msgID {
+					return proto.Equal(edited.Message, m)
+				}
+			}
+		}
+		return false
+	})
+
+	// requireCarried checks a full read of the chat: the client's message
+	// carries its ID, every other none.
+	requireCarried := func(msgs []*messagingpb.Message) {
+		t.Helper()
+		require.Len(t, msgs, 4)
+		for _, m := range msgs {
+			require.False(t, m.Redacted)
+			if m.MessageId.Value == msgID {
+				require.Equal(t, clientID.Value, m.GetClientMessageId().GetValue())
+			} else {
+				require.Nil(t, m.ClientMessageId, "message %d", m.MessageId.Value)
+			}
+		}
+	}
+	// requireRedacted checks a redacted read of the chat: no copy carries one.
+	requireRedacted := func(msgs []*messagingpb.Message) {
+		t.Helper()
+		require.Len(t, msgs, 4)
+		for _, m := range msgs {
+			require.Nil(t, m.ClientMessageId, "message %d", m.MessageId.Value)
+		}
+	}
+
+	// Every read by either member carries it, and no redacted read does.
+	for _, keys := range []model.KeyPair{e.keysA, e.keysB} {
+		got, err := e.getMessage(keys, sent.Message.MessageId)
+		require.NoError(t, err)
+		require.Equal(t, messagingpb.GetMessageResponse_OK, got.Result)
+		require.True(t, proto.Equal(edited.Message, withoutReactions(got.Message)))
+		listed, err := e.getMessagesByOptions(keys, &commonpb.QueryOptions{})
+		require.NoError(t, err)
+		require.Equal(t, messagingpb.GetMessagesResponse_OK, listed.Result)
+		requireCarried(listed.Messages.Messages)
+		deltaResps, err := e.getDelta(keys, 0)
+		require.NoError(t, err)
+		deltaMsgs, _, _ := collectDelta(deltaResps)
+		requireCarried(deltaMsgs)
+
+		redacted, err := e.getMessageInChatWithMode(keys, e.chatID, sent.Message.MessageId, messagingpb.ViewMode_REDACTED)
+		require.NoError(t, err)
+		require.Equal(t, messagingpb.GetMessageResponse_OK, redacted.Result)
+		require.True(t, redacted.Message.Redacted)
+		require.Nil(t, redacted.Message.ClientMessageId)
+		listed, err = e.getMessagesByOptionsInChatWithMode(keys, e.chatID, &commonpb.QueryOptions{}, messagingpb.ViewMode_REDACTED)
+		require.NoError(t, err)
+		requireRedacted(listed.Messages.Messages)
+		deltaResps, err = e.getDeltaInChatWithMode(keys, e.chatID, 0, messagingpb.ViewMode_REDACTED)
+		require.NoError(t, err)
+		deltaMsgs, _, _ = collectDelta(deltaResps)
+		requireRedacted(deltaMsgs)
+	}
 }
 
 func testServer_SendReply(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
@@ -1718,6 +1922,19 @@ func testServer_SendBatch(t *testing.T, badges badge.Store, blocklists blocklist
 	require.NoError(t, err)
 	require.Equal(t, protoMessageIDs(sent), protoMessageIDs(replayed))
 	stored, err := messages.GetMessages(e.ctx, e.chatID)
+	require.NoError(t, err)
+	require.Len(t, stored, 3)
+
+	// The same batch naming another sender for one of its messages is no
+	// retry of it: refused with the store's sentinel, persisting nothing. A
+	// system send reusing a user's ID is refused the same way.
+	swapped := slices.Clone(outgoing)
+	swapped[1].SenderID = e.userA
+	_, err = e.sender.SendBatch(e.ctx, e.chatID, swapped)
+	require.ErrorIs(t, err, messaging.ErrClientMessageIDTaken)
+	_, err = e.sender.Send(e.ctx, e.chatID, nil, systemContent("joined"), outgoing[0].ClientMessageID, false)
+	require.ErrorIs(t, err, messaging.ErrClientMessageIDTaken)
+	stored, err = messages.GetMessages(e.ctx, e.chatID)
 	require.NoError(t, err)
 	require.Len(t, stored, 3)
 
@@ -2525,6 +2742,35 @@ func testServer_GetMessages_Paging(t *testing.T, badges badge.Store, blocklists 
 	require.Equal(t, []uint64{5, 4}, protoMessageIDs(desc.Messages.Messages))
 }
 
+// testServer_PageSizeClamped pins that a paged read asking for more than a
+// response can carry (QueryOptions allows a page_size of 1024, MessageBatch and
+// the summaries list at most 100) is answered with a full page of 100, not a
+// larger read that the response's validation would refuse.
+func testServer_PageSizeClamped(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+	e.useOpenGroup(chats)
+
+	const sent = 101
+	for i := 0; i < sent; i++ {
+		_, err := e.send(e.keysA, "m", generateClientID())
+		require.NoError(t, err)
+	}
+
+	opts := &commonpb.QueryOptions{PageSize: 1024, Order: commonpb.QueryOptions_ASC}
+
+	msgs, err := e.getMessagesByOptions(e.keysB, opts)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetMessagesResponse_OK, msgs.Result)
+	require.Len(t, msgs.Messages.Messages, 100)
+	require.EqualValues(t, 1, msgs.Messages.Messages[0].MessageId.Value)
+	require.EqualValues(t, 100, lastMessageID(msgs).Value)
+
+	summaries, err := e.getReactionSummariesByOptions(e.keysB, opts)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetReactionSummariesResponse_OK, summaries.Result)
+	require.Len(t, summaries.Summaries, 100)
+}
+
 func testServer_GetMessages_ByIDs(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
 	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
 	e.useOpenGroup(chats)
@@ -2858,6 +3104,205 @@ func testServer_AdvancePointer_GroupNotBroadcast(t *testing.T, badges badge.Stor
 	require.NoError(t, err)
 	require.Equal(t, messagingpb.AdvancePointerResponse_OK, dmResp.Result)
 	e.waitForPointerUpdate(e.userA, messagingpb.Pointer_READ, e.userB, dmSent.Message.MessageId.Value)
+}
+
+// testServer_BatchAdvancePointer pins that each of a batch's advances is
+// answered as AdvancePointer would answer it, in request order, across chats
+// and pointer types: one DENIED or MESSAGE_NOT_FOUND leaves the rest made,
+// DM advances broadcast and group ones are only stored, and a retried batch
+// is all no-ops that broadcast nothing.
+func testServer_BatchAdvancePointer(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+
+	userC, _ := e.addUser()
+	groupID := chat.MustGenerateGroupChatID()
+	require.NoError(t, chats.PutChat(e.ctx, &chat.Chat{
+		ID:           groupID,
+		Type:         chatpb.ChatType_GROUP,
+		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
+		Title:        "Pointers",
+		LastActivity: at(1),
+	}))
+	// A group userB is not in.
+	otherGroupID := chat.MustGenerateGroupChatID()
+	require.NoError(t, chats.PutChat(e.ctx, &chat.Chat{
+		ID:           otherGroupID,
+		Type:         chatpb.ChatType_GROUP,
+		Members:      []*commonpb.UserId{e.userA, userC},
+		Title:        "Not userB's",
+		LastActivity: at(1),
+	}))
+
+	m1, err := e.sendEncrypted(e.keysA, generateClientID())
+	require.NoError(t, err)
+	m2, err := e.sendEncrypted(e.keysA, generateClientID())
+	require.NoError(t, err)
+	groupSent, err := e.sendContentToChat(e.keysA, groupID, textContent("read me"), generateClientID())
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, groupSent.Result)
+	otherSent, err := e.sendContentToChat(e.keysA, otherGroupID, textContent("not for userB"), generateClientID())
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, otherSent.Result)
+
+	advance := func(chatID *commonpb.ChatId, pointerType messagingpb.Pointer_Type, value *messagingpb.MessageId) *messagingpb.BatchAdvancePointerRequest_Advance {
+		return &messagingpb.BatchAdvancePointerRequest_Advance{ChatId: chatID, PointerType: pointerType, NewValue: value}
+	}
+	advances := []*messagingpb.BatchAdvancePointerRequest_Advance{
+		advance(e.chatID, messagingpb.Pointer_DELIVERED, m2.Message.MessageId),
+		advance(e.chatID, messagingpb.Pointer_READ, m1.Message.MessageId),
+		advance(groupID, messagingpb.Pointer_READ, groupSent.Message.MessageId),
+		advance(otherGroupID, messagingpb.Pointer_READ, otherSent.Message.MessageId),
+		advance(e.chatID, messagingpb.Pointer_READ, &messagingpb.MessageId{Value: 999}),
+		// The same pointer again, further on: the higher value wins.
+		advance(e.chatID, messagingpb.Pointer_READ, m2.Message.MessageId),
+	}
+	want := []messagingpb.AdvancePointerResponse_Result{
+		messagingpb.AdvancePointerResponse_OK,
+		messagingpb.AdvancePointerResponse_OK,
+		messagingpb.AdvancePointerResponse_OK,
+		messagingpb.AdvancePointerResponse_DENIED,
+		messagingpb.AdvancePointerResponse_MESSAGE_NOT_FOUND,
+		messagingpb.AdvancePointerResponse_OK,
+	}
+
+	resp, err := e.batchAdvancePointer(e.keysB, advances...)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.BatchAdvancePointerResponse_OK, resp.Result)
+	require.Equal(t, want, resp.Results)
+
+	// The DM's advances are broadcast to the peer, the READ pointer at the
+	// higher of its two values.
+	e.waitForPointerUpdate(e.userA, messagingpb.Pointer_DELIVERED, e.userB, m2.Message.MessageId.Value)
+	e.waitForPointerUpdate(e.userA, messagingpb.Pointer_READ, e.userB, m2.Message.MessageId.Value)
+	dmPointers, err := messages.GetPointers(e.ctx, e.chatID)
+	require.NoError(t, err)
+	require.True(t, hasPointer(dmPointers, messagingpb.Pointer_DELIVERED, e.userB, m2.Message.MessageId.Value))
+	require.True(t, hasPointer(dmPointers, messagingpb.Pointer_READ, e.userB, m2.Message.MessageId.Value))
+
+	// The group's advance is stored, not broadcast; the denied one left no
+	// record.
+	groupPointers, err := messages.GetPointers(e.ctx, groupID)
+	require.NoError(t, err)
+	require.True(t, hasPointer(groupPointers, messagingpb.Pointer_READ, e.userB, groupSent.Message.MessageId.Value))
+	otherPointers, err := messages.GetPointers(e.ctx, otherGroupID)
+	require.NoError(t, err)
+	for _, p := range otherPointers {
+		require.NotEqual(t, e.userB.Value, p.UserId.Value, "a denied advance must leave no pointer")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	beforeDelivered := e.countPointerUpdates(e.userA, messagingpb.Pointer_DELIVERED, e.userB)
+	beforeRead := e.countPointerUpdates(e.userA, messagingpb.Pointer_READ, e.userB)
+	require.Zero(t, e.countPointerUpdates(userC, messagingpb.Pointer_READ, e.userB), "a group pointer advance must not broadcast")
+
+	// A retry gets the same answers and, every advance now a no-op,
+	// broadcasts nothing.
+	retry, err := e.batchAdvancePointer(e.keysB, advances...)
+	require.NoError(t, err)
+	require.Equal(t, want, retry.Results)
+
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, beforeDelivered, e.countPointerUpdates(e.userA, messagingpb.Pointer_DELIVERED, e.userB), "a retried batch must not broadcast")
+	require.Equal(t, beforeRead, e.countPointerUpdates(e.userA, messagingpb.Pointer_READ, e.userB), "a retried batch must not broadcast")
+}
+
+// testServer_AdvancePointer_UnreadSeq pins that a READ pointer records the
+// unread_seq of the message it is at (Pointer.unread_seq), on both paths that
+// advance one: a send, for the sender's own pointer, and the AdvancePointer
+// RPC, which reads the target's. Messages that don't count toward unread sit
+// between the sends, so a pointer's unread_seq is not its value. The DM's
+// pointer events carry it, as the stored pointers do; a DELIVERED pointer
+// never does.
+func testServer_AdvancePointer_UnreadSeq(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+
+	// putUncounted writes a system message that doesn't count toward unread
+	// straight to the store: no client sends one.
+	putUncounted := func(chatID *commonpb.ChatId) *messaging.Message {
+		msg, _, err := messages.PutMessage(e.ctx, chatID, nil, systemContent("m"), time.Now(), generateClientID(), false)
+		require.NoError(t, err)
+		return msg
+	}
+	requireUnreadSeq := func(want uint64, p *messagingpb.Pointer) {
+		t.Helper()
+		require.NotNil(t, p)
+		require.NotNil(t, p.UnreadSeq, "a READ pointer recorded from now on carries its unread_seq")
+		require.Equal(t, want, p.UnreadSeq.Value)
+	}
+
+	// Message 1 precedes everything that counts: unread_seq 0.
+	first := putUncounted(e.chatID)
+	require.Zero(t, first.UnreadSeq)
+
+	// A send records the sender's READ pointer at their message with its
+	// unread_seq, and the DM's pointer follow-up carries it to the peer.
+	sent, err := e.sendEncrypted(e.keysA, generateClientID())
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, sent.Result)
+	require.Equal(t, uint64(2), sent.Message.MessageId.Value)
+	require.Equal(t, uint64(1), sent.Message.UnreadSeq)
+	requireUnreadSeq(1, e.pointerUpdate(e.userB, messagingpb.Pointer_READ, e.userA, 2))
+	requireUnreadSeq(1, e.storedPointer(messages, e.chatID, messagingpb.Pointer_READ, e.userA))
+
+	// userB reads message 1: its 0 is carried, not dropped.
+	resp, err := e.advancePointer(e.keysB, messagingpb.Pointer_READ, first.ID)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.AdvancePointerResponse_OK, resp.Result)
+	requireUnreadSeq(0, e.pointerUpdate(e.userA, messagingpb.Pointer_READ, e.userB, 1))
+	requireUnreadSeq(0, e.storedPointer(messages, e.chatID, messagingpb.Pointer_READ, e.userB))
+
+	// Two more that don't count, and userB reads the last: the RPC records the
+	// target's own unread_seq, 1, not its ID, 4.
+	putUncounted(e.chatID)
+	last := putUncounted(e.chatID)
+	require.Equal(t, uint64(4), last.ID.Value)
+	require.Equal(t, uint64(1), last.UnreadSeq)
+	resp, err = e.advancePointer(e.keysB, messagingpb.Pointer_READ, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.AdvancePointerResponse_OK, resp.Result)
+	requireUnreadSeq(1, e.pointerUpdate(e.userA, messagingpb.Pointer_READ, e.userB, 4))
+	requireUnreadSeq(1, e.storedPointer(messages, e.chatID, messagingpb.Pointer_READ, e.userB))
+
+	// A DELIVERED pointer carries none, on its event or stored.
+	resp, err = e.advancePointer(e.keysB, messagingpb.Pointer_DELIVERED, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.AdvancePointerResponse_OK, resp.Result)
+	require.Nil(t, e.pointerUpdate(e.userA, messagingpb.Pointer_DELIVERED, e.userB, 4).UnreadSeq)
+	require.Nil(t, e.storedPointer(messages, e.chatID, messagingpb.Pointer_DELIVERED, e.userB).UnreadSeq)
+
+	// A target that is no message is still MESSAGE_NOT_FOUND, for either type,
+	// and moves nothing.
+	for _, pointerType := range []messagingpb.Pointer_Type{messagingpb.Pointer_READ, messagingpb.Pointer_DELIVERED} {
+		resp, err = e.advancePointer(e.keysB, pointerType, &messagingpb.MessageId{Value: 999})
+		require.NoError(t, err)
+		require.Equal(t, messagingpb.AdvancePointerResponse_MESSAGE_NOT_FOUND, resp.Result, pointerType.String())
+	}
+	stored := e.storedPointer(messages, e.chatID, messagingpb.Pointer_READ, e.userB)
+	require.Equal(t, uint64(4), stored.Value.Value)
+	requireUnreadSeq(1, stored)
+
+	// A group records it the same way, on both paths, though it broadcasts
+	// neither (see testServer_AdvancePointer_GroupNotBroadcast).
+	userC, keysC := e.addUser()
+	groupID := chat.MustGenerateGroupChatID()
+	require.NoError(t, chats.PutChat(e.ctx, &chat.Chat{
+		ID:           groupID,
+		Type:         chatpb.ChatType_GROUP,
+		Members:      []*commonpb.UserId{e.userA, e.userB, userC},
+		Title:        "Unread",
+		LastActivity: at(1),
+	}))
+	putUncounted(groupID)
+	groupSent, err := e.sendContentToChat(e.keysA, groupID, textContent("read me"), generateClientID())
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.SendMessageResponse_OK, groupSent.Result)
+	require.Equal(t, uint64(1), groupSent.Message.UnreadSeq)
+	groupLast := putUncounted(groupID)
+	resp, err = e.advancePointerInChat(keysC, groupID, messagingpb.Pointer_READ, groupLast.ID)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.AdvancePointerResponse_OK, resp.Result)
+	requireUnreadSeq(1, e.storedPointer(messages, groupID, messagingpb.Pointer_READ, e.userA))
+	requireUnreadSeq(1, e.storedPointer(messages, groupID, messagingpb.Pointer_READ, userC))
 }
 
 // ============================================================================
@@ -3624,6 +4069,8 @@ func testServer_ViewMode(t *testing.T, badges badge.Store, blocklists blocklist.
 		require.True(t, got.Redacted)
 		require.Equal(t, sent.MessageId.Value, got.MessageId.Value)
 		require.Equal(t, sent.SenderId.Value, got.SenderId.Value)
+		require.NotNil(t, sent.ClientMessageId)
+		require.Nil(t, got.ClientMessageId)
 		require.Equal(t, sent.EventSequence, got.EventSequence)
 		require.Equal(t, sent.UnreadSeq, got.UnreadSeq)
 		require.True(t, proto.Equal(sent.Ts, got.Ts))
@@ -5497,7 +5944,7 @@ func testServer_SendMessage_GroupPaymentPush(t *testing.T, badges badge.Store, b
 		LastActivity: at(1),
 	}))
 
-	amount := "$2.50 of " + ocp_common.CoreMintName
+	amount := "$2.50"
 	pay := func() *messagingpb.Message {
 		sent, err := e.sender.Send(e.ctx, chatID, e.userA, []*messagingpb.Content{{Type: &messagingpb.Content_Cash{Cash: &messagingpb.CashContent{
 			IntentId: &commonpb.IntentId{Value: model.MustGenerateKeyPair().Public()},
@@ -5637,7 +6084,6 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 	}))
 
 	// $1.50 to Bob and D, $1.00 to C: $4.00 in all.
-	of := " of " + ocp_common.CoreMintName
 	pay := func() *messagingpb.Message {
 		sent, err := e.sender.Send(e.ctx, chatID, e.userA, []*messagingpb.Content{{Type: &messagingpb.Content_Cash{Cash: &messagingpb.CashContent{
 			IntentId: &commonpb.IntentId{Value: model.MustGenerateKeyPair().Public()},
@@ -5703,18 +6149,18 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 	// the bystander hears the total and the count, Bob's name included
 	// nowhere; the sender hears nothing.
 	pushes := pushesFor(pay(), 3)
-	requirePush(pushes, "Alice sent you $1.50"+of, e.userB, userD)
-	requirePush(pushes, "Alice sent you $1.00"+of, userC)
-	requirePush(pushes, "Alice sent $4.00"+of+" to 3 people", bystander)
+	requirePush(pushes, "Alice sent you $1.50", e.userB, userD)
+	requirePush(pushes, "Alice sent you $1.00", userC)
+	requirePush(pushes, "Alice sent $4.00 to 3 people", bystander)
 
 	// A receiver who blocked the sender gets nothing, and the one who shares
 	// their part still gets theirs.
 	_, err := e.blocklist.Block(e.ctx, e.userB, e.userA, time.Now())
 	require.NoError(t, err)
 	pushes = pushesFor(pay(), 3)
-	requirePush(pushes, "Alice sent you $1.50"+of, userD)
-	requirePush(pushes, "Alice sent you $1.00"+of, userC)
-	requirePush(pushes, "Alice sent $4.00"+of+" to 3 people", bystander)
+	requirePush(pushes, "Alice sent you $1.50", userD)
+	requirePush(pushes, "Alice sent you $1.00", userC)
+	requirePush(pushes, "Alice sent $4.00 to 3 people", bystander)
 	_, err = e.blocklist.Unblock(e.ctx, e.userB, e.userA)
 	require.NoError(t, err)
 
@@ -5723,8 +6169,8 @@ func testServer_SendMessage_GroupMultiPaymentPush(t *testing.T, badges badge.Sto
 	_, _, err = chats.RemoveGroupMember(e.ctx, chatID, userC, false)
 	require.NoError(t, err)
 	pushes = pushesFor(pay(), 2)
-	requirePush(pushes, "Alice sent you $1.50"+of, e.userB, userD)
-	requirePush(pushes, "Alice sent $4.00"+of+" to 3 people", bystander)
+	requirePush(pushes, "Alice sent you $1.50", e.userB, userD)
+	requirePush(pushes, "Alice sent $4.00 to 3 people", bystander)
 }
 
 // testServer_GroupCashMessage: a group payment's cash message is a message
@@ -6405,7 +6851,7 @@ func testServer_SendMessage_ArchiveReadFailsOpen(t *testing.T, badges badge.Stor
 	require.Eventually(t, func() bool {
 		return len(e.pusher.snapshot()) == 3
 	}, 5*time.Second, 10*time.Millisecond)
-	amount := "$2.50 of " + ocp_common.CoreMintName
+	amount := "$2.50"
 	byBody := make(map[string][]byte)
 	for _, p := range e.pusher.snapshot()[1:] {
 		require.Len(t, p.users, 1)
@@ -6832,8 +7278,10 @@ func testServer_Reactions_Boost(t *testing.T, badges badge.Store, blocklists blo
 	require.True(t, credited)
 
 	// Both members see each boost once on the stream, with the totals after
-	// it: the emoji's and the actor's.
+	// it: the emoji's and the actor's. The two publishes race on the bus, so
+	// wait for both and read them by version, as a client applies them.
 	for _, recipient := range []*commonpb.UserId{e.userA, e.userB} {
+		e.waitForReactionUpdate(recipient, messagingpb.ReactionUpdate_BOOSTED, msgID.Value, fire, e.userB)
 		e.waitForReactionUpdate(recipient, messagingpb.ReactionUpdate_BOOSTED, msgID.Value, fire, e.userA)
 		var boosts []*messagingpb.ReactionUpdate
 		for _, u := range e.chatUpdatesFor(recipient) {
@@ -6847,6 +7295,7 @@ func testServer_Reactions_Boost(t *testing.T, badges badge.Store, blocklists blo
 			}
 		}
 		require.Len(t, boosts, 2)
+		slices.SortStableFunc(boosts, func(a, b *messagingpb.ReactionUpdate) int { return cmp.Compare(a.Version, b.Version) })
 		require.Equal(t, e.userB.Value, boosts[0].Actor.Value)
 		require.EqualValues(t, 2, boosts[0].Count, "B's boost added B's reaction")
 		require.InDelta(t, 5.0, boosts[0].BoostUsd, 1e-9)

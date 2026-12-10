@@ -31,9 +31,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/code-payments/ocp-server/metrics"
-
 	"github.com/code-payments/flipcash2-server/cdp"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -113,7 +112,7 @@ func NewClient(httpClient *http.Client, baseURL string, keyID string, privateKey
 // made, so a create whose response was lost can be retried safely. The same
 // key with a different input is a 422 ErrorTypeIdempotency.
 func (c *Client) Create(ctx context.Context, idempotencyKey string, input *CustomerInput) (*Customer, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Create")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Create")
 	defer tracer.End()
 
 	res, err := c.create(ctx, idempotencyKey, input)
@@ -145,7 +144,7 @@ func (c *Client) create(ctx context.Context, idempotencyKey string, input *Custo
 
 // Get reads a customer.
 func (c *Client) Get(ctx context.Context, customerID string) (*Customer, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Get")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Get")
 	defer tracer.End()
 
 	res, err := c.get(ctx, customerID)
@@ -171,7 +170,7 @@ func (c *Client) get(ctx context.Context, customerID string) (*Customer, error) 
 //
 // idempotencyKey is optional (empty for none); when set it must be a UUID v4.
 func (c *Client) Update(ctx context.Context, customerID string, idempotencyKey string, input *CustomerInput) (*Customer, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Update")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Update")
 	defer tracer.End()
 
 	res, err := c.update(ctx, customerID, idempotencyKey, input)
@@ -205,7 +204,7 @@ func (c *Client) update(ctx context.Context, customerID string, idempotencyKey s
 // one already deleted succeeds; a customer that never existed is
 // IsNotFound.
 func (c *Client) Delete(ctx context.Context, customerID string) error {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Delete")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Delete")
 	defer tracer.End()
 
 	err := c.delete(ctx, customerID)

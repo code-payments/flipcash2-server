@@ -94,7 +94,7 @@ func (c *Chat) Rules() *chatpb.Rules {
 // efficient: it is what a rule is relative to, read with the rules rather
 // than looked up per evaluation. It is not part of what a client is shown
 // (Metadata.rules is Rules alone), and a field belongs here only if it never
-// changes on a private group, whose read is cached forever with it.
+// changes on a private group, whose read is cached with it (see chat/cache).
 //
 // Every chat has one, DMs included: a DM's is built rather than read (see
 // RuleEvaluator.rulesFor, Chat.ChatRules), and carries no rules but the

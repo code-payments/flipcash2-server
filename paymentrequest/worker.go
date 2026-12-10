@@ -13,7 +13,7 @@ import (
 
 	paymentrequestpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/paymentrequest/v1"
 
-	"github.com/code-payments/ocp-server/metrics"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 	"github.com/code-payments/ocp-server/metrics/noop"
 )
 
@@ -184,13 +184,13 @@ func (w *Worker) Start(ctx context.Context, interval time.Duration) error {
 func (w *Worker) Process(runtimeCtx context.Context) (int, error) {
 	// A context carrying no provider traces into the void rather than panicking:
 	// tracing is observability, never a reason to fail a tick.
-	metricsProvider, ok := runtimeCtx.Value(metrics.ProviderContextKey).(metrics.Provider)
+	metricsProvider, ok := runtimeCtx.Value(ocp_metrics.ProviderContextKey).(ocp_metrics.Provider)
 	if !ok || metricsProvider == nil {
 		metricsProvider = noop.NewProvider()
 	}
 	trace := metricsProvider.StartTrace("payment_request_expiry_worker")
 	defer trace.End()
-	tracedCtx := metrics.NewContext(runtimeCtx, trace)
+	tracedCtx := ocp_metrics.NewContext(runtimeCtx, trace)
 
 	due, err := w.requests.GetDueForExpiry(tracedCtx, time.Now(), w.batchSize)
 	if err != nil {
@@ -204,7 +204,7 @@ func (w *Worker) Process(runtimeCtx context.Context) (int, error) {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if w.processOne(tracedCtx, task) {
+			if w.processOne(ocp_metrics.NewGoroutineContext(tracedCtx), task) {
 				processed.Add(1)
 			}
 		})
@@ -308,7 +308,7 @@ func (w *Worker) queueStatsGaugeWorker(ctx context.Context) {
 			if !stats.OldestDueAt.IsZero() {
 				maxAge = max(now.Sub(stats.OldestDueAt), 0)
 			}
-			metrics.RecordEvent(ctx, workerQueueStatsEventName, map[string]any{
+			ocp_metrics.RecordEvent(ctx, workerQueueStatsEventName, map[string]any{
 				"count":      stats.DueDepth,
 				"max_age_ms": maxAge.Milliseconds(),
 			})

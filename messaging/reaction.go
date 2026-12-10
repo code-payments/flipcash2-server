@@ -16,13 +16,16 @@ import (
 	messagingpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/messaging/v1"
 
 	"github.com/code-payments/flipcash2-server/chat"
-	"github.com/code-payments/flipcash2-server/database"
 	"github.com/code-payments/flipcash2-server/model"
 )
 
 // maxReactorsPerPage is the most reactors a GetReactors page carries: the
 // response's validated cap on its reactors list.
 const maxReactorsPerPage = 100
+
+// maxReactionSummariesPerPage is the most summaries a GetReactionSummaries
+// page carries: the response's validated cap on its summaries list.
+const maxReactionSummariesPerPage = 100
 
 func (s *Server) AddReaction(ctx context.Context, req *messagingpb.AddReactionRequest) (*messagingpb.AddReactionResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
@@ -214,8 +217,7 @@ func (s *Server) GetReactionSummaries(ctx context.Context, req *messagingpb.GetR
 	if batch := req.GetMessageIds(); batch != nil {
 		summaries, err = s.messages.GetReactionSummariesByRefs(ctx, req.ChatId, batch.MessageIds)
 	} else {
-		opts := database.FromProtoQueryOptions(req.GetOptions())
-		summaries, err = s.messages.GetReactionSummaries(ctx, req.ChatId, opts...)
+		summaries, err = s.messages.GetReactionSummaries(ctx, req.ChatId, pageOptions(req.GetOptions(), maxReactionSummariesPerPage)...)
 	}
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure getting reaction summaries")
@@ -270,9 +272,7 @@ func (s *Server) GetReactors(ctx context.Context, req *messagingpb.GetReactorsRe
 	// boost by a moment (see Store.GetReactors). The aggregate version it
 	// reads ahead of the page is what the response reports the page current
 	// to (see GetReactorsResponse.version).
-	opts := database.FromProtoQueryOptions(req.GetOptions())
-	opts = append(opts, database.WithLimit(min(database.ApplyQueryOptions(opts...).Limit, maxReactorsPerPage)))
-	reactors, version, hasMore, err := s.messages.GetReactors(ctx, req.ChatId, req.MessageId, req.Emoji.Value, opts...)
+	reactors, version, hasMore, err := s.messages.GetReactors(ctx, req.ChatId, req.MessageId, req.Emoji.Value, pageOptions(req.GetOptions(), maxReactorsPerPage)...)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure getting reactors")
 		return nil, status.Error(codes.Internal, "")

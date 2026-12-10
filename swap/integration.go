@@ -15,6 +15,7 @@ import (
 	"github.com/code-payments/flipcash2-server/settings"
 	ocp_currency_lib "github.com/code-payments/ocp-server/currency"
 	ocp_query "github.com/code-payments/ocp-server/database/query"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 	"github.com/code-payments/ocp-server/ocp/common"
 	ocp_common "github.com/code-payments/ocp-server/ocp/common"
 	ocp_data "github.com/code-payments/ocp-server/ocp/data"
@@ -232,7 +233,7 @@ func (i *Integration) notifyHoldersOfGain(ctx context.Context, mint *ocp_common.
 
 		if len(holdings) > 0 {
 			wg.Go(func() {
-				i.notifyHoldersOfGainBatch(ctx, log, mint, currencyName, exchangeRates, liveReserve.SupplyFromBonding, holdings, buyer)
+				i.notifyHoldersOfGainBatch(ocp_metrics.NewGoroutineContext(ctx), log, mint, currencyName, exchangeRates, liveReserve.SupplyFromBonding, holdings, buyer)
 			})
 		}
 

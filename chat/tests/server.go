@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -85,6 +86,7 @@ func RunServerTests(t *testing.T, s chat.Store, teardown func()) {
 		testServer_GetRoster_Paging,
 		testServer_GetRoster_Dm,
 		testServer_GetRoster_Gates,
+		testServer_Reads_RemovalForgotten,
 		testServer_GetRoster_Invite,
 		testServer_GetRoster_PublicGroupDisabled,
 		testServer_GetMentionSuggestions,
@@ -1074,21 +1076,34 @@ func (e *serverEnv) mustLeaveChat(keys model.KeyPair, chatID *commonpb.ChatId) *
 }
 
 // rosterUpdatesOnChatTopic returns every RosterUpdate published on chatID's
-// topic, paired with the users each publish excluded, in publish order.
+// topic, paired with the users each publish excluded, in roster version order.
+// The bus delivers in no particular order, and clients apply roster updates by
+// version, so tests read them that way too.
 func (e *serverEnv) rosterUpdatesOnChatTopic(chatID *commonpb.ChatId) (updates []*chatpb.RosterUpdate, excludes [][]*commonpb.UserId) {
+	type withExcludes struct {
+		update   *chatpb.RosterUpdate
+		excludes []*commonpb.UserId
+	}
+	var all []withExcludes
 	for _, ev := range e.chatObserver.GetEvents(func(k *commonpb.ChatId) bool { return bytes.Equal(k.Value, chatID.Value) }) {
 		require.Equal(e.t, chatID.Value, ev.Event.ChatId.Value)
 		require.Equal(e.t, chatID.Value, ev.Event.Event.GetChatUpdate().GetChat().GetValue())
 		for _, u := range ev.Event.Event.GetChatUpdate().GetRosterUpdates().GetRosterUpdates() {
-			updates = append(updates, u)
-			excludes = append(excludes, ev.Event.ExcludeUserIds)
+			all = append(all, withExcludes{update: u, excludes: ev.Event.ExcludeUserIds})
 		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		return all[i].update.GetRosterSummary().GetVersion() < all[j].update.GetRosterSummary().GetVersion()
+	})
+	for _, u := range all {
+		updates = append(updates, u.update)
+		excludes = append(excludes, u.excludes)
 	}
 	return updates, excludes
 }
 
 // rosterUpdatesOnUserTopic returns every RosterUpdate for chatID published on
-// userID's topic, in publish order.
+// userID's topic, in roster version order (see rosterUpdatesOnChatTopic).
 func (e *serverEnv) rosterUpdatesOnUserTopic(userID *commonpb.UserId, chatID *commonpb.ChatId) []*chatpb.RosterUpdate {
 	var updates []*chatpb.RosterUpdate
 	for _, ev := range e.userObserver.GetEvents(func(k *commonpb.UserId) bool { return bytes.Equal(k.Value, userID.Value) }) {
@@ -1098,6 +1113,9 @@ func (e *serverEnv) rosterUpdatesOnUserTopic(userID *commonpb.UserId, chatID *co
 		}
 		updates = append(updates, update.GetRosterUpdates().GetRosterUpdates()...)
 	}
+	sort.SliceStable(updates, func(i, j int) bool {
+		return updates[i].GetRosterSummary().GetVersion() < updates[j].GetRosterSummary().GetVersion()
+	})
 	return updates
 }
 
@@ -1422,11 +1440,11 @@ func testServer_SampleChatters(t *testing.T, s chat.Store) {
 	e.profiles.displayNames[string(creator.Value)] = "Creator"
 	e.blocklist.block(e.userID, blocked)
 
-	e.recordSend(groupID, earlier, at(10))
-	e.recordSend(groupID, departed, at(25))
-	e.recordSend(groupID, recent, at(30))
-	e.recordSend(groupID, blocked, at(40))
-	e.recordSend(groupID, e.userID, at(50))
+	e.recordSend(groupID, earlier, RecentAt(10))
+	e.recordSend(groupID, departed, RecentAt(25))
+	e.recordSend(groupID, recent, RecentAt(30))
+	e.recordSend(groupID, blocked, RecentAt(40))
+	e.recordSend(groupID, e.userID, RecentAt(50))
 	_, _, err := s.RemoveGroupMember(e.ctx, groupID, departed, false)
 	require.NoError(t, err)
 
@@ -1440,17 +1458,17 @@ func testServer_SampleChatters(t *testing.T, s chat.Store) {
 	require.True(t, resp.Chatters[0].IsCreator)
 	require.Nil(t, resp.Chatters[0].LastSentAt)
 	require.Equal(t, "Creator", resp.Chatters[0].UserProfile.DisplayName)
-	for i, want := range []time.Time{at(50), at(40), at(30), at(10)} {
+	for i, want := range []time.Time{RecentAt(50), RecentAt(40), RecentAt(30), RecentAt(10)} {
 		chatter := resp.Chatters[i+1]
 		require.False(t, chatter.IsCreator)
 		require.True(t, chatter.LastSentAt.AsTime().Equal(want), "chatter %d", i+1)
 	}
 
 	// A creator who sends stays first, at their send.
-	e.recordSend(groupID, creator, at(60))
+	e.recordSend(groupID, creator, RecentAt(60))
 	resp = e.sampleChatters(e.keys, groupID)
 	require.Equal(t, [][]byte{creator.Value, e.userID.Value, blocked.Value, recent.Value, earlier.Value}, sampledUserIDs(resp.Chatters))
-	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(at(60)))
+	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(RecentAt(60)))
 
 	// Someone who rejoins is back at their last send.
 	_, _, err = s.AddGroupMembers(e.ctx, groupID, []*commonpb.UserId{departed})
@@ -1475,7 +1493,7 @@ func testServer_SampleChatters(t *testing.T, s chat.Store) {
 	resp = e.sampleChatters(e.keys, legacy)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, resp.Result)
 	require.Empty(t, resp.Chatters)
-	e.recordSend(legacy, e.userID, at(5))
+	e.recordSend(legacy, e.userID, RecentAt(5))
 	resp = e.sampleChatters(e.keys, legacy)
 	require.Equal(t, [][]byte{e.userID.Value}, sampledUserIDs(resp.Chatters))
 }
@@ -1491,7 +1509,7 @@ func testServer_SampleChatters_Size(t *testing.T, s chat.Store) {
 	}
 	groupID := e.putGroupWithCreator("Busy", creator, senders...)
 	for i := range 19 {
-		e.recordSend(groupID, senders[i], at(int64(i+1)))
+		e.recordSend(groupID, senders[i], RecentAt(int64(i+1)))
 	}
 	resp := e.sampleChatters(e.keys, groupID)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, resp.Result)
@@ -1501,7 +1519,7 @@ func testServer_SampleChatters_Size(t *testing.T, s chat.Store) {
 	// More senders, and the sample keeps the creator and the 19 most
 	// recent, and says there are more.
 	for i := 19; i < len(senders); i++ {
-		e.recordSend(groupID, senders[i], at(int64(i+1)))
+		e.recordSend(groupID, senders[i], RecentAt(int64(i+1)))
 	}
 	resp = e.sampleChatters(e.keys, groupID)
 	require.Len(t, resp.Chatters, 20)
@@ -1530,7 +1548,7 @@ func testServer_SampleChatters_Window(t *testing.T, s chat.Store) {
 		case 90:
 			sender = stayed[1]
 		}
-		e.recordSend(groupID, sender, at(int64(window-i)))
+		e.recordSend(groupID, sender, RecentAt(int64(window-i)))
 	}
 	resp := e.sampleChatters(e.keys, groupID)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, resp.Result)
@@ -1540,11 +1558,11 @@ func testServer_SampleChatters_Window(t *testing.T, s chat.Store) {
 
 	// A creator who sent before everyone in the window is still shown at
 	// their send.
-	e.recordSend(groupID, creator, at(0))
+	e.recordSend(groupID, creator, RecentAt(0))
 	resp = e.sampleChatters(e.keys, groupID)
 	require.Equal(t, [][]byte{creator.Value, stayed[0].Value, stayed[1].Value}, sampledUserIDs(resp.Chatters))
 	require.True(t, resp.Chatters[0].IsCreator)
-	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(at(0)))
+	require.True(t, resp.Chatters[0].LastSentAt.AsTime().Equal(RecentAt(0)))
 }
 
 func testServer_SampleChatters_Activity(t *testing.T, s chat.Store) {
@@ -1559,7 +1577,7 @@ func testServer_SampleChatters_Activity(t *testing.T, s chat.Store) {
 	day := 24 * time.Hour
 	var score, last time.Time
 	for d := range 7 {
-		sentAt := at(0).Add(time.Duration(d) * day)
+		sentAt := RecentAt(0).Add(time.Duration(d) * day)
 		e.recordSend(groupID, regular, sentAt)
 		score, last = chat.NextActivityScore(score, last, sentAt), sentAt
 	}
@@ -1613,7 +1631,7 @@ func testServer_SampleChatters_Gates(t *testing.T, s chat.Store) {
 	// someone with no auth at all, the member's own place in it included.
 	creator := model.MustGenerateUserID()
 	public := e.putGroupWithCreator("Public", creator)
-	e.recordSend(public, e.userID, at(5))
+	e.recordSend(public, e.userID, RecentAt(5))
 	member := e.sampleChatters(e.keys, public)
 	require.Equal(t, chatpb.SampleChattersResponse_OK, member.Result)
 	require.Equal(t, [][]byte{creator.Value, e.userID.Value}, sampledUserIDs(member.Chatters))
@@ -1657,13 +1675,13 @@ func testServer_GetMentionSuggestions(t *testing.T, s chat.Store) {
 	e.blocklist.block(e.userID, blocked)
 	e.blocklist.block(blocker, e.userID)
 
-	e.recordSend(groupID, earlier, at(10))
-	e.recordSend(groupID, departed, at(25))
-	e.recordSend(groupID, recent, at(30))
-	e.recordSend(groupID, blocked, at(40))
-	e.recordSend(groupID, blocker, at(45))
-	e.recordSend(groupID, nameless, at(50))
-	e.recordSend(groupID, e.userID, at(60))
+	e.recordSend(groupID, earlier, RecentAt(10))
+	e.recordSend(groupID, departed, RecentAt(25))
+	e.recordSend(groupID, recent, RecentAt(30))
+	e.recordSend(groupID, blocked, RecentAt(40))
+	e.recordSend(groupID, blocker, RecentAt(45))
+	e.recordSend(groupID, nameless, RecentAt(50))
+	e.recordSend(groupID, e.userID, RecentAt(60))
 	_, _, err := s.RemoveGroupMember(e.ctx, groupID, departed, false)
 	require.NoError(t, err)
 
@@ -1678,10 +1696,10 @@ func testServer_GetMentionSuggestions(t *testing.T, s chat.Store) {
 		username string
 		sentAt   time.Time
 	}{
-		{"blocker", at(45)},
-		{"recent", at(30)},
-		{"departed", at(25)},
-		{"earlier", at(10)},
+		{"blocker", RecentAt(45)},
+		{"recent", RecentAt(30)},
+		{"departed", RecentAt(25)},
+		{"earlier", RecentAt(10)},
 	} {
 		require.Equal(t, want.username, resp.Suggestions[i].UserProfile.GetUsername().GetValue())
 		require.True(t, resp.Suggestions[i].LastSentAt.AsTime().Equal(want.sentAt))
@@ -1704,7 +1722,7 @@ func testServer_GetMentionSuggestions_Size(t *testing.T, s chat.Store) {
 	for i := range senders {
 		userIDs[i] = model.MustGenerateUserID()
 		e.profiles.usernames[string(userIDs[i].Value)] = fmt.Sprintf("user_%d", i)
-		e.recordSend(groupID, userIDs[i], at(int64(i+1)))
+		e.recordSend(groupID, userIDs[i], RecentAt(int64(i+1)))
 	}
 
 	resp := e.getMentionSuggestions(e.keys, groupID)
@@ -1795,6 +1813,30 @@ func testServer_GetRoster_Gates(t *testing.T, s chat.Store) {
 	require.Equal(t, chatpb.LeaveChatResponse_OK, e.mustLeaveChat(e.keys, gated.ID).Result)
 	resp = e.mustGetRoster(e.keys, gated.ID, nil)
 	require.Equal(t, chatpb.GetRosterResponse_DENIED, resp.Result)
+}
+
+// testServer_Reads_RemovalForgotten pins that a removal made through this
+// server is felt at once by the reads that remember a group's membership (see
+// chat.Access.Reads): a member who has just read the group, and so is
+// remembered, is refused the next read once they leave or are banned.
+func testServer_Reads_RemovalForgotten(t *testing.T, s chat.Store) {
+	e := newServerEnv(t, s)
+	leaverID, leaverKeys := e.addUser()
+	bannedID, bannedKeys := e.addUser()
+	chatID := e.putPrivateGroup("Private", leaverID, bannedID)
+
+	for _, keys := range []model.KeyPair{leaverKeys, bannedKeys} {
+		require.Equal(t, chatpb.GetRosterResponse_OK, e.mustGetRoster(keys, chatID, nil).Result)
+		require.Equal(t, chatpb.GetPinnedMessagesResponse_OK, e.mustGetPinnedMessages(keys, chatID, messagingpb.ViewMode_FULL, nil).Result)
+	}
+
+	require.Equal(t, chatpb.LeaveChatResponse_OK, e.mustLeaveChat(leaverKeys, chatID).Result)
+	require.Equal(t, chatpb.BanUserResponse_OK, e.mustBanUser(e.keys, chatID, bannedID))
+
+	for _, keys := range []model.KeyPair{leaverKeys, bannedKeys} {
+		require.Equal(t, chatpb.GetRosterResponse_DENIED, e.mustGetRoster(keys, chatID, nil).Result)
+		require.Equal(t, chatpb.GetPinnedMessagesResponse_DENIED, e.mustGetPinnedMessages(keys, chatID, messagingpb.ViewMode_FULL, nil).Result)
+	}
 }
 
 // testServer_GetRoster_Invite pins the roster read with an invite's token: the
@@ -2068,7 +2110,7 @@ func testServer_GetChat_Hydrates(t *testing.T, s chat.Store) {
 
 	e.messaging.lastMessages[string(chatID.Value)] = textMessage(7, peer, "hi")
 	e.messaging.pointers[string(chatID.Value)] = []*messagingpb.Pointer{
-		{Type: messagingpb.Pointer_READ, UserId: e.userID, Value: &messagingpb.MessageId{Value: 7}, Ts: timestamppb.New(at(7))},
+		{Type: messagingpb.Pointer_READ, UserId: e.userID, Value: &messagingpb.MessageId{Value: 7}, Ts: timestamppb.New(at(7)), UnreadSeq: &messagingpb.UnreadSequence{Value: 5}},
 		{Type: messagingpb.Pointer_DELIVERED, UserId: peer, Value: &messagingpb.MessageId{Value: 7}, Ts: timestamppb.New(at(7))},
 	}
 	// The head sits ahead of the last message's event sequence (e.g. an older
@@ -2090,10 +2132,13 @@ func testServer_GetChat_Hydrates(t *testing.T, s chat.Store) {
 	// The chat's head event sequence is hydrated, independent of last_message.
 	require.Equal(t, uint64(9), resp.Metadata.LatestEventSequence)
 
-	// Pointers are distributed onto the matching member by user ID.
+	// Pointers are distributed onto the matching member by user ID, the READ
+	// pointer with the unread_seq it was stored with.
 	members := byUserID(resp.Metadata.Members)
 	require.Len(t, members[string(e.userID.Value)].Pointers, 1)
 	require.Equal(t, messagingpb.Pointer_READ, members[string(e.userID.Value)].Pointers[0].Type)
+	require.NotNil(t, members[string(e.userID.Value)].Pointers[0].UnreadSeq)
+	require.Equal(t, uint64(5), members[string(e.userID.Value)].Pointers[0].UnreadSeq.Value)
 	require.Len(t, members[string(peer.Value)].Pointers, 1)
 	require.Equal(t, messagingpb.Pointer_DELIVERED, members[string(peer.Value)].Pointers[0].Type)
 
@@ -2302,9 +2347,10 @@ func testServer_GetChat_Group_Hydrates(t *testing.T, s chat.Store) {
 	e.profiles.phoneNumbers[string(e.userID.Value)] = &commonpb.PhoneNumber{Value: "+15551234567"}
 
 	// The viewer and another member each have a stored READ pointer. Only the
-	// viewer's is surfaced: it is what their unread count is computed from.
+	// viewer's is surfaced: it is what their unread count is computed from,
+	// with the unread_seq it carries.
 	e.messaging.pointers[string(chatID.Value)] = []*messagingpb.Pointer{
-		{Type: messagingpb.Pointer_READ, UserId: e.userID, Value: &messagingpb.MessageId{Value: 3}, Ts: timestamppb.New(at(3))},
+		{Type: messagingpb.Pointer_READ, UserId: e.userID, Value: &messagingpb.MessageId{Value: 3}, Ts: timestamppb.New(at(3)), UnreadSeq: &messagingpb.UnreadSequence{Value: 2}},
 		{Type: messagingpb.Pointer_READ, UserId: memberB, Value: &messagingpb.MessageId{Value: 4}, Ts: timestamppb.New(at(4))},
 	}
 
@@ -2337,6 +2383,8 @@ func testServer_GetChat_Group_Hydrates(t *testing.T, s chat.Store) {
 	require.Len(t, self.Pointers, 1)
 	require.Equal(t, messagingpb.Pointer_READ, self.Pointers[0].Type)
 	require.Equal(t, uint64(3), self.Pointers[0].Value.Value)
+	require.NotNil(t, self.Pointers[0].UnreadSeq)
+	require.Equal(t, uint64(2), self.Pointers[0].UnreadSeq.Value)
 	require.Nil(t, self.UserProfile.PhoneNumber)
 }
 
@@ -3536,7 +3584,7 @@ func testServer_LeaveChat_ThenRejoin(t *testing.T, s chat.Store) {
 	require.NoError(t, protoutil.ProtoEqualError(&chatpb.RosterSummary{MemberCount: 2, Version: 2}, resp.Chat.GetRosterSummary()))
 	require.Len(t, e.getChat(e.keys, chatID).Metadata.Members, 1)
 
-	// Two transitions, two announcements on each topic, in order: named on
+	// Two transitions, two announcements on each topic, by version: named on
 	// the user's own, anonymous on the chat's.
 	e.waitForRosterUpdates(e.userID, chatID, 2)
 	toMembers, _ := e.rosterUpdatesOnChatTopic(chatID)
@@ -3548,7 +3596,9 @@ func testServer_LeaveChat_ThenRejoin(t *testing.T, s chat.Store) {
 	toSelf := e.rosterUpdatesOnUserTopic(e.userID, chatID)
 	require.Len(t, toSelf, 2)
 	require.NotNil(t, toSelf[0].GetMemberLeft())
+	require.Equal(t, uint64(1), toSelf[0].GetRosterSummary().GetVersion())
 	require.NotNil(t, toSelf[1].GetMemberJoined())
+	require.Equal(t, uint64(2), toSelf[1].GetRosterSummary().GetVersion())
 }
 
 // fakeModerator is a canned moderation.Client for server tests. Only the two
@@ -4881,7 +4931,7 @@ func dmViewerState(version uint64, mute *chatpb.MuteState) *chatpb.ViewerState {
 var dmMemberViewerState = dmViewerState(0, nil)
 
 // viewerStateUpdatesOnUserTopic returns every ViewerStateChanged for chatID
-// published on userID's topic, in publish order.
+// published on userID's topic, in viewer state version order.
 func (e *serverEnv) viewerStateUpdatesOnUserTopic(userID *commonpb.UserId, chatID *commonpb.ChatId) []*chatpb.ViewerState {
 	var states []*chatpb.ViewerState
 	for _, ev := range e.userObserver.GetEvents(func(k *commonpb.UserId) bool { return bytes.Equal(k.Value, userID.Value) }) {
@@ -4895,6 +4945,9 @@ func (e *serverEnv) viewerStateUpdatesOnUserTopic(userID *commonpb.UserId, chatI
 			}
 		}
 	}
+	// The bus delivers in no particular order, and clients apply a viewer
+	// state by version, so tests read them that way too.
+	sort.SliceStable(states, func(i, j int) bool { return states[i].GetVersion() < states[j].GetVersion() })
 	return states
 }
 
@@ -5424,6 +5477,9 @@ func testServer_StartChat_WithDescriptionAndCover(t *testing.T, s chat.Store) {
 	require.Equal(t, cover.Value, stored.CoverPictureBlobID.GetValue())
 
 	// The creation's announcement carries them too.
+	e.userObserver.WaitFor(t, func([]*event.KeyAndEvent[*commonpb.UserId, *eventpb.Event]) bool {
+		return len(e.rosterUpdatesOnUserTopic(e.userID, md.ChatId)) >= 1
+	})
 	updates := e.rosterUpdatesOnUserTopic(e.userID, md.ChatId)
 	require.Len(t, updates, 1)
 	announced := updates[0].GetMemberJoined().GetMetadata()
@@ -8031,8 +8087,8 @@ func testServer_Moderation_MentionSuggestions(t *testing.T, s chat.Store) {
 	e.profiles.usernames[string(silenced.Value)] = "silenced"
 	e.profiles.usernames[string(banned.Value)] = "banned"
 	chatID := e.putOwnedGroup("Group", nil, silenced, banned)
-	e.recordSend(chatID, silenced, at(10))
-	e.recordSend(chatID, banned, at(20))
+	e.recordSend(chatID, silenced, RecentAt(10))
+	e.recordSend(chatID, banned, RecentAt(20))
 
 	require.Equal(t, chatpb.SilenceUserResponse_OK, e.mustSilenceUser(e.keys, chatID, silenced, silenceForever()))
 	require.Equal(t, chatpb.BanUserResponse_OK, e.mustBanUser(e.keys, chatID, banned))

@@ -25,14 +25,14 @@ import (
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 	communitypb "github.com/code-payments/flipcash2-protobuf-api/generated/go/community/v1"
 
-	ocp_common "github.com/code-payments/ocp-server/ocp/common"
-	ocp_data "github.com/code-payments/ocp-server/ocp/data"
-	ocp_currency "github.com/code-payments/ocp-server/ocp/data/currency"
-
 	"github.com/code-payments/flipcash2-server/account"
 	"github.com/code-payments/flipcash2-server/auth"
 	"github.com/code-payments/flipcash2-server/chat"
 	"github.com/code-payments/flipcash2-server/model"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
+	ocp_common "github.com/code-payments/ocp-server/ocp/common"
+	ocp_data "github.com/code-payments/ocp-server/ocp/data"
+	ocp_currency "github.com/code-payments/ocp-server/ocp/data/currency"
 )
 
 // maxTopHolderChats is how many groups a community's top holder chats list.
@@ -133,11 +133,11 @@ func (s *Server) GetCommunity(ctx context.Context, req *communitypb.GetCommunity
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		topHolderChats, err = s.topHolderChats(gctx, mint)
+		topHolderChats, err = s.topHolderChats(ocp_metrics.NewGoroutineContext(gctx), mint)
 		return err
 	})
 	g.Go(func() (err error) {
-		leader, err = s.leader(gctx, currency.CreatedBy)
+		leader, err = s.leader(ocp_metrics.NewGoroutineContext(gctx), currency.CreatedBy)
 		return err
 	})
 	if err := g.Wait(); err != nil {

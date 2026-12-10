@@ -10,6 +10,8 @@ import (
 
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 	messagingpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/messaging/v1"
+
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 // DefaultListenerAdmissionTTL is how long Access remembers that a non-member
@@ -24,6 +26,17 @@ const DefaultListenerAdmissionTTL = 30 * time.Second
 // since dropped, or whose staff flag was since revoked, keeps speaking before
 // the rules are asked again.
 const DefaultSpeakerAdmissionTTL = 30 * time.Second
+
+// DefaultMemberReadTTL is how long the Reads view of Access remembers that a
+// user is a member of a group (see Access.Reads). It bounds how long a member
+// who left or was banned through another server keeps reading the group's
+// content through that view.
+const DefaultMemberReadTTL = 5 * time.Second
+
+// keyedIdleTTL is how long Access remembers that a private group has its key
+// after it last asked (see hasKey). The answer never goes stale; the window
+// only bounds the cache by the groups in use.
+const keyedIdleTTL = time.Hour
 
 // Access answers the questions every chat and messaging RPC asks before acting
 // on behalf of a user, so the chat and messaging services — and any other
@@ -51,7 +64,8 @@ const DefaultSpeakerAdmissionTTL = 30 * time.Second
 //     users, asked of a chat neither will act in.
 //
 // Membership is always checked first: it is the cheaper check (a keyed read,
-// cached for a DM), and it answers for a member without evaluating a rule — a
+// cached for a DM, and remembered briefly for a group on the Reads view, see
+// below), and it answers for a member without evaluating a rule — a
 // member whose balance has since dipped under the group's requirement is still
 // a member and still reads (see messaging/access.go for why membership stands
 // for the rules on a member's reads). Past membership, each gate switches on
@@ -76,9 +90,11 @@ const DefaultSpeakerAdmissionTTL = 30 * time.Second
 // speakerAdmissionTTL, since every send, edit, deletion and typing
 // notification asks the rules again and a balance rule makes each one a
 // valuation. The cache stands in for the rules' verdict only, never for
-// membership, which is read on every ask: a member who leaves is refused at
-// once (leaving does not forget the admission, so one who rejoins within the
-// window speaks on it, having passed JoinChat's own rules). Only an admission is remembered, so a member who tops up speaks on
+// membership, which every speaker ask reads from the store, on the Reads view
+// too (see below): a member who leaves is refused speech at once (leaving
+// does not forget the admission, so one who rejoins within the window speaks
+// on it, having passed JoinChat's own rules). Only an admission is
+// remembered, so a member who tops up speaks on
 // their next send, and a hit does not extend the window. Only a verdict that
 // read something is remembered: a public group with no rules, or whose only
 // rule is that its creator speaks, is decided off the rules alone, as
@@ -87,6 +103,46 @@ const DefaultSpeakerAdmissionTTL = 30 * time.Second
 // rules is remembered, since a speak check evaluates its listener rules.
 // DMs and private groups are not remembered: neither values a balance to
 // speak (see dmSpeaker and privateGroupSpeaker).
+//
+// A group's membership is remembered for reads of its content, on one view of
+// Access alone (see Reads). The view shares everything with the Access it
+// came from, its store, its evaluator and every cache, except that its group
+// membership reads (IsMember, IsMemberWithChat, and the membership every
+// listener standing starts from: ListenerStanding, ListenerStandingWithRules,
+// ListenerStandingWithChat, CanListen, CanListenWithRules) remember a
+// positive answer for memberReadTTL. The Access itself always reads
+// membership from the store. The view is for reads that return a chat's
+// content and nothing more: its messages, their reactions and a cash
+// message's return status (see messaging/access.go), its pinned messages
+// (Server.GetPinnedMessages), its roster (Server.GetRoster), its payment
+// requests and their payers, and its polls. A client's reads of one group come
+// in bursts, several within a couple of seconds when it opens the chat or
+// reconnects, so five seconds takes the repeats in a burst off the store while
+// keeping the lag short; the reads an active group draws every few seconds
+// are left to the store past that.
+//
+// Nothing that acts on membership goes through the view: no write (a pointer
+// advance, a reaction, a vote, a pin, an edit, an invite, a key envelope, a
+// mute, a moderation action, a lobby admission), nothing that issues a
+// credential (a payment request's intent ID through GetPaymentIntentId),
+// nothing that reports membership back to the client (Server.GetChat's
+// viewer state, a StartChat replay), and no group preview stream, which a
+// stale positive would deny to a user who just left. Speech never does
+// either: SpeakerStanding, CanSpeak and CanDelete read membership from the
+// store on the view too, as SharePrivateGroup does.
+//
+// Only a group's membership is remembered, and only a positive: a DM's
+// membership is fixed at its creation and costs no read past the store's own
+// cache or the DM's record, and a negative or an error is never kept, so a
+// user who joins reads at once. A hit does not extend the window. The window
+// is the lag a removal has on the view: a member who left or was banned
+// through another server keeps reading the group in full through the view on
+// this one for up to memberReadTTL after the read that remembered them. The
+// server that made the removal forgets the entry at once (see ForgetMember),
+// so the removed member's next read there is refused, unless a read that
+// found them a member before the removal fills the entry again after it was
+// forgotten; that entry lives out the window, as it would on another server.
+// Speech and writes are never affected, since they read the store.
 //
 // A DM admits its two members and no one else (see governanceDm). A public
 // group without listener rules is open: an empty set is satisfied by
@@ -173,10 +229,26 @@ type Access struct {
 	speakersTTL time.Duration
 
 	// keyed remembers, by group, that a private group has its key (see
-	// hasKey). Positive entries only, held for the life of the process: a
-	// group that has its key has it for good. A group the team account
-	// created is never entered, since its key is known without a read.
+	// hasKey). Positive entries only, each held until it goes unread for
+	// keyedIdleTTL: a group that has its key has it for good, so an entry is
+	// never stale, and dropping an idle one only bounds the cache by the
+	// groups in use. A group the team account created is never entered,
+	// since its key is known without a read.
 	keyed *ttlcache.Cache
+
+	// members remembers, by (group, user), that a user is a member of a
+	// group, for the Reads view alone. Positive entries only (see above). A
+	// nil cache means membership is never remembered (see
+	// WithMemberReadTTL).
+	members    *ttlcache.Cache
+	membersTTL time.Duration
+
+	// forReads is set on the Reads view alone, and is what makes its group
+	// membership reads consult members. reads is that view, built once at
+	// construction, so asking for it allocates nothing; the view's own reads
+	// is itself.
+	forReads bool
+	reads    *Access
 }
 
 // AccessOption configures an Access at construction.
@@ -204,6 +276,17 @@ func WithSpeakerAdmissionTTL(ttl time.Duration) AccessOption {
 	}
 }
 
+// WithMemberReadTTL overrides DefaultMemberReadTTL: how long the Reads view
+// remembers that a user is a member of a group (see Access.Reads). A zero or
+// negative TTL remembers nothing, so the Reads view reads membership from the
+// store on every ask, as the Access itself does — for tests, or for a
+// deployment that would rather pay the read than tolerate the window.
+func WithMemberReadTTL(ttl time.Duration) AccessOption {
+	return func(a *Access) {
+		a.membersTTL = ttl
+	}
+}
+
 // NewAccess constructs an Access over the chat store the servers read
 // membership from and the RuleEvaluator they evaluate rules with. The store
 // should be the caching store in production, so a DM's membership and a
@@ -220,8 +303,10 @@ func NewAccess(chats Store, rules *RuleEvaluator, opts ...AccessOption) *Access 
 		rules:       rules,
 		admittedTTL: DefaultListenerAdmissionTTL,
 		speakersTTL: DefaultSpeakerAdmissionTTL,
+		membersTTL:  DefaultMemberReadTTL,
 		keyed:       ttlcache.NewCache(),
 	}
+	a.keyed.SetTTL(keyedIdleTTL)
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -235,7 +320,41 @@ func NewAccess(chats Store, rules *RuleEvaluator, opts ...AccessOption) *Access 
 		a.speakers = ttlcache.NewCache()
 		a.speakers.SkipTtlExtensionOnHit(true)
 	}
+	if a.membersTTL > 0 {
+		a.members = ttlcache.NewCache()
+		// A hit must not extend the entry, or a member who keeps reading is
+		// never read again, and a removal on another server never reaches
+		// them.
+		a.members.SkipTtlExtensionOnHit(true)
+	}
+	reads := *a
+	reads.forReads = true
+	reads.reads = &reads
+	a.reads = &reads
 	return a
+}
+
+// Reads is the view of Access for reads that return a chat's content and
+// nothing more: it shares every cache and dependency with a, and remembers a
+// positive group membership for memberReadTTL (see Access for what it is used
+// for, what must never use it, and the window it opens). Its speaker gates
+// and SharePrivateGroup read membership from the store as a's do. The view's
+// own Reads is itself.
+func (a *Access) Reads() *Access {
+	return a.reads
+}
+
+// ForgetMember drops whatever the Reads view remembers of userID's membership
+// in chatID, for a caller that has just removed them (see Server.LeaveChat
+// and Server.BanUser), so their next read through the view on this server is
+// refused. A read that fetched their membership before the removal may
+// remember it again after this; it lives out memberReadTTL, as on another
+// server (see Access). It does nothing when membership is not remembered.
+func (a *Access) ForgetMember(chatID *commonpb.ChatId, userID *commonpb.UserId) {
+	if a.members == nil {
+		return
+	}
+	a.members.Remove(admissionKey(chatID, userID))
 }
 
 // Rules is the RuleEvaluator the Access evaluates rules with, for a caller
@@ -246,9 +365,31 @@ func (a *Access) Rules() *RuleEvaluator {
 }
 
 // IsMember reports whether userID is on chatID's roster. It is false, not an
-// error, for a chat that does not exist and for a group member since removed.
+// error, for a chat that does not exist and for a group member since removed
+// (on the Reads view, once a remembered membership has lapsed or been
+// forgotten, see Access).
 func (a *Access) IsMember(ctx context.Context, chatID *commonpb.ChatId, userID *commonpb.UserId) (bool, error) {
-	return a.chats.IsMember(ctx, chatID, userID)
+	return a.membership(ctx, chatID, userID)
+}
+
+// membership is the store's membership read, strongly consistent, except on
+// the Reads view for a group, where a positive answer is remembered for
+// memberReadTTL and answered from memory within it (see Access). A DM is
+// always read from the store, which answers it from its own cache.
+func (a *Access) membership(ctx context.Context, chatID *commonpb.ChatId, userID *commonpb.UserId) (bool, error) {
+	if !a.forReads || a.members == nil || !IsGroupChatID(chatID) {
+		return a.chats.IsMember(ctx, chatID, userID)
+	}
+	key := admissionKey(chatID, userID)
+	if _, ok := a.members.Get(key); ok {
+		return true, nil
+	}
+	isMember, err := a.chats.IsMember(ctx, chatID, userID)
+	if err != nil || !isMember {
+		return isMember, err
+	}
+	a.members.SetWithTTL(key, struct{}{}, a.membersTTL)
+	return true, nil
 }
 
 // SharePrivateGroup reports whether groupID proves that userA and userB are
@@ -269,7 +410,8 @@ func (a *Access) IsMember(ctx context.Context, chatID *commonpb.ChatId, userID *
 // It is false, not an error, for a chat ID that is not a group's, a group
 // that does not exist, and a public group. The group's privacy is read first
 // through GetGroupRules, which the production cache answers for a private
-// group without a store read (see chat/cache); membership is never cached,
+// group without a store read (see chat/cache); membership is read from the
+// store, never remembered, on the Reads view too, since a proof opens a DM,
 // and both memberships are read concurrently.
 //
 // A proof is asked for once, to open the DM, and the DM stays open whatever
@@ -296,11 +438,11 @@ func (a *Access) SharePrivateGroup(ctx context.Context, groupID *commonpb.ChatId
 	var aIsMember, bIsMember bool
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		aIsMember, err = a.chats.IsMember(gctx, groupID, userA)
+		aIsMember, err = a.chats.IsMember(ocp_metrics.NewGoroutineContext(gctx), groupID, userA)
 		return err
 	})
 	g.Go(func() (err error) {
-		bIsMember, err = a.chats.IsMember(gctx, groupID, userB)
+		bIsMember, err = a.chats.IsMember(ocp_metrics.NewGoroutineContext(gctx), groupID, userB)
 		return err
 	})
 	if err := g.Wait(); err != nil {
@@ -423,8 +565,8 @@ func (a *Access) ListenerStandingWithRules(ctx context.Context, chatID *commonpb
 // Chat.HasMember), so a DM costs no membership read at all, and a group's
 // rules come off the record as for ListenerStandingWithRules. A group's membership
 // is not on its record and is read from the store, strongly consistent, as
-// every gate reads it. The chat is taken as existing, as a caller holding
-// its record has established.
+// every gate reads it, or on the Reads view remembered (see Access). The
+// chat is taken as existing, as a caller holding its record has established.
 func (a *Access) ListenerStandingWithChat(ctx context.Context, c *Chat, userID *commonpb.UserId, mode messagingpb.ViewMode) (ListenerStanding, error) {
 	return a.standing(ctx, c.ID, userID, mode, a.recordMembership(c, userID), func(context.Context) (ChatRules, error) {
 		return c.ChatRules(), nil
@@ -446,23 +588,24 @@ func (a *Access) PublicListenerStanding(c *Chat) ListenerStanding {
 }
 
 // IsMemberWithChat is IsMember for a caller already holding the chat's
-// canonical record: a DM is answered off the record, a group from the store
-// (see ListenerStandingWithChat).
+// canonical record: a DM is answered off the record, a group from the store,
+// or on the Reads view remembered (see ListenerStandingWithChat).
 func (a *Access) IsMemberWithChat(ctx context.Context, c *Chat, userID *commonpb.UserId) (bool, error) {
 	return a.recordMembership(c, userID)(ctx)
 }
 
 // storedMembership is the membership read every standing makes unless the
-// caller can answer it itself: the store's, strongly consistent.
+// caller can answer it itself: the store's, strongly consistent, or on the
+// Reads view remembered for a group (see membership).
 func (a *Access) storedMembership(chatID *commonpb.ChatId, userID *commonpb.UserId) func(context.Context) (bool, error) {
 	return func(ctx context.Context) (bool, error) {
-		return a.chats.IsMember(ctx, chatID, userID)
+		return a.membership(ctx, chatID, userID)
 	}
 }
 
 // recordMembership is the membership read for a caller holding the chat's
-// canonical record: a DM's off the record's inline members, a group's from
-// the store, since a group's record carries none.
+// canonical record: a DM's off the record's inline members, a group's as
+// storedMembership reads it, since a group's record carries none.
 func (a *Access) recordMembership(c *Chat, userID *commonpb.UserId) func(context.Context) (bool, error) {
 	if IsGroupChatID(c.ID) {
 		return a.storedMembership(c.ID, userID)
@@ -531,7 +674,8 @@ func (a *Access) standing(ctx context.Context, chatID *commonpb.ChatId, userID *
 	// The rules are read before a remembered admission is consulted, since
 	// only a public group's non-member is remembered, and a remembered one
 	// still has their ban read (see publicGroupNonMember). The read is the
-	// one a store caches forever, so it costs nothing in steady state.
+	// one a store caches for a private group, so it costs nothing there in
+	// steady state.
 	rules, err := loadRules(ctx)
 	if errors.Is(err, ErrChatNotFound) {
 		return ListenerStanding{}, nil
@@ -674,6 +818,11 @@ func (a *Access) CanDelete(ctx context.Context, chatID *commonpb.ChatId, userID 
 // which a silenced member is still given (as Silenced) for CanDelete. A DM
 // reads nothing more. It is the zero value, not an error, for a chat that
 // does not exist.
+//
+// Membership is read from the store directly, never through membership, so
+// that the Reads view's speaker gates are as fresh as the Access's: a member
+// who left or was banned is refused speech at once on every server (see
+// Access). CanSpeak and CanDelete answer from here.
 func (a *Access) SpeakerStanding(ctx context.Context, chatID *commonpb.ChatId, userID *commonpb.UserId) (SpeakerStanding, error) {
 	var (
 		isMember bool
@@ -682,11 +831,11 @@ func (a *Access) SpeakerStanding(ctx context.Context, chatID *commonpb.ChatId, u
 	if IsGroupChatID(chatID) {
 		g, gctx := errgroup.WithContext(ctx)
 		g.Go(func() (err error) {
-			isMember, err = a.chats.IsMember(gctx, chatID, userID)
+			isMember, err = a.chats.IsMember(ocp_metrics.NewGoroutineContext(gctx), chatID, userID)
 			return err
 		})
 		g.Go(func() (err error) {
-			state, err = a.viewerState(gctx, chatID, userID)
+			state, err = a.viewerState(ocp_metrics.NewGoroutineContext(gctx), chatID, userID)
 			return err
 		})
 		if err := g.Wait(); err != nil {
@@ -824,8 +973,8 @@ func (a *Access) viewerState(ctx context.Context, chatID *commonpb.ChatId, userI
 // since that write requires it. It is found with the rules read every gate
 // makes, which a store caches with the rules, and then one strongly
 // consistent point read of the creator's envelope. A group found keyed is
-// remembered for the life of the process and never read again: the
-// creator's envelope is never deleted (see Store.RemoveGroupMember), so a
+// remembered, and not read again until it has gone unread for keyedIdleTTL:
+// the creator's envelope is never deleted (see Store.RemoveGroupMember), so a
 // group that has its key has it for good. A group found keyless is not
 // remembered, so its first message after the creator stores the key is
 // admitted at once, and until then each of its members' refused sends costs
@@ -868,8 +1017,9 @@ func (a *Access) teamCreated(rules ChatRules) bool {
 	return rules.IsPrivate && team != nil && rules.isCreator(team)
 }
 
-// admissionKey keys the admission cache by (group, user). Group IDs are fixed
-// width (GroupChatIDSize), so concatenating the raw bytes is unambiguous.
+// admissionKey keys the caches held by (group, user): admissions, speech and
+// membership. Group IDs are fixed width (GroupChatIDSize), so concatenating
+// the raw bytes is unambiguous.
 func admissionKey(chatID *commonpb.ChatId, userID *commonpb.UserId) string {
 	return string(chatID.Value) + string(userID.Value)
 }

@@ -12,8 +12,8 @@ import (
 	"github.com/twilio/twilio-go/client"
 	verifyv2 "github.com/twilio/twilio-go/rest/verify/v2"
 
-	"github.com/code-payments/ocp-server/metrics"
 	"github.com/code-payments/flipcash2-server/email"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -61,7 +61,7 @@ func NewVerifier(baseVerifyURL, accountSid, serviceSid, authToken string) email.
 
 // SendCode implements email.Verifier.SendCode
 func (v *verifier) SendCode(ctx context.Context, emailAddress, clientData string) (string, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "SendCode")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "SendCode")
 	defer tracer.End()
 
 	isValid, err := v.IsValidEmailAddress(ctx, emailAddress)
@@ -102,7 +102,7 @@ func (v *verifier) SendCode(ctx context.Context, emailAddress, clientData string
 
 // Check implements email.Verifier.Check
 func (v *verifier) Check(ctx context.Context, emailAddress, code string) error {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Check")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Check")
 	defer tracer.End()
 
 	if !email.IsVerificationCode(code) {
@@ -142,7 +142,7 @@ func (v *verifier) Check(ctx context.Context, emailAddress, code string) error {
 
 // Cancel implements email.Verifier.Cancel
 func (v *verifier) Cancel(ctx context.Context, id string) error {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "Cancel")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "Cancel")
 	defer tracer.End()
 
 	_, err := v.client.VerifyV2.UpdateVerification(v.serviceSid, id, &verifyv2.UpdateVerificationParams{
@@ -160,7 +160,7 @@ func (v *verifier) Cancel(ctx context.Context, id string) error {
 
 // IsVerificationActive implements email.Verifier.IsVerificationActive
 func (v *verifier) IsVerificationActive(ctx context.Context, id string) (bool, error) {
-	tracer := metrics.TraceMethodCall(ctx, metricsStructName, "IsVerificationActive")
+	tracer := ocp_metrics.TraceMethodCall(ctx, metricsStructName, "IsVerificationActive")
 	defer tracer.End()
 
 	resp, err := v.client.VerifyV2.FetchVerification(v.serviceSid, id)

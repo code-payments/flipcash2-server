@@ -609,6 +609,7 @@ func newServerEnv(t *testing.T, chats chat.Store, polls poll.Store) *serverEnv {
 		chat.NewRuleEvaluator(accounts, balances, chats, nil),
 		chat.WithListenerAdmissionTTL(0),
 		chat.WithSpeakerAdmissionTTL(0),
+		chat.WithMemberReadTTL(0),
 	)
 
 	moderator := newFakeModerator()

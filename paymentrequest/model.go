@@ -2,25 +2,28 @@
 // paymentrequestpb.PaymentRequestServer): a creator asking others for money.
 //
 // Requests are layered, as the proto is. The first layer is where a request
-// is made: today only a group chat (paymentrequestpb.GroupChatPaymentRequest),
-// never a DM. The second is its type within that, one of two, each in one
-// fiat currency:
-//   - a split (paymentrequestpb.Split), in which the creator asks named
-//     members of the chat (its debtors) each to pay them a share;
-//   - a collection (paymentrequestpb.Collection), in which any member of the
-//     chat but the creator may pay the creator a fixed amount, once (a
-//     contribution).
+// is made: a group chat (paymentrequestpb.GroupChatPaymentRequest) or a DM
+// (paymentrequestpb.DmPaymentRequest), told apart by the chat ID's length, as
+// everywhere else (see PaymentRequest.IsDM). The second is its type within
+// that, each in one fiat currency:
+//   - a split (paymentrequestpb.Split), in a group chat only, in which the
+//     creator asks named members of the chat (its debtors) each to pay them a
+//     share;
+//   - a collection (paymentrequestpb.Collection), in either, in which any
+//     member of the chat but the creator may pay the creator a fixed amount,
+//     once (a contribution). In a DM that is the other member alone.
 //
 // A kind or type added later is a new arm beside these (see PaymentRequest),
 // not a rewrite of what is here.
 //
-// A group chat request belongs to the chat it was created for, and is shown
-// there as a message carrying a messagingpb.PaymentRequestWidget, which names
-// the request by ID alone: the shares and state come from this package's RPCs.
+// A request belongs to the chat it was created for, and is shown there as a
+// message carrying a messagingpb.PaymentRequestWidget, which names the
+// request by ID alone: the shares and state come from this package's RPCs.
 // It is live from creation, sent or not, and may be sent any number of times.
 // A request's title and description are optional (its text may be unset);
 // when set, they are plaintext, and moderated, in a group that is not
-// private, and encrypted with the chat key in a private group (see
+// private, and encrypted with the chat's key in a private group or a DM,
+// each under its own scheme, and never moderated (see
 // paymentrequestpb.EncryptedPaymentRequestText); everything else (the
 // currency, ends_at, a split's shares or a collection's amount, and how each
 // was paid) is plaintext on the server in either, since the server checks
@@ -54,7 +57,7 @@
 //
 // Nothing a creator chose is editable after creation: not the text, currency,
 // deadline, shares nor amount. Every change is announced, best effort, on the
-// chat's event stream (see PublishCreated); clients order copies by
+// chat's event stream (see Publisher); clients order copies by
 // PaymentRequest.Version and refetch to reconcile one they missed.
 package paymentrequest
 
@@ -88,12 +91,17 @@ const IdempotencyKeySize = 16
 // (see PaymentRequest.PaymentIntentIDs): an OCP intent ID.
 const PaymentIntentIDSize = 32
 
-// groupChatIDSize is the length, in bytes, of a group chat ID, the only chat a
-// request can be made in. It is chat.GroupChatIDSize, repeated so the model
-// says what it holds without reference to the chat package. The package as a
-// whole does import chat (see Server), so chat cannot import this one; a
-// chat-side caller, like messaging's of poll, sits outside chat.
-const groupChatIDSize = 16
+// groupChatIDSize and dmChatIDSize are the lengths, in bytes, of a group
+// chat's ID and a DM's, the two chats a request can be made in; the length is
+// what tells them apart (see PaymentRequest.IsDM). They are
+// chat.GroupChatIDSize and chat.DmChatIDSize, repeated so the model says what
+// it holds without reference to the chat package. The package as a whole does
+// import chat (see Server), so chat cannot import this one; a chat-side
+// caller, like messaging's of poll, sits outside chat.
+const (
+	groupChatIDSize = 16
+	dmChatIDSize    = 32
+)
 
 // MaxDuration bounds how long after its creation a request may end, when it
 // has an end (see Split.ends_at and Collection.ends_at): four weeks, the
@@ -238,11 +246,13 @@ func (s Status) ToProto() paymentrequestpb.PaymentRequestStatus {
 // What every kind shares is held directly: ID, Creator, CreatedAt and the
 // state (Status, Version, ClosedAt). The layers are held one field per arm, as
 // the proto's oneofs are: ChatID is the first layer, a group chat request
-// (paymentrequestpb.GroupChatPaymentRequest; a 16-byte group chat ID, never a
-// DM's), and Split or Collection is the type within it. Exactly one type is
-// set. Another kind or type is a new field beside these, with a case in
-// EndsAt, Currency, Validate, PayerSummary and ToProto, and nothing else
-// changes.
+// (paymentrequestpb.GroupChatPaymentRequest) for a 16-byte group chat ID or a
+// DM request (paymentrequestpb.DmPaymentRequest) for a 32-byte DM ID, told
+// apart by that length alone (see IsDM), so nothing else is stored for it;
+// and Split or Collection is the type within it. Exactly one type is set, and
+// a DM request is a collection. Another kind or type is a new field beside
+// these, with a case in EndsAt, Currency, Validate, PayerSummary and ToProto,
+// and nothing else changes.
 //
 // Collection is exactly what the creator chose, and never changes. Its
 // contributions are not held here but stored as records of their own (see
@@ -270,7 +280,8 @@ type PaymentRequest struct {
 	Creator   *commonpb.UserId
 	CreatedAt time.Time
 
-	// ChatID is the group chat the request was made in.
+	// ChatID is the chat the request was made in: a group chat's 16-byte ID,
+	// or a DM's 32-byte one (see IsDM).
 	ChatID *commonpb.ChatId
 
 	// Split is set for a split.
@@ -378,7 +389,7 @@ func NewSplitRequest(
 }
 
 // NewCollectionRequest returns the collection request that creator, in the
-// group chat chatID, asks for with collection at createdAt: stored open at
+// group chat or DM chatID, asks for with collection at createdAt: stored open at
 // version 1 with no contributions (PayerCount 0) and no payment intent IDs,
 // which are issued to each payer on demand (see Store.GetOrCreatePayerIntent).
 //
@@ -425,7 +436,8 @@ func NewCollectionRequest(
 }
 
 // Validate checks that the request is one a store may hold: every ID its fixed
-// width, exactly one type set, and:
+// width, the chat ID a group chat's or a DM's, exactly one type set, a
+// collection alone in a DM, and:
 //   - for a split, an ends_at and shares that name distinct users, at least
 //     one of them not the creator, with the creator's own share (if any) paid
 //     from creation and no other share claiming to be, and a payment intent
@@ -448,13 +460,15 @@ func (r *PaymentRequest) Validate() error {
 	if r.CreatedAt.IsZero() {
 		return errors.New("created_at is unset")
 	}
-	if len(r.ChatID.GetValue()) != groupChatIDSize {
-		return fmt.Errorf("chat id must be a %d-byte group chat id, got %d bytes", groupChatIDSize, len(r.ChatID.GetValue()))
+	if n := len(r.ChatID.GetValue()); n != groupChatIDSize && n != dmChatIDSize {
+		return fmt.Errorf("chat id must be a %d-byte group chat id or a %d-byte dm chat id, got %d bytes", groupChatIDSize, dmChatIDSize, n)
 	}
 
 	switch {
 	case r.Split != nil && r.Collection != nil:
 		return errors.New("payment request has more than one type")
+	case r.Split != nil && r.IsDM():
+		return errors.New("a dm payment request must be a collection")
 	case r.Split != nil:
 		return r.validateSplit()
 	case r.Collection != nil:
@@ -600,6 +614,13 @@ func (r *PaymentRequest) IsCollection() bool {
 	return r.Collection != nil
 }
 
+// IsDM reports whether the request was made in a DM (a DmPaymentRequest),
+// rather than a group chat (a GroupChatPaymentRequest): whether its chat ID is
+// a DM's length. Validate admits no other length.
+func (r *PaymentRequest) IsDM() bool {
+	return len(r.ChatID.GetValue()) == dmChatIDSize
+}
+
 // Shares returns the request's shares, in the order the creator listed them:
 // none for a collection, which has no shares. They are the stored values:
 // callers must not modify them.
@@ -657,7 +678,8 @@ func (r *PaymentRequest) AllSharesPaid() bool {
 // request's PayerSummary (see PaymentRequest.PayerSummary: for a split
 // computed from its shares, for a collection from its PayerCount) on every
 // read. It never carries PaymentIntentIDs, which only their debtor is
-// given (see PaymentIntentIDs).
+// given (see PaymentIntentIDs). The kind is the chat's (see IsDM): the dm arm
+// for a DM's ID, and the group_chat arm for a group's.
 func (r *PaymentRequest) ToProto(now time.Time) *paymentrequestpb.PaymentRequestMetadata {
 	metadata := &paymentrequestpb.PaymentRequestMetadata{
 		PaymentRequestId: proto.Clone(r.ID).(*paymentrequestpb.PaymentRequestId),
@@ -669,6 +691,20 @@ func (r *PaymentRequest) ToProto(now time.Time) *paymentrequestpb.PaymentRequest
 	}
 	if closedAt, ok := r.ClosedAtAt(now); ok {
 		metadata.ClosedAt = timestamppb.New(closedAt)
+	}
+
+	if r.IsDM() {
+		dm := &paymentrequestpb.DmPaymentRequest{
+			ChatId: proto.Clone(r.ChatID).(*commonpb.ChatId),
+		}
+		// Validate admits a collection alone in a DM.
+		if r.Collection != nil {
+			dm.Type = &paymentrequestpb.DmPaymentRequest_Collection{
+				Collection: proto.Clone(r.Collection).(*paymentrequestpb.Collection),
+			}
+		}
+		metadata.Kind = &paymentrequestpb.PaymentRequestMetadata_Dm{Dm: dm}
+		return metadata
 	}
 
 	groupChat := &paymentrequestpb.GroupChatPaymentRequest{

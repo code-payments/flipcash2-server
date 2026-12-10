@@ -41,11 +41,15 @@ const (
 
 	pageTokenVersion = 1
 
-	// pageTokenLen is the fixed size of a GetChatPaymentRequests paging token:
-	// the version byte, the section byte and the chat ID the token is bound
-	// to, then the position it resumes after (see PageCursor): the sort time
-	// as nanoseconds and the request ID.
-	pageTokenLen = 1 + 1 + groupChatIDSize + 8 + IDSize
+	// pageTokenHeaderLen and pageTokenCursorLen frame a
+	// GetChatPaymentRequests paging token: the version byte and the section
+	// byte, then the chat ID the token is bound to at its own length (a
+	// group's 16 bytes or a DM's 32), then the position it resumes after (see
+	// PageCursor): the sort time as nanoseconds and the request ID. A group's
+	// token is laid out exactly as it was before DMs had requests, so tokens
+	// already issued still parse.
+	pageTokenHeaderLen = 1 + 1
+	pageTokenCursorLen = 8 + IDSize
 
 	payerPageTokenVersion = 1
 
@@ -61,21 +65,25 @@ const (
 
 // Server implements paymentrequestpb.PaymentRequestServer.
 //
-// Who may do what in a group chat request is the chat's to say, through the
-// shared chat.Access, except where the request itself names who:
+// Who may do what in a request, in a group chat or a DM, is the chat's to
+// say, through the shared chat.Access, except where the request itself names
+// who:
 //
 //   - Creating a request, a split or a collection, is speaking in the chat
 //     (Access.SpeakerStanding), and the standing also says whether the chat
 //     takes the request's text in plaintext (a public group) or encrypted
-//     under the chat key (a keyed private group). For now public groups are
-//     refused outright (see CreatePaymentRequest), a transitional gate.
+//     under the chat's scheme (a keyed private group's chat key, or a DM's
+//     pairwise key). For now public groups are refused outright (see
+//     CreatePaymentRequest), a transitional gate. In a DM, the standing
+//     admits its two members alone, and no one in a DM with the team
+//     account, so a request is never made there.
 //   - Seeing a request, alone or in its chat's listing, or its Payers
 //     (GetPayers), is reading the chat in full (Access.CanListen): its
 //     members, and a non-member of a public group who satisfies its listener
-//     rules. So is getting, as a split's debtor, the intent ID to pay a share
-//     with (GetPaymentIntentId); getting one to contribute to a collection
-//     also takes being a member of the chat, since a collection asks its
-//     members.
+//     rules; a DM's two members alone. So is getting, as a split's debtor,
+//     the intent ID to pay a share with (GetPaymentIntentId); getting one to
+//     contribute to a collection also takes being a member of the chat,
+//     since a collection asks its members: in a DM, the other member.
 //   - Closing a request and marking a split's share paid by hand are its
 //     creator's alone, whatever their standing in the chat now: the request
 //     is theirs, and they are the one who is paid.
@@ -94,9 +102,10 @@ const (
 // its summary.
 //
 // Every change the service makes, a creation, a close or a share marked paid
-// by hand, is announced on the chat's topic (see PublishCreated,
-// PublishSharePaid and PublishClosed); a no-op is not, and nor is issuing a
-// collection payer's intent ID, which is not a change to the request.
+// by hand, is announced through the Publisher, on a group's chat topic or a
+// DM's members' user topics (see Publisher.Created, SharePaid and Closed); a
+// no-op is not, and nor is issuing a collection payer's intent ID, which is
+// not a change to the request.
 type Server struct {
 	log *zap.Logger
 
@@ -107,7 +116,7 @@ type Server struct {
 	access    *chat.Access
 	moderator moderation.Client
 
-	chatEventBus *event.Bus[*commonpb.ChatId, *eventpb.ChatEvent]
+	publisher *Publisher
 
 	// teamUserID is the Flipcash team account (see NewServer), nil when there
 	// is none.
@@ -148,8 +157,11 @@ func WithPublicGroupRequests() ServerOption {
 // chat.Access the chat and messaging servers share, so a request is gated by
 // exactly what gates the chat it belongs to; chats is read for what Access
 // does not answer (a group's existence, and whether a split's debtors are its
-// members). chatEventBus is the chat-keyed event bus every change is
-// announced on (see PublishCreated).
+// members, and a DM's members, to announce a change to). chatEventBus is the
+// chat-keyed event bus a group's changes are announced on, and userEventBus
+// the user-keyed one a DM's are announced on, to each member (see
+// Publisher). Both are required, so no parent builds a Server without
+// deciding where a DM's updates go.
 //
 // teamUserID is the Flipcash team account (see flipcashteam), nil when there
 // is none, in which case no split is refused for billing it. It is an
@@ -157,7 +169,8 @@ func WithPublicGroupRequests() ServerOption {
 // without deciding it. The team is a member of the private groups it creates
 // for users, but it never pays (intent validation refuses a requested payment
 // with it), so a split naming it as a debtor is refused at creation (see
-// validateShares) rather than left with a share no one can pay.
+// validateShares) rather than left with a share no one can pay. It is never
+// delivered an update either (see Publisher).
 func NewServer(
 	log *zap.Logger,
 
@@ -169,6 +182,7 @@ func NewServer(
 	moderator moderation.Client,
 
 	chatEventBus *event.Bus[*commonpb.ChatId, *eventpb.ChatEvent],
+	userEventBus *event.Bus[*commonpb.UserId, *eventpb.Event],
 
 	teamUserID *commonpb.UserId,
 
@@ -184,7 +198,7 @@ func NewServer(
 		access:    access,
 		moderator: moderator,
 
-		chatEventBus: chatEventBus,
+		publisher: NewPublisher(chats, chatEventBus, userEventBus, teamUserID),
 
 		teamUserID: teamUserID,
 
@@ -197,7 +211,7 @@ func NewServer(
 }
 
 // CreatePaymentRequest creates a payment request: a split or a collection in
-// a group chat, the one kind there is today.
+// a group chat (the group_chat kind), or a collection in a DM (the dm kind).
 //
 // A request's text is optional, whatever its type. A request with none leaves
 // it unset, so a plaintext with neither a title nor a description is refused
@@ -205,12 +219,14 @@ func NewServer(
 //
 // The request is checked in the order a client can act on, local checks
 // first, the store and chat reads next, and moderation, a call out, last:
-// the chat must be a group (CHAT_NOT_SUPPORTED); the caller must be able to
-// speak in it (DENIED); it must not be a public group (CHAT_NOT_SUPPORTED,
-// transitional, see below); the text, when set, must be in the form the chat
-// takes, plaintext in a public group and encrypted under the chat key in a
-// private one (ENCRYPTION_NOT_ALLOWED, ENCRYPTION_REQUIRED), and a request
-// with no text fits either; ends_at, when set, must be in the future and at
+// the chat must be the kind's, a group's ID for the group_chat kind and a
+// DM's for the dm kind, told by its length (CHAT_NOT_SUPPORTED); the caller
+// must be able to speak in it (DENIED); it must not be a public group
+// (CHAT_NOT_SUPPORTED, transitional, see below); the text, when set, must be
+// in the form the chat takes, plaintext in a public group and encrypted under
+// the chat's own scheme in a private group or a DM (ENCRYPTION_NOT_ALLOWED,
+// ENCRYPTION_REQUIRED; see textVerdict), and a request with no text fits
+// either; ends_at, when set, must be in the future and at
 // most MaxDuration away (INVALID_ENDS_AT; a split's is always set, which the
 // proto's validation requires, and a collection's may be unset, leaving it
 // open until its creator closes it); the currency must be one the server
@@ -224,7 +240,15 @@ func NewServer(
 // A chat that does not exist is DENIED, not reported: the proto has no
 // NOT_FOUND for creation, and Access.SpeakerStanding admits no one to a chat
 // nothing is stored under, so a missing group is refused exactly as a group
-// the caller is not in.
+// the caller is not in, and a DM that does not exist exactly as one the
+// caller is not in: a request never opens a DM. Nor is one made in a DM with
+// the team account, whose rules admit no speaker, so the team is never a
+// request's creator nor the member it asks.
+//
+// A DM request is a collection, which the proto's oneof already insists on,
+// and its text, when set, is encrypted under the DM's scheme, so it is never
+// moderated: plaintext text in a DM is ENCRYPTION_REQUIRED before moderation
+// is reached.
 //
 // The proto supports public groups; they are refused for now, a transitional
 // gate removed by deleting this check (see WithPublicGroupRequests). The
@@ -240,8 +264,9 @@ func NewServer(
 // twin is caught by the store's uniqueness condition and answered the same
 // way.
 //
-// Only the write that creates the request announces it (see PublishCreated);
-// a retry answered from the store announces nothing, its twin having done so.
+// Only the write that creates the request announces it (see
+// Publisher.Created); a retry answered from the store announces nothing, its
+// twin having done so.
 func (s *Server) CreatePaymentRequest(ctx context.Context, req *paymentrequestpb.CreatePaymentRequestRequest) (*paymentrequestpb.CreatePaymentRequestResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -266,38 +291,54 @@ func (s *Server) CreatePaymentRequest(ctx context.Context, req *paymentrequestpb
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	var groupChat *paymentrequestpb.GroupChatPaymentRequest
+	// The kind names the chat and carries the type; a DM's carries a
+	// collection alone.
+	var (
+		chatID     *commonpb.ChatId
+		isDM       bool
+		split      *paymentrequestpb.Split
+		collection *paymentrequestpb.Collection
+	)
 	switch kind := req.Kind.(type) {
 	case *paymentrequestpb.CreatePaymentRequestRequest_GroupChat:
-		groupChat = kind.GroupChat
+		chatID = kind.GroupChat.GetChatId()
+		switch typ := kind.GroupChat.GetType().(type) {
+		case *paymentrequestpb.GroupChatPaymentRequest_Split:
+			split = typ.Split
+		case *paymentrequestpb.GroupChatPaymentRequest_Collection:
+			collection = typ.Collection
+		default:
+			return nil, status.Error(codes.InvalidArgument, "unsupported payment request type")
+		}
+	case *paymentrequestpb.CreatePaymentRequestRequest_Dm:
+		chatID = kind.Dm.GetChatId()
+		isDM = true
+		switch typ := kind.Dm.GetType().(type) {
+		case *paymentrequestpb.DmPaymentRequest_Collection:
+			collection = typ.Collection
+		default:
+			return nil, status.Error(codes.InvalidArgument, "unsupported payment request type")
+		}
 	default:
 		return nil, status.Error(codes.InvalidArgument, "unsupported payment request kind")
 	}
-	chatID := groupChat.ChatId
 	log = log.With(zap.String("chat_id", hex.EncodeToString(chatID.GetValue())))
 
 	// What every type shares is read off it once, so the checks below are the
 	// same for each.
 	var (
-		split      *paymentrequestpb.Split
-		collection *paymentrequestpb.Collection
-		text       requestText
-		endsAt     *timestamppb.Timestamp
-		currency   string
+		text     requestText
+		endsAt   *timestamppb.Timestamp
+		currency string
 	)
-	switch typ := groupChat.Type.(type) {
-	case *paymentrequestpb.GroupChatPaymentRequest_Split:
-		split = typ.Split
+	if split != nil {
 		text = requestText{plaintext: split.GetPlaintext(), encrypted: split.GetEncrypted()}
 		endsAt = split.GetEndsAt()
 		currency = split.GetCurrency()
-	case *paymentrequestpb.GroupChatPaymentRequest_Collection:
-		collection = typ.Collection
+	} else {
 		text = requestText{plaintext: collection.GetPlaintext(), encrypted: collection.GetEncrypted()}
 		endsAt = collection.GetEndsAt()
 		currency = collection.GetCurrency()
-	default:
-		return nil, status.Error(codes.InvalidArgument, "unsupported payment request type")
 	}
 
 	// Text is optional, and a request with none leaves it unset: a set
@@ -307,8 +348,10 @@ func (s *Server) CreatePaymentRequest(ctx context.Context, req *paymentrequestpb
 		return nil, status.Error(codes.InvalidArgument, "plaintext text is empty")
 	}
 
-	// A DM is told apart by its ID's length, before anything is read.
-	if !chat.IsGroupChatID(chatID) {
+	// A DM is told apart from a group by its ID's length, before anything is
+	// read, and the kind must name the chat it is for: the group_chat kind a
+	// group, and the dm kind a DM.
+	if !kindFitsChat(isDM, chatID) {
 		return &paymentrequestpb.CreatePaymentRequestResponse{Result: paymentrequestpb.CreatePaymentRequestResponse_CHAT_NOT_SUPPORTED}, nil
 	}
 
@@ -403,9 +446,21 @@ func (s *Server) CreatePaymentRequest(ctx context.Context, req *paymentrequestpb
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	PublishCreated(s.chatEventBus, r, now)
+	if err := s.publisher.Created(ctx, r, now); err != nil {
+		log.With(zap.Error(err)).Warn("Failure announcing payment request creation")
+	}
 
 	return createdResponse(r, now), nil
+}
+
+// kindFitsChat reports whether chatID is the chat a request's kind is for,
+// told by its length (see chat.IsGroupChatID): a DM's for the dm kind (isDM),
+// and a group's for the group_chat kind.
+func kindFitsChat(isDM bool, chatID *commonpb.ChatId) bool {
+	if isDM {
+		return len(chatID.GetValue()) == chat.DmChatIDSize
+	}
+	return chat.IsGroupChatID(chatID)
 }
 
 // createdResponse answers a CreatePaymentRequest OK with r as a reader sees it
@@ -427,10 +482,12 @@ type requestText struct {
 
 // textVerdict judges a request's text against what the chat takes, as the
 // speaker's standing says (see chat.SpeakerStanding): a public group takes
-// plaintext alone, and a keyed private group text encrypted under its scheme
-// alone. A request with no text fits either, so it is never refused for its
-// form. ok is false, with the result to answer, when the chat does not take
-// the text.
+// plaintext alone, and a keyed private group or a DM text encrypted under its
+// own scheme alone (see textScheme), so plaintext there is
+// ENCRYPTION_REQUIRED, and a private group's scheme in a DM, or a DM's in a
+// private group, is ENCRYPTION_NOT_ALLOWED. A request with no text fits
+// either, so it is never refused for its form. ok is false, with the result
+// to answer, when the chat does not take the text.
 func textVerdict(speaker chat.SpeakerStanding, text requestText) (result paymentrequestpb.CreatePaymentRequestResponse_Result, ok bool) {
 	noText := text.plaintext == nil && text.encrypted == nil
 	switch speaker.Encryption {
@@ -455,20 +512,20 @@ func textVerdict(speaker chat.SpeakerStanding, text requestText) (result payment
 		}
 		return paymentrequestpb.CreatePaymentRequestResponse_OK, true
 	default:
-		// No other mode exists. A DM is refused by its ID before any standing
-		// is asked for; were one to reach here, its pairwise scheme has no
-		// request text scheme, so it is ENCRYPTION_NOT_ALLOWED above.
+		// No other mode exists.
 		return paymentrequestpb.CreatePaymentRequestResponse_CHAT_NOT_SUPPORTED, false
 	}
 }
 
 // textScheme is the EncryptedPaymentRequestText scheme that corresponds to a
-// chat's content scheme: a request's text in a private group is encrypted
-// with the same chat key as its messages.
+// chat's content scheme: a request's text is encrypted with the same key as
+// the chat's messages, a private group's chat key or a DM's pairwise key.
 func textScheme(scheme messagingpb.EncryptedContent_Scheme) (paymentrequestpb.EncryptedPaymentRequestText_Scheme, bool) {
 	switch scheme {
 	case messagingpb.EncryptedContent_CHAT_KEY_XCHACHA20POLY1305:
 		return paymentrequestpb.EncryptedPaymentRequestText_CHAT_KEY_XCHACHA20POLY1305, true
+	case messagingpb.EncryptedContent_X25519_XCHACHA20POLY1305:
+		return paymentrequestpb.EncryptedPaymentRequestText_X25519_XCHACHA20POLY1305, true
 	default:
 		return paymentrequestpb.EncryptedPaymentRequestText_UNKNOWN, false
 	}
@@ -599,7 +656,11 @@ func moderationText(text *paymentrequestpb.PaymentRequestText) string {
 // A request that does not exist is NOT_FOUND, checked before the caller's
 // standing; a request ID is derived from its creator and a key only they
 // hold, so the distinction leaks nothing. Otherwise the caller must be able to
-// read the request's chat in full (DENIED).
+// read the request's chat in full (DENIED), asked through chat.Access.Reads,
+// which remembers a group member briefly (see chat.Access). The legacy
+// intent ID below is the one drawn for the caller's share at creation, so a
+// member who left within that window is shown only what they already held;
+// nothing is issued here.
 //
 // A caller with a part in the request is given it as their Payer
 // (caller_payer), exactly as GetPayers lists it, so a client knows whether to
@@ -635,7 +696,7 @@ func (s *Server) GetPaymentRequest(ctx context.Context, req *paymentrequestpb.Ge
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	canListen, err := s.access.CanListen(ctx, r.ChatID, userID)
+	canListen, err := s.access.Reads().CanListen(ctx, r.ChatID, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")
@@ -669,18 +730,24 @@ func (s *Server) GetPaymentRequest(ctx context.Context, req *paymentrequestpb.Ge
 	return resp, nil
 }
 
-// GetChatPaymentRequests pages one section of a group chat's requests (see
-// Store.GetChatPage for each section's order). A collection with no ends_at
-// is in neither section while it is open, and in the resolved one once its
-// creator closes it, which is the only way it resolves.
+// GetChatPaymentRequests pages one section of a chat's requests, a group
+// chat's or a DM's (see Store.GetChatPage for each section's order). A
+// collection with no ends_at is in neither section while it is open, and in
+// the resolved one once its creator closes it, which is the only way it
+// resolves.
 //
-// A DM is DENIED before anything is read, a token that is malformed or bound
-// to another chat or section is InvalidArgument, a group that does not exist
-// is NOT_FOUND, and the caller must be able to read it in full (DENIED). The
+// A token that is malformed or bound to another chat or section is
+// InvalidArgument. Then, for a group, a group that does not exist is
+// NOT_FOUND, and the caller must be able to read it in full (DENIED). The
 // group's existence is told apart by reading its rules (Store.GetGroupRules,
 // which a store caches for the private groups requests live in) and then
-// asking Access with them, since Access alone
-// admits no one to a missing chat without saying so.
+// asking Access with them (through chat.Access.Reads, as every read of a
+// request is), since Access alone admits no one to a missing chat without
+// saying so. A DM is read by membership alone, its two members (Access.Reads
+// CanListen, which admits no one else to a DM): anyone else is DENIED, and so
+// is a DM that does not exist, which has no members. It is never NOT_FOUND,
+// which would tell anyone whether two users have a DM, since its ID is
+// derived from them.
 //
 // The open section is by stored status, so it can hold a request past its
 // ends_at that the expiry worker has not yet stored expired. Such a request is
@@ -698,7 +765,8 @@ func (s *Server) GetChatPaymentRequests(ctx context.Context, req *paymentrequest
 		zap.String("chat_id", hex.EncodeToString(req.GetChatId().GetValue())),
 	)
 
-	if !chat.IsGroupChatID(req.ChatId) {
+	isDM := len(req.ChatId.GetValue()) == chat.DmChatIDSize
+	if !isDM && !chat.IsGroupChatID(req.ChatId) {
 		return &paymentrequestpb.GetChatPaymentRequestsResponse{Result: paymentrequestpb.GetChatPaymentRequestsResponse_DENIED}, nil
 	}
 
@@ -724,16 +792,21 @@ func (s *Server) GetChatPaymentRequests(ctx context.Context, req *paymentrequest
 		after = cursor
 	}
 
-	rules, err := s.chats.GetGroupRules(ctx, req.ChatId)
-	switch {
-	case errors.Is(err, chat.ErrChatNotFound):
-		return &paymentrequestpb.GetChatPaymentRequestsResponse{Result: paymentrequestpb.GetChatPaymentRequestsResponse_NOT_FOUND}, nil
-	case err != nil:
-		log.With(zap.Error(err)).Warn("Failure getting chat rules")
-		return nil, status.Error(codes.Internal, "")
+	var canListen bool
+	if isDM {
+		canListen, err = s.access.Reads().CanListen(ctx, req.ChatId, userID)
+	} else {
+		var rules chat.ChatRules
+		rules, err = s.chats.GetGroupRules(ctx, req.ChatId)
+		switch {
+		case errors.Is(err, chat.ErrChatNotFound):
+			return &paymentrequestpb.GetChatPaymentRequestsResponse{Result: paymentrequestpb.GetChatPaymentRequestsResponse_NOT_FOUND}, nil
+		case err != nil:
+			log.With(zap.Error(err)).Warn("Failure getting chat rules")
+			return nil, status.Error(codes.Internal, "")
+		}
+		canListen, err = s.access.Reads().CanListenWithRules(ctx, req.ChatId, rules, userID)
 	}
-
-	canListen, err := s.access.CanListenWithRules(ctx, req.ChatId, rules, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")
@@ -807,31 +880,37 @@ func sectionFromProto(section paymentrequestpb.GetChatPaymentRequestsRequest_Sec
 }
 
 // encodePageToken serializes a page's resume position, bound to the chat and
-// section it pages: the version byte, the section, the chat ID, the cursor's
-// sort time as big-endian nanoseconds and the request ID.
+// section it pages: the version byte, the section, the chat ID at its own
+// length, the cursor's sort time as big-endian nanoseconds and the request
+// ID. A group's token is the same 42 bytes it always was.
 func encodePageToken(chatID *commonpb.ChatId, section Section, cursor *PageCursor) *commonpb.PagingToken {
-	buf := make([]byte, pageTokenLen)
+	chatLen := len(chatID.Value)
+	buf := make([]byte, pageTokenHeaderLen+chatLen+pageTokenCursorLen)
 	buf[0] = pageTokenVersion
 	buf[1] = byte(section)
-	copy(buf[2:2+groupChatIDSize], chatID.Value)
-	binary.BigEndian.PutUint64(buf[2+groupChatIDSize:], uint64(cursor.At.UnixNano()))
-	copy(buf[2+groupChatIDSize+8:], cursor.ID)
+	copy(buf[pageTokenHeaderLen:pageTokenHeaderLen+chatLen], chatID.Value)
+	binary.BigEndian.PutUint64(buf[pageTokenHeaderLen+chatLen:], uint64(cursor.At.UnixNano()))
+	copy(buf[pageTokenHeaderLen+chatLen+8:], cursor.ID)
 	return &commonpb.PagingToken{Value: buf}
 }
 
 // decodePageToken parses a token minted for chatID and section; a malformed
-// token, or one bound to another chat or section, is refused.
+// token, or one bound to another chat or section, is refused. The chat ID it
+// carries is read at chatID's length, which is what the token's length must
+// then be, so a group's token never parses for a DM nor a DM's for a group.
 func decodePageToken(token *commonpb.PagingToken, chatID *commonpb.ChatId, section Section) (*PageCursor, bool) {
 	b := token.GetValue()
-	if len(b) != pageTokenLen || b[0] != pageTokenVersion || b[1] != byte(section) {
+	chatLen := len(chatID.GetValue())
+	if len(b) != pageTokenHeaderLen+chatLen+pageTokenCursorLen || b[0] != pageTokenVersion || b[1] != byte(section) {
 		return nil, false
 	}
-	if !bytes.Equal(b[2:2+groupChatIDSize], chatID.GetValue()) {
+	if !bytes.Equal(b[pageTokenHeaderLen:pageTokenHeaderLen+chatLen], chatID.GetValue()) {
 		return nil, false
 	}
+	cursor := b[pageTokenHeaderLen+chatLen:]
 	return &PageCursor{
-		At: time.Unix(0, int64(binary.BigEndian.Uint64(b[2+groupChatIDSize:]))).UTC(),
-		ID: append([]byte(nil), b[2+groupChatIDSize+8:]...),
+		At: time.Unix(0, int64(binary.BigEndian.Uint64(cursor[:8]))).UTC(),
+		ID: append([]byte(nil), cursor[8:]...),
 	}, true
 }
 
@@ -858,6 +937,10 @@ func decodePageToken(token *commonpb.PagingToken, chatID *commonpb.ChatId, secti
 // (ALREADY_PAID), whatever the request's status; and the request must be open
 // as of now (NOT_OPEN). Only then is an ID issued, so no ID is ever stored for
 // a request a caller cannot pay into.
+//
+// The caller's standing is asked of chat.Access itself, never its Reads
+// view, so membership is read from the store: an ID is a credential, and a
+// member who has just left is never handed one on a remembered membership.
 //
 // The ID is a secret until used and is never logged.
 func (s *Server) GetPaymentIntentId(ctx context.Context, req *paymentrequestpb.GetPaymentIntentIdRequest) (*paymentrequestpb.GetPaymentIntentIdResponse, error) {
@@ -995,7 +1078,8 @@ func (s *Server) collectionIntentID(ctx context.Context, log *zap.Logger, r *Pay
 // A token that is malformed or bound to another request or section is
 // InvalidArgument, checked before anything is read. Then, as for
 // GetPaymentRequest, a request that does not exist is NOT_FOUND and the caller
-// must be able to read its chat in full (DENIED).
+// must be able to read its chat in full (DENIED), asked through
+// chat.Access.Reads.
 func (s *Server) GetPayers(ctx context.Context, req *paymentrequestpb.GetPayersRequest) (*paymentrequestpb.GetPayersResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -1038,7 +1122,7 @@ func (s *Server) GetPayers(ctx context.Context, req *paymentrequestpb.GetPayersR
 		return nil, status.Error(codes.Internal, "")
 	}
 
-	canListen, err := s.access.CanListen(ctx, r.ChatID, userID)
+	canListen, err := s.access.Reads().CanListen(ctx, r.ChatID, userID)
 	if err != nil {
 		log.With(zap.Error(err)).Warn("Failure determining listener standing")
 		return nil, status.Error(codes.Internal, "")
@@ -1173,8 +1257,7 @@ func decodePayerPageToken(token *commonpb.PagingToken, id *paymentrequestpb.Paym
 // NOT_FOUND, and only its creator may close it (DENIED), whatever their
 // standing in its chat now. Closing a request that is not open, stored final
 // or past its ends_at, is the no-op OK (see Store.Close), answered with the
-// request as it is. A real close is announced on the chat's topic (see
-// PublishClosed).
+// request as it is. A real close is announced (see Publisher.Closed).
 func (s *Server) ClosePaymentRequest(ctx context.Context, req *paymentrequestpb.ClosePaymentRequestRequest) (*paymentrequestpb.ClosePaymentRequestResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -1208,7 +1291,9 @@ func (s *Server) ClosePaymentRequest(ctx context.Context, req *paymentrequestpb.
 		return nil, status.Error(codes.Internal, "")
 	}
 	if changed {
-		PublishClosed(s.chatEventBus, r, now)
+		if err := s.publisher.Closed(ctx, r, now); err != nil {
+			log.With(zap.Error(err)).Warn("Failure announcing payment request close")
+		}
 	}
 
 	return &paymentrequestpb.ClosePaymentRequestResponse{
@@ -1224,7 +1309,7 @@ func (s *Server) ClosePaymentRequest(ctx context.Context, req *paymentrequestpb.
 // share already paid, by payment, by hand or from creation, is the no-op OK
 // whatever the request's status; an unpaid share of a request that is not
 // open is NOT_OPEN (see Store.PayShare). No message is posted; a real change
-// is announced on the chat's topic (see PublishSharePaid).
+// is announced (see Publisher.SharePaid).
 func (s *Server) MarkPaid(ctx context.Context, req *paymentrequestpb.MarkPaidRequest) (*paymentrequestpb.MarkPaidResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -1270,7 +1355,9 @@ func (s *Server) MarkPaid(ctx context.Context, req *paymentrequestpb.MarkPaidReq
 		return nil, status.Error(codes.Internal, "")
 	}
 	if changed {
-		PublishSharePaid(s.chatEventBus, r, req.UserId, completed, now)
+		if err := s.publisher.SharePaid(ctx, r, req.UserId, completed, now); err != nil {
+			log.With(zap.Error(err)).Warn("Failure announcing share paid")
+		}
 	}
 
 	return &paymentrequestpb.MarkPaidResponse{

@@ -34,5 +34,7 @@ func TestChat_DynamoDBServer(t *testing.T) {
 	teardown := func() {
 		testStore.(*store).reset()
 	}
-	tests.RunServerTests(t, testStore, teardown)
+	// The suite's store reaps expired activity records after each RecordSend;
+	// the teardown resets the unwrapped one.
+	tests.RunServerTests(t, guardExpiry(testStore, serverActivityTable), teardown)
 }

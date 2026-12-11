@@ -85,9 +85,8 @@
 //     that is less, and no call waits for another to end (see pool).
 //   - What a call holds in memory is bounded and small: up to 64 KB in each
 //     direction that the other side hasn't read yet, a 4 KB buffer its answer
-//     is copied through, and one the size of a frame (16 KB, unless the
-//     endpoint asks for larger) that Go's client copies its request through.
-//     An idle stream holds only the last two.
+//     is copied through, and a 16 KB one that Go's client copies its request
+//     through. An idle stream holds only the last two.
 //   - Nothing of a body is logged, nor any header's value, nor an app's
 //     address. Bodies can hold social security numbers.
 //

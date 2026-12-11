@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -27,6 +28,12 @@ const (
 	// protocol's minimum: a connection's read buffer grows to the largest
 	// frame it has seen.
 	maxReadFrameSize = 16 << 10
+
+	// maxSentFrameSize is the largest HTTP/2 frame the edge sends to an
+	// endpoint, whatever larger one the endpoint takes: also the protocol's
+	// minimum, and what grpc-go takes. Go's client holds a buffer of this size
+	// for every open call (see settingsConn).
+	maxSentFrameSize = 16 << 10
 
 	// maxHeaderBytes bounds the headers of a request and of a response, and
 	// the trailers. An Application Load Balancer takes 64 KB of headers, so
@@ -133,37 +140,52 @@ func (d *connDialer) dial(ctx context.Context) (*http.ClientConn, error) {
 	return cc, nil
 }
 
-// settingsConn is a connection that says when Go's HTTP/2 client has taken in
-// the server's settings, which the client itself doesn't.
+// settingsConn is the connection Go's HTTP/2 client reads a server's frames
+// from. It is there for two things the client doesn't offer, both about the
+// settings the server announces.
 //
-// A server's first frame is its settings. The client reads a connection from
-// one goroutine, a frame at a time, through a buffer it refills only when it
-// needs bytes it doesn't have: so once the first frame has been handed over
-// whole, its next read means it has dealt with it.
+// It says when the first of them are in effect. A server's first frame is its
+// settings, and the client reads a connection from one goroutine, a frame at
+// a time, through a buffer it refills only when it needs bytes it doesn't
+// have: so once the first frame has been handed over whole, its next read
+// means it has dealt with it.
+//
+// And it lowers the largest frame the server says it takes to maxSentFrameSize,
+// whenever the server says so. The client gives every call in progress a
+// buffer of that size for as long as the app can still send on it, so an
+// endpoint could otherwise make each idle stream hold up to 512 KB. Sending
+// smaller frames than the server takes is always allowed.
 type settingsConn struct {
 	net.Conn
 
-	// received is closed once the settings are in effect, or once the
+	// received is closed once the first settings are in effect, or once the
 	// connection is closed, which the client does to one it can't use.
 	received     chan struct{}
 	receivedOnce sync.Once
 
 	// Touched only by Read, which only the client's read loop calls.
-	done       bool
-	header     [9]byte // the first frame's header: its length is the first 3 bytes
+	settled    bool    // received is closed, or about to be
+	frames     int     // handed over whole
+	header     [9]byte // the current frame's
 	headerRead int
-	payload    int // bytes of the first frame's payload still to be handed over
+	offset     int     // in the current frame's payload
+	setting    [2]byte // the identifier of the setting being read
 }
 
+const (
+	settingsFrame       = 0x4
+	settingsAck         = 0x1
+	maxFrameSizeSetting = 0x5
+	settingSize         = 6 // an identifier of 2 bytes and a value of 4
+)
+
 func (c *settingsConn) Read(p []byte) (int, error) {
-	if !c.done && c.headerRead == len(c.header) && c.payload == 0 {
-		c.done = true
+	if !c.settled && c.frames > 0 {
+		c.settled = true
 		c.receivedOnce.Do(func() { close(c.received) })
 	}
 	n, err := c.Conn.Read(p)
-	if !c.done {
-		c.advance(p[:n])
-	}
+	c.follow(p[:n])
 	return n, err
 }
 
@@ -172,16 +194,43 @@ func (c *settingsConn) Close() error {
 	return c.Conn.Close()
 }
 
-// advance notes that the client has been handed p.
-func (c *settingsConn) advance(p []byte) {
-	if c.headerRead < len(c.header) {
-		n := copy(c.header[c.headerRead:], p)
-		c.headerRead += n
-		p = p[n:]
+// follow keeps track of the frames in what is about to be handed to the
+// client, which can start and end anywhere in one, and edits the settings.
+func (c *settingsConn) follow(p []byte) {
+	for len(p) > 0 {
 		if c.headerRead < len(c.header) {
-			return
+			n := copy(c.header[c.headerRead:], p)
+			c.headerRead += n
+			p = p[n:]
+			if c.headerRead < len(c.header) {
+				return
+			}
 		}
-		c.payload = int(c.header[0])<<16 | int(c.header[1])<<8 | int(c.header[2])
+		length := int(c.header[0])<<16 | int(c.header[1])<<8 | int(c.header[2])
+		payload := p[:min(len(p), length-c.offset)]
+		if c.header[3] == settingsFrame && c.header[4]&settingsAck == 0 {
+			c.lowerFrameSize(payload)
+		}
+		c.offset += len(payload)
+		p = p[len(payload):]
+		if c.offset == length {
+			c.frames++
+			c.headerRead, c.offset = 0, 0
+		}
 	}
-	c.payload -= min(c.payload, len(p))
+}
+
+// lowerFrameSize writes maxSentFrameSize over the value of every setting in
+// payload that is the largest frame size. No valid value is lower.
+func (c *settingsConn) lowerFrameSize(payload []byte) {
+	var value [4]byte
+	binary.BigEndian.PutUint32(value[:], maxSentFrameSize)
+	for i := range payload {
+		switch at := (c.offset + i) % settingSize; {
+		case at < len(c.setting):
+			c.setting[at] = payload[i]
+		case binary.BigEndian.Uint16(c.setting[:]) == maxFrameSizeSetting:
+			payload[i] = value[at-len(c.setting)]
+		}
+	}
 }

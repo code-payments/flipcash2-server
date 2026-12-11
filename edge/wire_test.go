@@ -116,6 +116,7 @@ type wireConn struct {
 	streams map[uint32]*wireStream
 	highest int
 	total   int
+	largest int // DATA frame from the client
 	closed  bool
 }
 
@@ -133,6 +134,13 @@ func (c *wireConn) opened() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.total
+}
+
+// largestData is the largest DATA frame the client sent.
+func (c *wireConn) largestData() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.largest
 }
 
 func (c *wireConn) isClosed() bool {
@@ -213,6 +221,9 @@ func (c *wireConn) note(frame []byte, fromClient bool) {
 	case frameReset:
 		delete(c.streams, id)
 	case frameHeaders, frameData:
+		if fromClient && kind == frameData {
+			c.largest = max(c.largest, frameLength(frame))
+		}
 		s := c.streams[id]
 		if s == nil {
 			if !fromClient || kind != frameHeaders {

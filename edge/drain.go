@@ -42,7 +42,9 @@ const (
 // the server takes no more calls and ends whatever is left.
 //
 // A call the edge ends gets UNAVAILABLE, which apps already see when a server
-// behind the edge is deployed.
+// behind the edge is deployed. One whose app isn't reading what came before
+// can't be sent a status, so after a second its stream is reset instead, which
+// a gRPC client reports as INTERNAL: a stuck app can't hold up the shutdown.
 //
 // If ctx ends sooner, every call still open is ended at once, and Shutdown
 // returns ctx's error within a few seconds. Give it the spread and a few

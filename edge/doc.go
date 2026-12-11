@@ -120,11 +120,15 @@
 //
 // And where a call through it can differ from a direct one:
 //
-//   - A backend lost halfway through sending a message leaves the app half a
-//     message and an UNAVAILABLE status. Some clients report the half message
-//     (INTERNAL in grpc-go) rather than the status.
+//   - A stream cut halfway through a message, by a lost backend or by
+//     Shutdown, leaves the app half a message and an UNAVAILABLE status. Some
+//     clients report the half message (INTERNAL in grpc-go) rather than the
+//     status.
+//   - An app that isn't reading its stream when Shutdown ends it gets a reset,
+//     which is INTERNAL, and not a status (see Server.Shutdown).
 //   - What an app sees of a server lost behind a load balancer is what the
-//     load balancer makes of it, as it was before there was an edge.
+//     load balancer makes of it, as it was before there was an edge. If that
+//     is a reset, it is often INTERNAL.
 //   - HTTP doesn't allow a few names in trailers, such as "authorization" and
 //     "content-type", so a backend's trailing metadata by such a name is
 //     dropped. Nor is metadata named "trailer" passed on, in either

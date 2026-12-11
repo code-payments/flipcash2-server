@@ -6,8 +6,8 @@
 //
 // The client covers create, get, update and delete, which is all the server
 // uses: list and the requirements preview are not built. It speaks the REST
-// API directly with typed requests and responses (model.go), signing each
-// request with the shared CDP JWT (package cdp).
+// API directly with typed requests and responses (model.go), through the
+// signed REST client every CDP API shares (package cdp).
 //
 // The client never logs, and never puts a request body or any submitted
 // value into an error: see Error for what an error carries. Timeouts and
@@ -18,18 +18,10 @@
 package customers
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"regexp"
-	"strings"
-
-	"github.com/google/uuid"
 
 	"github.com/code-payments/flipcash2-server/cdp"
 	ocp_metrics "github.com/code-payments/ocp-server/metrics"
@@ -38,17 +30,14 @@ import (
 const (
 	// SandboxBaseURL is the CDP Sandbox, where Coinbase's magic values
 	// force each verification outcome.
-	SandboxBaseURL = "https://sandbox.cdp.coinbase.com/platform"
+	SandboxBaseURL = cdp.SandboxBaseURL
 	// ProductionBaseURL is live CDP.
-	ProductionBaseURL = "https://api.cdp.coinbase.com/platform"
+	ProductionBaseURL = cdp.ProductionBaseURL
+
+	// apiName starts every error this client makes.
+	apiName = "cdp customers"
 
 	customersPath = "/v2/customers"
-
-	idempotencyKeyHeader = "X-Idempotency-Key"
-
-	// maxResponseBytes bounds how much of a response is read. A customer
-	// is a few kilobytes.
-	maxResponseBytes = 1 << 20
 
 	metricsStructName = "cdp.customers.client"
 )
@@ -67,10 +56,7 @@ func IsCustomerID(id string) bool {
 // Client calls the Customers API as one CDP API key. It is safe for
 // concurrent use.
 type Client struct {
-	httpClient *http.Client
-	baseURL    *url.URL
-	keyID      string
-	privateKey ed25519.PrivateKey
+	rest *cdp.Client
 }
 
 // NewClient returns a client for the API at baseURL (SandboxBaseURL,
@@ -81,26 +67,11 @@ type Client struct {
 // baseURL must be an absolute http(s) URL with no query, fragment or
 // trailing slash; it is refused rather than cleaned up.
 func NewClient(httpClient *http.Client, baseURL string, keyID string, privateKey ed25519.PrivateKey) (*Client, error) {
-	if httpClient == nil {
-		return nil, fmt.Errorf("%w: nil http client", ErrInvalidArgument)
+	rest, err := cdp.NewClient(apiName, httpClient, baseURL, keyID, privateKey)
+	if err != nil {
+		return nil, err
 	}
-	u, err := url.Parse(baseURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil ||
-		u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(u.Path, "/") || u.Opaque != "" {
-		return nil, fmt.Errorf("%w: base url must be an absolute http(s) url with no query, fragment or trailing slash", ErrInvalidArgument)
-	}
-	if keyID == "" {
-		return nil, fmt.Errorf("%w: empty api key id", ErrInvalidArgument)
-	}
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("%w: private key is not an ed25519 private key", ErrInvalidArgument)
-	}
-	return &Client{
-		httpClient: httpClient,
-		baseURL:    u,
-		keyID:      keyID,
-		privateKey: privateKey,
-	}, nil
+	return &Client{rest: rest}, nil
 }
 
 // Create creates an individual customer from input, which may be empty (a
@@ -121,13 +92,13 @@ func (c *Client) Create(ctx context.Context, idempotencyKey string, input *Custo
 }
 
 func (c *Client) create(ctx context.Context, idempotencyKey string, input *CustomerInput) (*Customer, error) {
-	if err := validateIdempotencyKey(idempotencyKey); err != nil {
+	if err := c.rest.ValidateIdempotencyKey(idempotencyKey); err != nil {
 		return nil, err
 	}
 	if input == nil {
 		input = &CustomerInput{}
 	}
-	if err := validateInput(input); err != nil {
+	if err := c.validateInput(input); err != nil {
 		return nil, err
 	}
 	body := struct {
@@ -153,7 +124,7 @@ func (c *Client) Get(ctx context.Context, customerID string) (*Customer, error) 
 }
 
 func (c *Client) get(ctx context.Context, customerID string) (*Customer, error) {
-	if err := validateCustomerID(customerID); err != nil {
+	if err := c.validateCustomerID(customerID); err != nil {
 		return nil, err
 	}
 	var customer Customer
@@ -179,18 +150,18 @@ func (c *Client) Update(ctx context.Context, customerID string, idempotencyKey s
 }
 
 func (c *Client) update(ctx context.Context, customerID string, idempotencyKey string, input *CustomerInput) (*Customer, error) {
-	if err := validateCustomerID(customerID); err != nil {
+	if err := c.validateCustomerID(customerID); err != nil {
 		return nil, err
 	}
 	if idempotencyKey != "" {
-		if err := validateIdempotencyKey(idempotencyKey); err != nil {
+		if err := c.rest.ValidateIdempotencyKey(idempotencyKey); err != nil {
 			return nil, err
 		}
 	}
 	if input == nil {
-		return nil, fmt.Errorf("%w: nil update", ErrInvalidArgument)
+		return nil, c.rest.InvalidArgument("nil update")
 	}
-	if err := validateInput(input); err != nil {
+	if err := c.validateInput(input); err != nil {
 		return nil, err
 	}
 	var customer Customer
@@ -213,107 +184,36 @@ func (c *Client) Delete(ctx context.Context, customerID string) error {
 }
 
 func (c *Client) delete(ctx context.Context, customerID string) error {
-	if err := validateCustomerID(customerID); err != nil {
+	if err := c.validateCustomerID(customerID); err != nil {
 		return err
 	}
 	return c.do(ctx, http.MethodDelete, customersPath+"/"+customerID, "", nil, http.StatusNoContent, nil)
 }
 
-// do sends one signed request and decodes a wantStatus response into out
-// (when out is not nil). Any other status is an *Error.
+// do sends one request and decodes a wantStatus response into out (when out
+// is not nil). Any other status is an *Error.
 func (c *Client) do(ctx context.Context, method, path, idempotencyKey string, body any, wantStatus int, out any) error {
-	u := *c.baseURL
-	u.Path = c.baseURL.Path + path
-
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			// Never wrap the marshal error: it can quote a value.
-			return fmt.Errorf("%w: request could not be encoded", ErrInvalidArgument)
-		}
-		reader = bytes.NewReader(encoded)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
-	if err != nil {
-		return err
-	}
-
-	// The uri claim is "METHOD host/path", with no query string.
-	token, err := cdp.NewJWT(method, u.Host, u.Path, c.keyID, c.privateKey)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if idempotencyKey != "" {
-		req.Header.Set(idempotencyKeyHeader, idempotencyKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return err
-	}
-
-	if resp.StatusCode != wantStatus {
-		return decodeError(resp.StatusCode, data)
-	}
-	if out == nil {
-		return nil
-	}
-	if err := json.Unmarshal(data, out); err != nil {
-		// The decoder's message can quote the body; leave it out.
-		return fmt.Errorf("%w: http %d body is not a customer", ErrMalformedResponse, resp.StatusCode)
-	}
-	return nil
+	return c.rest.Do(ctx, cdp.Request{
+		Method:         method,
+		Path:           path,
+		IdempotencyKey: idempotencyKey,
+		Body:           body,
+		WantStatus:     wantStatus,
+		Want:           "a customer",
+	}, out)
 }
 
-// decodeError reads Coinbase's error body if there is one. A body that is not
-// one (a proxy's page) still yields an *Error carrying the status.
-func decodeError(statusCode int, data []byte) *Error {
-	var body struct {
-		ErrorType     ErrorType `json:"errorType"`
-		ErrorMessage  string    `json:"errorMessage"`
-		CorrelationID string    `json:"correlationId"`
-	}
-	_ = json.Unmarshal(data, &body)
-	return &Error{
-		StatusCode:    statusCode,
-		Type:          body.ErrorType,
-		Message:       body.ErrorMessage,
-		CorrelationID: body.CorrelationID,
-	}
-}
-
-func validateCustomerID(customerID string) error {
+func (c *Client) validateCustomerID(customerID string) error {
 	if !IsCustomerID(customerID) {
-		return fmt.Errorf("%w: malformed customer id", ErrInvalidArgument)
+		return c.rest.InvalidArgument("malformed customer id")
 	}
 	return nil
 }
 
-func validateIdempotencyKey(key string) error {
-	parsed, err := uuid.Parse(key)
-	if err != nil || parsed.Version() != 4 || parsed.String() != key {
-		return fmt.Errorf("%w: idempotency key must be a lowercase uuid v4", ErrInvalidArgument)
-	}
-	return nil
-}
-
-func validateInput(input *CustomerInput) error {
+func (c *Client) validateInput(input *CustomerInput) error {
 	for _, a := range input.TaxAttestations {
 		if a.UsW9 == nil {
-			return fmt.Errorf("%w: tax attestation sets no form", ErrInvalidArgument)
+			return c.rest.InvalidArgument("tax attestation sets no form")
 		}
 	}
 	return nil

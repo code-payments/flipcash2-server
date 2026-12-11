@@ -1,6 +1,9 @@
 // Package cdp holds what every Coinbase Developer Platform (CDP) client
-// shares: the bearer JWT that authenticates one REST request, and the API key
-// that signs it.
+// shares: the bearer JWT that authenticates one REST request, the API key
+// that signs it, and the REST client (Client) and errors (Error) that the
+// typed clients are built on. customers/ is the Customers API (KYC), and
+// payments/ the payment methods and transfers that pay a user out to their
+// bank.
 //
 // CDP authenticates each request with a short-lived JWT signed by the
 // caller's Ed25519 API key, bound to that one request by its `uri` claim
@@ -8,8 +11,7 @@
 // https://docs.cdp.coinbase.com/api-reference/v2/authentication. The same
 // token is minted for two audiences: ThirdParty.GetJwt hands one to the app
 // for a request the app makes itself (thirdparty/), and the server-to-server
-// clients under this package (customers/, and later the bank payout leg) sign
-// their own requests with it.
+// clients under this package sign their own requests with it.
 package cdp
 
 import (

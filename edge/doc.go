@@ -1,0 +1,131 @@
+// Package edge is the service the apps reach instead of the servers behind
+// the load balancer: a proxy that forwards each gRPC call to the endpoint its
+// method is routed to. This doc is its spec.
+//
+// It is an HTTP/2 reverse proxy, built on net/http and
+// httputil.ReverseProxy, and not a gRPC server. gRPC is HTTP/2 with the
+// method in the path, so the edge routes by the path and copies headers,
+// bytes and trailers both ways without taking a message apart. A call
+// through it behaves for the app as one made to the backend directly, and
+// nothing about a service has to be known here: moving one, or a single RPC,
+// to another endpoint is a configuration change.
+//
+// # Running it
+//
+// The package is a library. The parent application runs it as a process of
+// its own, separate from the servers behind it:
+//
+//	server, err := edge.NewServer(log, metrics, ocp_client.ResolveIPAddr, config)
+//	go server.Serve(listener)
+//	...
+//	err = server.Shutdown(ctx)
+//
+// From an OCP app, build and Serve in Init, and Shutdown in Drain. Shutdown
+// takes the whole of its spread (10 seconds unless WithShutdownSpread says
+// otherwise), so ctx and whatever stops the process must allow a few seconds
+// more than that.
+//
+// Config says where calls go. It is read once: a change takes a restart, and
+// NewServer refuses a configuration with anything wrong in it. A test of the
+// parent's can build its real configuration with NewRouter and check where
+// each method goes with Router.Route.
+//
+// The edge is meant to sit between two Application Load Balancers, which
+// must be set up for it:
+//
+//   - The one in front forwards gRPC to it, with WithTLS or in plaintext, and
+//     appends the app's address to x-forwarded-for (the append mode, which is
+//     the default). Its health check is grpc.health.v1.Health/Check, expecting
+//     status 0.
+//   - The one behind, which is the endpoint, leaves x-forwarded-for as it
+//     gets it (the preserve mode), so that backends go on trusting one proxy.
+//     Only the edge may reach it, because backends trust the address they are
+//     given.
+//
+// The resolver must fit what is in front, since it decides what address
+// every backend believes. One that reads the connection instead of the
+// header works too, for when apps connect directly.
+//
+// # A call's steps
+//
+// Every call goes through the same steps, and one that fails a step is never
+// forwarded:
+//
+//  1. Its path is checked: exactly "/package.Service/Method", as it was sent,
+//     in letters, digits, dots and underscores. Anything else is refused with
+//     UNIMPLEMENTED. The gRPC health service is answered here and is never
+//     forwarded: Check says whether the edge itself takes calls, and its
+//     other methods are UNIMPLEMENTED.
+//  2. The app's address is read with the resolver. If it can't be, the call
+//     is refused with INTERNAL, logged as an error and counted.
+//  3. Custom logic runs: the checks given with WithChecks, of which there are
+//     none yet.
+//  4. The first route that matches the whole method picks the endpoint. If
+//     none does, the call is refused with UNIMPLEMENTED.
+//  5. The call is proxied.
+//
+// # What it guarantees
+//
+//   - All four kinds of call work, with their metadata, trailers, status and
+//     status details as they were sent, and an answer is passed on as it
+//     comes. So are grpc-timeout, which the backend enforces, and user-agent,
+//     which backends read the app's version from.
+//   - A call the app gives up on is cancelled at the backend.
+//   - Backends get exactly one x-forwarded-for value, the resolved address.
+//     What the app sent as one never reaches them.
+//   - The internal RPC key (internalrpc.APIKeyHeaderName) is removed from
+//     every call, so no route, however broad, opens an internal RPC. A new
+//     header that gives such access must be removed here too (rewrite).
+//   - :authority is the endpoint's own address, not the name the apps use.
+//   - A backend that can't be reached, or is lost in the middle of a call,
+//     is UNAVAILABLE. A stream the backend resets gets the code a gRPC client
+//     gives that. Only a backend's own answer is ever a success.
+//   - No connection to an endpoint carries more calls than
+//     EndpointConfig.MaxStreamsPerConnection, or than the peer announces if
+//     that is less, and no call waits for another to end (see pool).
+//   - What a call holds in memory is bounded and small: up to 64 KB in each
+//     direction that the other side hasn't read yet, a 4 KB buffer its answer
+//     is copied through, and one the size of a frame (16 KB, unless the
+//     endpoint asks for larger) that Go's client copies its request through.
+//     An idle stream holds only the last two.
+//   - Nothing of a body is logged, nor any header's value, nor an app's
+//     address. Bodies can hold social security numbers.
+//
+// # Metrics
+//
+// Each finished call counts in Edge/Calls/<endpoint>/<code> and is timed in
+// Edge/Duration/<endpoint>/<code>. The endpoint is "(none)" for a call
+// refused before it had one. The code is the gRPC status the app gets, by
+// name, such as OK or NotFound; one that gRPC doesn't define is Other. The
+// method is never part of a metric, since an app can make up any number of
+// them, and backends trace each method anyway. Calls refused for an
+// unreadable address also count in Edge/UnreadableClientAddress. The edge's
+// own health check isn't counted.
+//
+// # What it leaves out
+//
+//   - Retries. A call caught by a closing connection fails with UNAVAILABLE,
+//     and the app decides.
+//   - State. Nothing is kept between calls but the connections, so any
+//     instance takes any call and the edge grows by adding instances.
+//   - Reading messages. A later check may need the first one.
+//   - Service discovery and balancing. An endpoint is one address, and the
+//     load balancer there must spread calls, not connections: the edge fills
+//     a connection before it opens another.
+//   - Retiring incoming connections by age, which apps connecting directly
+//     would need so that new instances get their share.
+//   - HTTP/2 health pings to endpoints, because an Application Load Balancer
+//     isn't documented to answer them. A dead peer is noticed by TCP
+//     keepalive, or when it stops taking what is sent.
+//
+// And where a call through it can differ from a direct one:
+//
+//   - A backend lost halfway through sending a message leaves the app half a
+//     message and an UNAVAILABLE status. Some clients report the half message
+//     (INTERNAL in grpc-go) rather than the status.
+//   - What an app sees of a server lost behind a load balancer is what the
+//     load balancer makes of it, as it was before there was an edge.
+//   - HTTP doesn't allow a few names in trailers, such as "authorization" and
+//     "content-type", so a backend's trailing metadata by such a name is
+//     dropped.
+package edge

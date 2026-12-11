@@ -16,11 +16,11 @@ const (
 	// direction, that the other side has not yet read: the flow-control
 	// window it gives each stream, from the apps' side and from the backends'
 	// alike. It is all of a call's body the edge ever holds (besides the copy
-	// buffers, see the package doc), so a slow reader costs this much and no more. It
-	// is the 64 KB grpc-go itself starts a stream with, which within one
-	// region (a round trip of a millisecond or so) is tens of megabytes a
-	// second per call. Go's own defaults are 1 MB from a client and 4 MB
-	// from a server.
+	// buffers, see the package doc), so a slow reader costs this much and no
+	// more. It is the 64 KB grpc-go itself starts a stream with, which within
+	// one region (a round trip of a millisecond or so) is tens of megabytes a
+	// second per call. Go's own defaults are 1 MB from a client and 4 MB from
+	// a server.
 	streamWindow = 64 << 10
 
 	// maxReadFrameSize is the largest HTTP/2 frame the edge accepts, the

@@ -8,7 +8,7 @@ import (
 )
 
 // healthService is the gRPC health service, which the edge answers itself and
-// never forwards (see Server).
+// never forwards (see the package doc).
 const healthService = "grpc.health.v1.Health"
 
 // Router decides which endpoint a call goes to. It never changes once built.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/code-payments/flipcash2-server/plaid"
@@ -41,7 +42,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeError(w, requestID, mustErrorSpec("INVALID_FIELD"))
+		writeError(w, requestID, mustErrorSpec(plaid.CodeInvalidField))
 		return
 	}
 	var creds struct {
@@ -49,7 +50,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		Secret   string `json:"secret"`
 	}
 	if err := json.Unmarshal(body, &creds); err != nil {
-		writeError(w, requestID, mustErrorSpec("INVALID_FIELD"))
+		writeError(w, requestID, mustErrorSpec(plaid.CodeInvalidField))
 		return
 	}
 	if creds.ClientID == "" || creds.Secret == "" {
@@ -179,7 +180,7 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 		return nil, mustErrorSpec("MISSING_FIELDS")
 	}
 	if len(req.ClientName) > 30 || (req.RedirectURI != "" && req.AndroidPackageName != "") {
-		return nil, mustErrorSpec("INVALID_FIELD")
+		return nil, mustErrorSpec(plaid.CodeInvalidField)
 	}
 
 	record := LinkTokenRequest{
@@ -197,7 +198,7 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 	}
 	if req.AccountFilters != nil {
 		if req.AccountFilters.Depository == nil || len(req.AccountFilters.Depository.AccountSubtypes) == 0 {
-			return nil, mustErrorSpec("INVALID_FIELD")
+			return nil, mustErrorSpec(plaid.CodeInvalidField)
 		}
 		record.AccountSubtypes = req.AccountFilters.Depository.AccountSubtypes
 	}
@@ -212,10 +213,10 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 			return nil, spec
 		}
 		if len(req.Products) > 0 || req.Auth != nil {
-			return nil, mustErrorSpec("INVALID_FIELD")
+			return nil, mustErrorSpec(plaid.CodeInvalidField)
 		}
 		if req.AccountFilters != nil && !record.AccountSelectionEnabled {
-			return nil, mustErrorSpec("INVALID_FIELD")
+			return nil, mustErrorSpec(plaid.CodeInvalidField)
 		}
 		record.ItemID = it.id
 		lifetime = UpdateLinkTokenLifetime
@@ -224,13 +225,13 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 			return nil, mustErrorSpec("MISSING_FIELDS")
 		}
 		if req.Auth["database_insights_enabled"] == true {
-			return nil, mustErrorSpec("INVALID_FIELD")
+			return nil, mustErrorSpec(plaid.CodeInvalidField)
 		}
 		if reroute, ok := req.Auth["reroute_to_credentials"]; ok && reroute != "OFF" && req.Auth["same_day_microdeposits_enabled"] != true {
-			return nil, mustErrorSpec("INVALID_FIELD")
+			return nil, mustErrorSpec(plaid.CodeInvalidField)
 		}
 		if req.Update != nil {
-			return nil, mustErrorSpec("INVALID_FIELD")
+			return nil, mustErrorSpec(plaid.CodeInvalidField)
 		}
 	}
 
@@ -288,8 +289,12 @@ func (s *Server) itemGet(body []byte, requestID string) (any, *errorSpec) {
 	if spec != nil {
 		return nil, spec
 	}
+	item := s.itemJSON(it)
+	if !it.noCreatedAt {
+		item["created_at"] = it.createdAt.Format(time.RFC3339)
+	}
 	return map[string]any{
-		"item":       s.itemJSON(it),
+		"item":       item,
 		"status":     map[string]any{"last_webhook": nil},
 		"request_id": requestID,
 	}, nil
@@ -358,12 +363,15 @@ func (s *Server) institutionsGetByID(body []byte, requestID string) (any, *error
 	if !ok {
 		return nil, mustErrorSpec(plaid.CodeInvalidInstitution)
 	}
+	if !slices.Contains(req.CountryCodes, inst.country) && inst.country != "CA" {
+		return nil, mustErrorSpec(plaid.CodeInvalidField)
+	}
 	return map[string]any{
 		"institution": map[string]any{
 			"institution_id": req.InstitutionID,
 			"name":           inst.name,
 			"products":       []string{plaid.ProductAuth, plaid.ProductIdentity},
-			"country_codes":  []string{"US"},
+			"country_codes":  []string{inst.country},
 			"oauth":          inst.tan,
 		},
 		"request_id": requestID,
@@ -424,12 +432,16 @@ func (s *Server) itemJSON(it *item) map[string]any {
 	if it.consentExpiration != nil {
 		consent = it.consentExpiration.Format(time.RFC3339)
 	}
+	institutionID, institutionName := it.institutionID, s.institutions[it.institutionID].name
+	if it.noInstitution {
+		institutionID, institutionName = "", ""
+	}
 	return map[string]any{
 		"item_id":                 it.id,
-		"institution_id":          it.institutionID,
-		"institution_name":        s.institutions[it.institutionID].name,
+		"institution_id":          nilIfEmpty(institutionID),
+		"institution_name":        nilIfEmpty(institutionName),
 		"webhook":                 it.webhook,
-		"auth_method":             it.authMethod,
+		"auth_method":             nilIfEmpty(it.authMethod),
 		"error":                   itemErr,
 		"available_products":      []string{plaid.ProductIdentity},
 		"billed_products":         []string{plaid.ProductAuth},

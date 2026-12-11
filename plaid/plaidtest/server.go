@@ -48,6 +48,13 @@
 //     access token and Item; once the Item is removed, it is
 //     INVALID_PUBLIC_TOKEN. The public token of an update exchanges to the
 //     Item updated and its access token.
+//   - /item/get gives the Item's created_at, in whole seconds: the time its
+//     public token was made, which nothing done to the Item later moves.
+//     /accounts/get leaves it out of its item. Plaid's docs say /item/get may
+//     leave it out too (ItemSpec.NoCreatedAt).
+//   - /institutions/get_by_id asked for US institutions answers with a
+//     Canadian one, whose country_codes say so, and refuses one elsewhere as
+//     INVALID_FIELD.
 //   - /processor/token/create returns the same token for the same account
 //     and processor, fails with the Item's error when it is in one, and is
 //     INVALID_ACCOUNT_ID for an account that cannot move money: a CD or a
@@ -73,8 +80,10 @@ package plaidtest
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -122,12 +131,17 @@ type Server struct {
 
 type institution struct {
 	name string
-	tan  bool
+	// country is its ISO 3166 code.
+	country string
+	tan     bool
 }
 
 type item struct {
 	id                string
 	institutionID     string
+	noInstitution     bool
+	createdAt         time.Time
+	noCreatedAt       bool
 	webhook           string
 	accounts          []*account
 	authMethod        string
@@ -182,8 +196,8 @@ func NewServer(opts ...Option) *Server {
 	s := &Server{
 		now: time.Now,
 		institutions: map[string]institution{
-			DefaultInstitutionID: {name: DefaultInstitutionName},
-			TANInstitutionID:     {name: TANInstitutionName, tan: true},
+			DefaultInstitutionID: {name: DefaultInstitutionName, country: "US"},
+			TANInstitutionID:     {name: TANInstitutionName, country: "US", tan: true},
 		},
 		items:           make(map[string]*item),
 		accessTokens:    make(map[string]string),
@@ -266,17 +280,33 @@ type ItemSpec struct {
 	// Accounts default to one checking account.
 	Accounts []AccountSpec
 	// AuthMethod is the Item's auth_method. It defaults to INSTANT_AUTH.
-	AuthMethod string
+	// NoAuthMethod gives it none, which Plaid sends as null.
+	AuthMethod   string
+	NoAuthMethod bool
+	// NoInstitution leaves the bank out of what the Item tells, as Plaid does
+	// for an Item with no connection to one.
+	NoInstitution bool
+	// NoCreatedAt leaves out when the Item was made, as Plaid's docs say it
+	// may. Otherwise it is the fake's time when the public token was created.
+	NoCreatedAt bool
 	// Webhook is the Item's webhook URL.
 	Webhook string
 }
 
-// AddInstitution makes an institution known. tan gives its accounts
+// AddInstitution makes a US institution known. tan gives its accounts
 // persistent account IDs by default.
 func (s *Server) AddInstitution(institutionID, name string, tan bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.institutions[institutionID] = institution{name: name, tan: tan}
+	s.institutions[institutionID] = institution{name: name, country: "US", tan: tan}
+}
+
+// AddForeignInstitution makes an institution in another country known, by its
+// ISO 3166 code.
+func (s *Server) AddForeignInstitution(institutionID, name, country string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.institutions[institutionID] = institution{name: name, country: country}
 }
 
 // CreatePublicToken creates an Item as a user finishing Link would, and
@@ -294,7 +324,10 @@ func (s *Server) CreatePublicToken(spec ItemSpec) (publicTokenValue string, item
 	if len(spec.Accounts) == 0 {
 		spec.Accounts = []AccountSpec{{}}
 	}
-	if spec.AuthMethod == "" {
+	switch {
+	case spec.NoAuthMethod:
+		spec.AuthMethod = ""
+	case spec.AuthMethod == "":
 		spec.AuthMethod = plaid.AuthMethodInstantAuth
 	}
 
@@ -303,6 +336,9 @@ func (s *Server) CreatePublicToken(spec ItemSpec) (publicTokenValue string, item
 		institutionID: spec.InstitutionID,
 		authMethod:    spec.AuthMethod,
 		webhook:       spec.Webhook,
+		noInstitution: spec.NoInstitution,
+		createdAt:     s.now().UTC().Truncate(time.Second),
+		noCreatedAt:   spec.NoCreatedAt,
 	}
 	for _, a := range spec.Accounts {
 		it.accounts = append(it.accounts, s.newAccount(it, a))
@@ -619,38 +655,55 @@ func (s *Server) nextID(prefix string) string {
 // knownErrors are the codes FailNext and SetItemError take, with the
 // error_type and HTTP status Plaid's error reference gives each.
 var knownErrors = map[string]errorSpec{
-	plaid.CodeItemNotFound:                 {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeItemLoginRequired:            {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeItemLocked:                   {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodePasswordResetRequired:        {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeUserSetupRequired:            {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeItemNotSupported:             {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeItemConcurrentlyDeleted:      {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeUserPermissionRevoked:        {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeNoAccounts:                   {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeAccessNotGranted:             {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	"NO_AUTH_ACCOUNTS":                     {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeInvalidPublicToken:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidAccessToken:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidAccountID:             {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidInstitution:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidAPIKeys:               {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidProduct:               {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInstitutionDown:              {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	plaid.CodeInstitutionNotResponding:     {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	plaid.CodeInstitutionNotAvailable:      {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	plaid.CodeInstitutionNoLongerSupported: {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	plaid.CodeCreditsExhausted:             {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	plaid.CodeTrialConnectionLimit:         {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"RATE_LIMIT":                           {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"ITEM_GET_LIMIT":                       {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"ACCOUNTS_LIMIT":                       {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"INVALID_FIELD":                        {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
-	"MISSING_FIELDS":                       {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
-	"UNKNOWN_FIELDS":                       {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
-	"NOT_FOUND":                            {http.StatusNotFound, plaid.ErrorTypeInvalidRequest, ""},
-	plaid.CodeInternalServerError:          {http.StatusInternalServerError, plaid.ErrorTypeAPIError, ""},
-	plaid.CodePlannedMaintenance:           {http.StatusServiceUnavailable, plaid.ErrorTypeAPIError, ""},
+	plaid.CodeItemNotFound:                    {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemLoginRequired:               {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemLocked:                      {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodePasswordResetRequired:           {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeUserSetupRequired:               {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemNotSupported:                {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemConcurrentlyDeleted:         {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeUserPermissionRevoked:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeNoAccounts:                      {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeAccessNotGranted:                {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeNoAuthAccounts:                  {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeProductNotReady:                 {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeProductNotEnabled:               {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeProductsNotSupported:            {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	"MFA_NOT_SUPPORTED":                       {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeInvalidPublicToken:              {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidAccessToken:              {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidAccountID:                {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidInstitution:              {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidAPIKeys:                  {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidProduct:                  {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidLinkCustomization:        {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeUnauthorizedEnvironment:         {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeUnauthorizedRouteAccess:         {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInstitutionDown:                 {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionNotResponding:        {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionNotAvailable:         {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionNoLongerSupported:    {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionRegistrationRequired: {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	"UNSUPPORTED_RESPONSE":                    {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeCreditsExhausted:                {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	plaid.CodeTrialConnectionLimit:            {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"RATE_LIMIT":                              {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"ITEM_GET_LIMIT":                          {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"ACCOUNTS_LIMIT":                          {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	plaid.CodeInvalidField:                    {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	plaid.CodeInvalidConfiguration:            {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	plaid.CodeIncompatibleAPIVersion:          {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	"MISSING_FIELDS":                          {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	"UNKNOWN_FIELDS":                          {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	"NOT_FOUND":                               {http.StatusNotFound, plaid.ErrorTypeInvalidRequest, ""},
+	plaid.CodeInternalServerError:             {http.StatusInternalServerError, plaid.ErrorTypeAPIError, ""},
+	plaid.CodePlannedMaintenance:              {http.StatusServiceUnavailable, plaid.ErrorTypeAPIError, ""},
+}
+
+// ErrorCodes lists the codes FailNext and SetItemError take, so a test can
+// check that it has an answer for each.
+func ErrorCodes() []string {
+	return slices.Sorted(maps.Keys(knownErrors))
 }
 
 func mustErrorSpec(code string) *errorSpec {

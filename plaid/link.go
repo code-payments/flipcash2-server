@@ -56,14 +56,17 @@ import (
 // offer its own choice, which applies whatever this setting is. The same
 // customization holds the purpose Link tells users their data is for.
 var (
-	linkCountryCodes        = []string{"US"}
+	linkCountryCodes        = []string{countryUS}
 	linkProducts            = []string{ProductAuth}
 	linkConsentedProducts   = []string{ProductIdentity}
 	linkDepositorySubtypes  = []string{AccountSubtypeChecking, AccountSubtypeSavings}
 	linkRerouteToCredential = "OFF"
 )
 
-const linkLanguage = "en"
+const (
+	countryUS    = "US"
+	linkLanguage = "en"
+)
 
 // maxClientNameLength is Plaid's limit on client_name; longer names show as
 // "This Application".

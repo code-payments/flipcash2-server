@@ -53,6 +53,8 @@ github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.16 h1:x0qO3JZt
 github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.16/go.mod h1:8lRrVGhop7/iHvI4dXzEbar88aruEv1dMSdzoC+noQ0=
 github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.16 h1:GKg9uZFENcaQvQIr+1+qqTi/4+e6J/IQRXVYlEZpNJI=
 github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.16/go.mod h1:cDIIFdJj5KFfQ4Mhq+GRxFKmCdF7+3ryQ0GdIhbh+IY=
+github.com/aws/aws-sdk-go-v2/service/kms v1.64.0 h1:XFG0DMPIA/jDZ9YGVft+Q8uITzeMb9aOWoYodPkcFU0=
+github.com/aws/aws-sdk-go-v2/service/kms v1.64.0/go.mod h1:RBbhWYIrJtPNFXrmseIWCr2fCMAKb0/xH/tmkcThHGM=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2 h1:rfANZzZpYD9N7+ypL0trRx/tJ2ub15Xum4C+iK1/V84=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2/go.mod h1:qoe00IK5vVqQ3IwUN/99OS93RSzSRsD2WfT5jU7Q47I=
 github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.51.4 h1:nmi8yT9D+TC/NbPQvGcgjja+UNFO3tQTwO5ee62cj7U=
@@ -79,6 +81,8 @@ github.com/code-payments/code-vm-indexer v1.5.3 h1:91qFqpz2hfSEZGrK1WwfWw0YQOeN4
 github.com/code-payments/code-vm-indexer v1.5.3/go.mod h1:IY2mDE9J9b4ivu0EoJZOk06q9vupbyrTKXRvlGAg8KM=
 github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261208200225-b8ef590f7080 h1:W0CyoUu9Oi3G+DpNH1M+gJXRsW1kkoMC96GHvIFnY3o=
 github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261208200225-b8ef590f7080/go.mod h1:s/1pOsb4FTRD+LcvRKGjfmm6ygRS/m1ep34EIW0fuDs=
+github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261211003933-4c8eec9bd3cc h1:a+V3ykp23hSE34LAfgZoj90naS/C3vzUbO22kUmMcFQ=
+github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261211003933-4c8eec9bd3cc/go.mod h1:s/1pOsb4FTRD+LcvRKGjfmm6ygRS/m1ep34EIW0fuDs=
 github.com/code-payments/ocp-protobuf-api v1.20.0 h1:x96x7/d/t+HsbfT6Se8d8HBzaQZzd+X5b/q2RwTVrHY=
 github.com/code-payments/ocp-protobuf-api v1.20.0/go.mod h1:tw6BooY5a8l6CtSZnKOruyKII0W04n89pcM4BizrgG8=
 github.com/code-payments/ocp-server v1.30.1-0.20261202000332-448e1d901892 h1:FJKMhxo65sZvKEJsC+krY2aA7LfHXhVmlzhuqPcesVA=

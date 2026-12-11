@@ -302,6 +302,7 @@ func TestGetItem(t *testing.T) {
 	r := newRecorder(t, http.StatusOK, `{
 		"item": {
 			"item_id": "item-1",
+			"created_at": "2026-11-25T12:34:56Z",
 			"institution_id": "ins_109508",
 			"institution_name": "First Platypus Bank",
 			"webhook": "",
@@ -336,6 +337,8 @@ func TestGetItem(t *testing.T) {
 	assert.Equal(t, []string{"auth", "identity"}, item.ConsentedProducts)
 	require.NotNil(t, item.ConsentExpirationTime)
 	assert.Equal(t, time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC), item.ConsentExpirationTime.UTC())
+	require.NotNil(t, item.CreatedAt)
+	assert.Equal(t, time.Date(2026, 11, 25, 12, 34, 56, 0, time.UTC), item.CreatedAt.UTC())
 	require.NotNil(t, item.Error)
 	assert.Equal(t, plaid.ErrorTypeItemError, item.Error.ErrorType)
 	assert.True(t, plaid.IsItemLoginRequired(item.Error.Err()))
@@ -352,6 +355,7 @@ func TestGetItem(t *testing.T) {
 	assert.Nil(t, item.Error)
 	assert.Nil(t, item.Error.Err())
 	assert.Nil(t, item.ConsentExpirationTime)
+	assert.Nil(t, item.CreatedAt, "left out")
 	assert.Empty(t, item.InstitutionID)
 }
 
@@ -432,13 +436,29 @@ func TestGetInstitution(t *testing.T) {
 
 	inst, err := c.GetInstitution(context.Background(), "ins_56")
 	require.NoError(t, err)
-	assert.Equal(t, &plaid.Institution{InstitutionID: "ins_56", Name: "Chase", OAuth: true}, inst)
+	assert.Equal(t, &plaid.Institution{InstitutionID: "ins_56", Name: "Chase", CountryCodes: []string{"US"}, OAuth: true}, inst)
 
 	req := r.last(t)
 	assert.Equal(t, "/institutions/get_by_id", req.path)
 	assert.Equal(t, jsonOf(t, map[string]any{
 		"client_id": testClientID, "secret": testSecret, "institution_id": "ins_56", "country_codes": []string{"US"},
 	}), req.body)
+}
+
+// TestGetInstitution_NotUS checks both ways Plaid answers for a bank that is
+// not in the US when asked for US ones.
+func TestGetInstitution_NotUS(t *testing.T) {
+	r := newRecorder(t, http.StatusOK, `{"institution":{"institution_id":"ins_43","name":"Maple","country_codes":["CA"]},"request_id":"req-8"}`)
+	_, err := r.client(t).GetInstitution(context.Background(), "ins_43")
+	require.ErrorIs(t, err, plaid.ErrNotUSInstitution)
+
+	r = newRecorder(t, http.StatusBadRequest, `{"error_type":"INVALID_REQUEST","error_code":"INVALID_FIELD","request_id":"req-9"}`)
+	_, err = r.client(t).GetInstitution(context.Background(), "ins_117650")
+	require.ErrorIs(t, err, plaid.ErrNotUSInstitution)
+
+	r = newRecorder(t, http.StatusBadRequest, `{"error_type":"INVALID_INPUT","error_code":"INVALID_INSTITUTION","request_id":"req-10"}`)
+	_, err = r.client(t).GetInstitution(context.Background(), "ins_0")
+	require.NotErrorIs(t, err, plaid.ErrNotUSInstitution)
 }
 
 func TestCreateProcessorToken(t *testing.T) {
@@ -525,6 +545,10 @@ func TestErrors_Predicates(t *testing.T) {
 		{mk(400, plaid.ErrorTypeInstitutionError, "INSTITUTION_NO_LONGER_SUPPORTED"), plaid.IsUnsupported, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "USER_PERMISSION_REVOKED"), plaid.IsUserPermissionRevoked, false},
 		{mk(400, plaid.ErrorTypeItemError, "NO_ACCOUNTS"), plaid.IsNoAccounts, false},
+		{mk(400, plaid.ErrorTypeItemError, "NO_AUTH_ACCOUNTS"), plaid.IsNoAccounts, false},
+		{mk(400, plaid.ErrorTypeItemError, "PRODUCT_NOT_READY"), plaid.IsProductUnavailable, false},
+		{mk(400, plaid.ErrorTypeItemError, "PRODUCT_NOT_ENABLED"), plaid.IsProductUnavailable, false},
+		{mk(400, plaid.ErrorTypeItemError, "PRODUCTS_NOT_SUPPORTED"), plaid.IsProductUnavailable, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_PUBLIC_TOKEN"), plaid.IsInvalidPublicToken, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_ACCESS_TOKEN"), plaid.IsInvalidAccessToken, false},
 		{mk(429, plaid.ErrorTypeRateLimitExceeded, "ITEM_GET_LIMIT"), plaid.IsRateLimited, true},
@@ -550,7 +574,7 @@ func TestErrors_Predicates(t *testing.T) {
 	for _, p := range []func(error) bool{
 		plaid.IsItemNotFound, plaid.IsActionRequiredAtBank, plaid.IsUnsupported, plaid.IsUserPermissionRevoked,
 		plaid.IsNoAccounts, plaid.IsInvalidPublicToken, plaid.IsInvalidAccessToken, plaid.IsRateLimited,
-		plaid.IsInstitutionDown, plaid.IsConfigError,
+		plaid.IsInstitutionDown, plaid.IsConfigError, plaid.IsProductUnavailable,
 	} {
 		assert.False(t, p(other))
 	}
@@ -644,6 +668,7 @@ func TestNoSecretsInLogsOrErrors(t *testing.T) {
 			return err
 		},
 		"SandboxResetLogin":  func() error { return sandbox.ResetLogin(ctx, accessToken) },
+		"SandboxLinkToken":   func() error { _, err := sandbox.GetLinkToken(ctx, linkToken); return err },
 		"SandboxFireWebhook": func() error { return sandbox.FireWebhook(ctx, accessToken, "NEW_ACCOUNTS_AVAILABLE") },
 	}
 
@@ -727,6 +752,33 @@ func TestSandbox_Encoding(t *testing.T) {
 	assert.Equal(t, jsonOf(t, map[string]any{
 		"client_id": testClientID, "secret": testSecret, "institution_id": "ins_109508", "initial_products": []string{"auth"},
 	}), r.last(t).body)
+
+	user, err := plaid.CustomSandboxUser(
+		plaid.SandboxAccount{Type: plaid.AccountTypeDepository, Subtype: "checking", Currency: "USD", Name: "銀行", OfficialName: "Official", Mask: "1234"},
+		plaid.SandboxAccount{Type: plaid.AccountTypeCredit, Subtype: "credit card", Name: "Card"},
+	)
+	require.NoError(t, err)
+	_, err = sandbox.CreatePublicTokenAs(ctx, "ins_109508", user)
+	require.NoError(t, err)
+	options := r.last(t).body["options"].(map[string]any)
+	assert.Equal(t, "user_custom", options["override_username"])
+	// The password is itself a JSON document, in a string.
+	var config map[string]any
+	require.NoError(t, json.Unmarshal([]byte(options["override_password"].(string)), &config))
+	assert.Equal(t, jsonOf(t, map[string]any{"override_accounts": []any{
+		map[string]any{"type": "depository", "subtype": "checking", "currency": "USD", "starting_balance": 100,
+			"meta": map[string]any{"name": "銀行", "official_name": "Official", "mask": "1234"}},
+		map[string]any{"type": "credit", "subtype": "credit card", "starting_balance": 100, "meta": map[string]any{"name": "Card"}},
+	}}), config)
+
+	r.respond(http.StatusOK, `{"link_token":"link-sandbox-1","expiration":"2026-12-10T12:00:00Z","metadata":{"redirect_uri":"https://app.example.com","initial_products":["auth"],"account_filters":{"depository":{"account_subtypes":["checking"]}}},"request_id":"req"}`)
+	details, err := sandbox.GetLinkToken(ctx, "link-sandbox-1")
+	require.NoError(t, err)
+	assert.Equal(t, "/link/token/get", r.last(t).path)
+	assert.Equal(t, "link-sandbox-1", r.last(t).body["link_token"])
+	assert.Equal(t, "link-sandbox-1", details.LinkToken)
+	assert.Equal(t, "https://app.example.com", details.Metadata.RedirectURI)
+	assert.Equal(t, []string{"checking"}, details.Metadata.AccountFilters.Depository.AccountSubtypes)
 
 	require.NoError(t, sandbox.ResetLogin(ctx, testAccess))
 	assert.Equal(t, "/sandbox/item/reset_login", r.last(t).path)

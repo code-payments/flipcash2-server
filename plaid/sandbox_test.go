@@ -96,6 +96,7 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 		assert.WithinDuration(t, time.Now().Add(4*time.Hour), token.Expiration, 5*time.Minute)
 	}
 
+	before := time.Now()
 	publicToken, exchange := sandboxItem(t, c, sandbox, sandboxInstitutionID)
 
 	// A public token exchanged again answers with the same Item.
@@ -111,6 +112,11 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	assert.Nil(t, item.Error)
 	// How the accounts were verified is known as soon as they are linked.
 	assert.Equal(t, plaid.AuthMethodInstantAuth, item.AuthMethod)
+	// So is when it was made, in whole seconds.
+	require.NotNil(t, item.CreatedAt)
+	assert.WithinRange(t, *item.CreatedAt, before.Add(-5*time.Second), time.Now().Add(5*time.Second))
+	assert.Zero(t, item.CreatedAt.Nanosecond())
+	createdAt := *item.CreatedAt
 
 	inst, err := c.GetInstitution(ctx, item.InstitutionID)
 	require.NoError(t, err)
@@ -119,6 +125,7 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	accounts, err := c.GetAccounts(ctx, exchange.AccessToken)
 	require.NoError(t, err)
 	assert.Equal(t, exchange.ItemID, accounts.Item.ItemID)
+	assert.Nil(t, accounts.Item.CreatedAt, "only /item/get gives it")
 	require.NotEmpty(t, accounts.Accounts)
 	for _, a := range accounts.Accounts {
 		assert.NotEmpty(t, a.AccountID)
@@ -135,6 +142,8 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, item.Error)
 	assert.True(t, plaid.IsItemLoginRequired(item.Error.Err()), "item error %s", item.Error.ErrorCode)
+	require.NotNil(t, item.CreatedAt)
+	assert.True(t, createdAt.Equal(*item.CreatedAt), "an error does not move when it was made")
 	_, err = c.GetAccounts(ctx, exchange.AccessToken)
 	assert.True(t, plaid.IsItemLoginRequired(err), "/accounts/get on an Item needing login: %v", err)
 

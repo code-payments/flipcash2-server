@@ -197,6 +197,39 @@ func TestFake_ItemErrors(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestFake_CreatedAt(t *testing.T) {
+	s, api, clk := newFake(t)
+	ctx := context.Background()
+
+	// It is when the public token was made, in whole seconds, and nothing done
+	// to the Item since moves it.
+	clk.Advance(1500 * time.Millisecond)
+	want := time.Date(2026, 11, 25, 12, 0, 1, 0, time.UTC)
+	publicToken, itemID := s.CreatePublicToken(plaidtest.ItemSpec{})
+	clk.Advance(time.Minute)
+	exchange, err := api.ExchangePublicToken(ctx, publicToken)
+	require.NoError(t, err)
+	requireCreatedAt := func() {
+		t.Helper()
+		item, err := api.GetItem(ctx, exchange.AccessToken)
+		require.NoError(t, err)
+		require.NotNil(t, item.CreatedAt)
+		assert.Equal(t, want, item.CreatedAt.UTC())
+	}
+	requireCreatedAt()
+	accounts, err := api.GetAccounts(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	assert.Nil(t, accounts.Item.CreatedAt, "only /item/get gives it")
+	s.SetItemError(itemID, plaid.CodeItemLoginRequired)
+	requireCreatedAt()
+
+	// It may be left out.
+	undated := link(t, s, api, plaidtest.ItemSpec{NoCreatedAt: true})
+	item, err := api.GetItem(ctx, undated.AccessToken)
+	require.NoError(t, err)
+	assert.Nil(t, item.CreatedAt)
+}
+
 func TestFake_ConsentExpiration(t *testing.T) {
 	s, api, _ := newFake(t)
 	ctx := context.Background()
@@ -515,4 +548,36 @@ func TestFake_RefusesWrongCredentials(t *testing.T) {
 func TestFake_PanicsOnUnknownCode(t *testing.T) {
 	s, _, _ := newFake(t)
 	assert.Panics(t, func() { s.FailNext("NOT_A_PLAID_CODE") })
+}
+
+// TestFake_UnknownToPlaid checks what the fake leaves out of an Item on
+// request.
+func TestFake_UnknownToPlaid(t *testing.T) {
+	s, api, _ := newFake(t)
+	ctx := context.Background()
+
+	res, err := api.GetAccounts(ctx, link(t, s, api, plaidtest.ItemSpec{}).AccessToken)
+	require.NoError(t, err)
+	assert.Equal(t, plaidtest.DefaultInstitutionID, res.Item.InstitutionID)
+	assert.Equal(t, plaid.AuthMethodInstantAuth, res.Item.AuthMethod)
+
+	res, err = api.GetAccounts(ctx, link(t, s, api, plaidtest.ItemSpec{NoInstitution: true, NoAuthMethod: true}).AccessToken)
+	require.NoError(t, err)
+	assert.Empty(t, res.Item.InstitutionID)
+	assert.Empty(t, res.Item.InstitutionName)
+	assert.Empty(t, res.Item.AuthMethod)
+	assert.Len(t, res.Accounts, 1)
+}
+
+func TestFake_ErrorCodes(t *testing.T) {
+	s, api, _ := newFake(t)
+	accessToken := link(t, s, api, plaidtest.ItemSpec{}).AccessToken
+
+	codes := plaidtest.ErrorCodes()
+	require.NotEmpty(t, codes)
+	for _, code := range codes {
+		s.FailNext(code)
+		_, err := api.GetAccounts(context.Background(), accessToken)
+		assert.True(t, plaid.IsCode(err, code), "%s: %v", code, err)
+	}
 }

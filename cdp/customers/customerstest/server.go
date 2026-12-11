@@ -278,6 +278,60 @@ func (s *Server) CompleteReview(customerID string) bool {
 	return true
 }
 
+// Approve has Coinbase clear everything it asks of a customer, so every
+// capability requested for them is active, without any of it being submitted.
+// It is for tests that need a verified user and not how they became one. It
+// reports whether the customer exists and is not blocked.
+func (s *Server) Approve(customerID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.customers[customerID]
+	if !ok || c.blocked {
+		return false
+	}
+	for _, key := range identityKeys {
+		c.identity[key] = keyCleared
+	}
+	for _, key := range diligenceKeys {
+		c.diligence[key] = true
+	}
+	now := s.now()
+	c.w9 = &customers.UsW9Attestation{AcceptedAt: now}
+	for _, version := range c.requiredTosVersions() {
+		c.tosAccepted[version] = customers.TosAcceptance{VersionID: version, Language: TosLanguages[0], AcceptedAt: now}
+	}
+	c.updatedAt = now
+	return true
+}
+
+// AskAgain has Coinbase ask a customer for something more, so a verified one is
+// not any longer. It reports whether the customer exists.
+func (s *Server) AskAgain(customerID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.customers[customerID]
+	if !ok {
+		return false
+	}
+	c.diligence[diligenceKeys[0]] = false
+	c.updatedAt = s.now()
+	return true
+}
+
+// Block has Coinbase block a customer for good, as a block magic value does,
+// and reports whether the customer exists.
+func (s *Server) Block(customerID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.customers[customerID]
+	if !ok {
+		return false
+	}
+	c.blocked = true
+	c.updatedAt = s.now()
+	return true
+}
+
 // Snapshot is what the fake holds for a customer, including what Coinbase
 // never returns on a read, for tests to assert what was submitted.
 type Snapshot struct {

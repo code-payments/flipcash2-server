@@ -3,6 +3,7 @@ package plaid
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 type accessTokenRequest struct {
@@ -66,7 +67,8 @@ func (c *Client) ExchangePublicToken(ctx context.Context, publicToken string) (*
 }
 
 // GetItem reads an Item. An Item in error is not a failed call: its error
-// is on Item.Error. A gone Item is ITEM_NOT_FOUND.
+// is on Item.Error. A gone Item is ITEM_NOT_FOUND. It is the only call that
+// tells when the Item was made (Item.CreatedAt).
 func (c *Client) GetItem(ctx context.Context, accessToken string) (*Item, error) {
 	return trace(ctx, "GetItem", func() (*Item, error) {
 		if err := requireNonEmpty("access token", accessToken); err != nil {
@@ -119,7 +121,12 @@ func (c *Client) RemoveItem(ctx context.Context, accessToken string) error {
 }
 
 // GetInstitution reads a US bank by Plaid's institution ID. An unknown ID is
-// INVALID_INSTITUTION.
+// INVALID_INSTITUTION, and a bank elsewhere ErrNotUSInstitution.
+//
+// Asking Plaid for US banks does not keep others out: it answers with a
+// Canadian one, its country_codes saying so, and refuses a British one as
+// INVALID_FIELD (both observed in the Sandbox). Nothing else in the request
+// can be that error, since all but the ID is fixed.
 func (c *Client) GetInstitution(ctx context.Context, institutionID string) (*Institution, error) {
 	return trace(ctx, "GetInstitution", func() (*Institution, error) {
 		if err := requireNonEmpty("institution id", institutionID); err != nil {
@@ -132,10 +139,16 @@ func (c *Client) GetInstitution(ctx context.Context, institutionID string) (*Ins
 			CountryCodes:  linkCountryCodes,
 		}
 		if err := c.do(ctx, pathInstitutionsGetByID, req, &res); err != nil {
+			if IsCode(err, CodeInvalidField) {
+				return nil, fmt.Errorf("%w: %w", ErrNotUSInstitution, err)
+			}
 			return nil, err
 		}
 		if res.Institution.InstitutionID == "" {
 			return nil, fmt.Errorf("%w: %s returned no institution (request id %s)", ErrMalformedResponse, pathInstitutionsGetByID, res.RequestID)
+		}
+		if !slices.Contains(res.Institution.CountryCodes, countryUS) {
+			return nil, ErrNotUSInstitution
 		}
 		return &res.Institution, nil
 	})

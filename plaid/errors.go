@@ -48,8 +48,16 @@ const (
 	CodeItemConcurrentlyDeleted = "ITEM_CONCURRENTLY_DELETED"
 	// No open account is left on the Item (closed, revoked, or churned).
 	CodeNoAccounts = "NO_ACCOUNTS"
+	// The Item has no checking or savings account Auth works with.
+	CodeNoAuthAccounts = "NO_AUTH_ACCOUNTS"
 	// The user did not grant an OAuth permission the request needs.
 	CodeAccessNotGranted = "ACCESS_NOT_GRANTED"
+	// The product asked for is still being prepared for the Item, is not one
+	// the Item was linked for, or is not one the bank offers. Plaid types them
+	// ITEM_ERROR, but nothing the user does in Link changes any of them.
+	CodeProductNotReady      = "PRODUCT_NOT_READY"
+	CodeProductNotEnabled    = "PRODUCT_NOT_ENABLED"
+	CodeProductsNotSupported = "PRODUCTS_NOT_SUPPORTED"
 
 	// The public token is unknown or expired, or its Item was removed.
 	CodeInvalidPublicToken = "INVALID_PUBLIC_TOKEN"
@@ -60,6 +68,8 @@ const (
 	CodeInvalidAccountID = "INVALID_ACCOUNT_ID"
 	// The institution ID does not exist.
 	CodeInvalidInstitution = "INVALID_INSTITUTION"
+	// A field of the request is not one Plaid takes.
+	CodeInvalidField = "INVALID_FIELD"
 
 	CodeInstitutionDown          = "INSTITUTION_DOWN"
 	CodeInstitutionNotResponding = "INSTITUTION_NOT_RESPONDING"
@@ -135,6 +145,10 @@ var ErrInvalidArgument = errors.New("plaid: invalid argument")
 // not be decoded. Whether a write it answered landed is unknown.
 var ErrMalformedResponse = errors.New("plaid: malformed response")
 
+// ErrNotUSInstitution is returned by GetInstitution for a bank that is not in
+// the United States.
+var ErrNotUSInstitution = errors.New("plaid: institution is not in the united states")
+
 // AsError returns err's *Error, if it is (or wraps) one.
 func AsError(err error) (*Error, bool) {
 	var e *Error
@@ -195,8 +209,23 @@ func IsUnsupported(err error) bool {
 // through Plaid's own portal, with the Item still there to restore.
 func IsUserPermissionRevoked(err error) bool { return IsCode(err, CodeUserPermissionRevoked) }
 
-// IsNoAccounts reports whether the Item has no open account left.
-func IsNoAccounts(err error) bool { return IsCode(err, CodeNoAccounts) }
+// IsNoAccounts reports whether the Item has no account to read: no open one
+// left, or no checking or savings one.
+func IsNoAccounts(err error) bool {
+	return IsCode(err, CodeNoAccounts) || IsCode(err, CodeNoAuthAccounts)
+}
+
+// IsProductUnavailable reports whether Plaid has no data of the product asked
+// for on the Item, though nothing is wrong with the user's connection to
+// their bank (see the codes). For Auth, which every Item Flipcash makes is
+// linked for, it is passing or a mistake in the setup.
+func IsProductUnavailable(err error) bool {
+	switch ErrorCode(err) {
+	case CodeProductNotReady, CodeProductNotEnabled, CodeProductsNotSupported:
+		return true
+	}
+	return false
+}
 
 // IsInvalidPublicToken reports whether a public token is unknown or expired,
 // or its Item was removed. One already exchanged is not refused until then.

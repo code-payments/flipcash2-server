@@ -2,12 +2,14 @@ package plaid
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 )
 
-// Sandbox calls Plaid's Sandbox-only endpoints, for tests. NewSandbox
-// refuses a Client for Production, which would answer them SANDBOX_ONLY
-// anyway.
+// Sandbox calls Plaid's Sandbox-only endpoints, and those only a test has a
+// use for. NewSandbox refuses a Client for Production, which would answer the
+// former SANDBOX_ONLY anyway.
 type Sandbox struct {
 	c *Client
 }
@@ -24,12 +26,77 @@ const (
 	pathSandboxPublicTokenCreate = "/sandbox/public_token/create"
 	pathSandboxItemResetLogin    = "/sandbox/item/reset_login"
 	pathSandboxItemFireWebhook   = "/sandbox/item/fire_webhook"
+	pathLinkTokenGet             = "/link/token/get"
 )
+
+// SandboxUser is one of the Sandbox's test users, by the credentials it signs
+// in to a bank with. The zero value is the default one (user_good), who shares
+// the same 14 accounts of every type at every bank.
+type SandboxUser struct {
+	Username string
+	Password string
+}
+
+// SandboxLimitedPurposeChecking is a user, at ins_138395 only, with a "limited
+// purpose checking" account and a credit card, neither of which Flipcash links.
+var SandboxLimitedPurposeChecking = SandboxUser{Username: "user_limited_purpose_checking", Password: "pass_good"}
+
+// SandboxAccount is an account of a custom user.
+type SandboxAccount struct {
+	Type    AccountType
+	Subtype string
+	// Currency is an ISO 4217 code.
+	Currency string
+	// Plaid makes up a name and an official name where these are empty.
+	Name         string
+	OfficialName string
+	Mask         string
+}
+
+// CustomSandboxUser is a user who shares exactly accounts, at most 10 of them.
+// Plaid may give them back in another order.
+func CustomSandboxUser(accounts ...SandboxAccount) (SandboxUser, error) {
+	type meta struct {
+		Name         string `json:"name,omitempty"`
+		OfficialName string `json:"official_name,omitempty"`
+		Mask         string `json:"mask,omitempty"`
+	}
+	type account struct {
+		Type            AccountType `json:"type"`
+		Subtype         string      `json:"subtype"`
+		Currency        string      `json:"currency,omitempty"`
+		StartingBalance int         `json:"starting_balance"`
+		Meta            meta        `json:"meta"`
+	}
+	config := struct {
+		OverrideAccounts []account `json:"override_accounts"`
+	}{}
+	for _, a := range accounts {
+		config.OverrideAccounts = append(config.OverrideAccounts, account{
+			Type:            a.Type,
+			Subtype:         a.Subtype,
+			Currency:        a.Currency,
+			StartingBalance: 100,
+			Meta:            meta{Name: a.Name, OfficialName: a.OfficialName, Mask: a.Mask},
+		})
+	}
+	password, err := json.Marshal(config)
+	if err != nil {
+		return SandboxUser{}, fmt.Errorf("%w: custom user could not be encoded", ErrInvalidArgument)
+	}
+	return SandboxUser{Username: "user_custom", Password: string(password)}, nil
+}
 
 type sandboxPublicTokenCreateRequest struct {
 	credentials
-	InstitutionID   string   `json:"institution_id"`
-	InitialProducts []string `json:"initial_products"`
+	InstitutionID   string                                  `json:"institution_id"`
+	InitialProducts []string                                `json:"initial_products"`
+	Options         *sandboxPublicTokenCreateRequestOptions `json:"options,omitempty"`
+}
+
+type sandboxPublicTokenCreateRequestOptions struct {
+	OverrideUsername string `json:"override_username"`
+	OverridePassword string `json:"override_password"`
 }
 
 type sandboxPublicTokenCreateResponse struct {
@@ -47,6 +114,11 @@ type sandboxFireWebhookRequest struct {
 // default test user (user_good), with products ["auth"], skipping Link, and
 // returns its public token.
 func (s *Sandbox) CreatePublicToken(ctx context.Context, institutionID string) (string, error) {
+	return s.CreatePublicTokenAs(ctx, institutionID, SandboxUser{})
+}
+
+// CreatePublicTokenAs is CreatePublicToken for another test user.
+func (s *Sandbox) CreatePublicTokenAs(ctx context.Context, institutionID string, user SandboxUser) (string, error) {
 	if err := requireNonEmpty("institution id", institutionID); err != nil {
 		return "", err
 	}
@@ -55,6 +127,9 @@ func (s *Sandbox) CreatePublicToken(ctx context.Context, institutionID string) (
 		credentials:     s.c.credentials(),
 		InstitutionID:   institutionID,
 		InitialProducts: linkProducts,
+	}
+	if user != (SandboxUser{}) {
+		req.Options = &sandboxPublicTokenCreateRequestOptions{OverrideUsername: user.Username, OverridePassword: user.Password}
 	}
 	if err := s.c.do(ctx, pathSandboxPublicTokenCreate, req, &res); err != nil {
 		return "", err
@@ -86,4 +161,40 @@ func (s *Sandbox) FireWebhook(ctx context.Context, accessToken, webhookCode stri
 	}
 	req := sandboxFireWebhookRequest{credentials: s.c.credentials(), AccessToken: accessToken, WebhookCode: webhookCode}
 	return s.c.do(ctx, pathSandboxItemFireWebhook, req, nil)
+}
+
+// LinkTokenDetails is what Plaid holds of a link token it issued.
+type LinkTokenDetails struct {
+	LinkToken  string    `json:"link_token"`
+	Expiration time.Time `json:"expiration"`
+	Metadata   struct {
+		ClientName      string   `json:"client_name"`
+		InitialProducts []string `json:"initial_products"`
+		CountryCodes    []string `json:"country_codes"`
+		Language        string   `json:"language"`
+		RedirectURI     string   `json:"redirect_uri"`
+		AccountFilters  struct {
+			Depository struct {
+				AccountSubtypes []string `json:"account_subtypes"`
+			} `json:"depository"`
+		} `json:"account_filters"`
+	} `json:"metadata"`
+}
+
+// GetLinkToken reads back a link token.
+func (s *Sandbox) GetLinkToken(ctx context.Context, linkToken string) (*LinkTokenDetails, error) {
+	if err := requireNonEmpty("link token", linkToken); err != nil {
+		return nil, err
+	}
+	var res LinkTokenDetails
+	req := linkTokenGetRequest{credentials: s.c.credentials(), LinkToken: linkToken}
+	if err := s.c.do(ctx, pathLinkTokenGet, req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type linkTokenGetRequest struct {
+	credentials
+	LinkToken string `json:"link_token"`
 }

@@ -45,6 +45,13 @@ type PublicTokenExchange struct {
 // sends as null decode to their zero value.
 type Item struct {
 	ItemID string `json:"item_id"`
+	// CreatedAt is when Plaid made the Item, in whole seconds: when the public
+	// token was made, not when it was exchanged, and an error on the Item does
+	// not move it. It is nil on an Item from /accounts/get, which never carries
+	// it. All of that was observed in the Sandbox, with public tokens made
+	// without Link. Plaid's docs say /item/get leaves it out as well for an API
+	// client not enabled for consented_use_cases and consented_data_scopes.
+	CreatedAt *time.Time `json:"created_at"`
 	// InstitutionID is the bank, as Plaid identifies it.
 	InstitutionID   string `json:"institution_id"`
 	InstitutionName string `json:"institution_name"`
@@ -137,6 +144,8 @@ type Accounts struct {
 type Institution struct {
 	InstitutionID string `json:"institution_id"`
 	Name          string `json:"name"`
+	// CountryCodes are the countries the bank is in, as ISO 3166 codes.
+	CountryCodes []string `json:"country_codes"`
 	// OAuth reports whether the bank signs users in through its own app or
 	// website.
 	OAuth bool `json:"oauth"`

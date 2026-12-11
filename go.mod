@@ -10,12 +10,13 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.9
 	github.com/aws/aws-sdk-go-v2/feature/cloudfront/sign v1.12.16
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.5
+	github.com/aws/aws-sdk-go-v2/service/kms v1.64.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.51.4
 	github.com/aws/smithy-go v1.29.0
 	github.com/buckket/go-blurhash v1.1.0
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261208200225-b8ef590f7080
+	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261211003933-4c8eec9bd3cc
 	github.com/code-payments/ocp-protobuf-api v1.20.0
 	github.com/code-payments/ocp-server v1.30.1-0.20261202000332-448e1d901892
 	github.com/devsisters/go-applereceipt v0.0.0-20240805020915-fa22a0160fc2

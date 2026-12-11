@@ -1,0 +1,387 @@
+package edge
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+const (
+	// dialTimeout bounds opening a connection to an endpoint, TLS and HTTP/2
+	// handshakes included, and so how long a call can wait for one. Endpoints
+	// are in the same network, where it takes milliseconds.
+	dialTimeout = 5 * time.Second
+
+	// connIdleTimeout closes a connection this long after its last call. It
+	// is well under the 60 seconds after which an Application Load Balancer
+	// closes one, so a call is never placed on a connection being closed
+	// under it for that.
+	connIdleTimeout = 30 * time.Second
+
+	// dialWarnInterval is how often, at most, a pool logs that it can't open
+	// a connection: while an endpoint is down, nearly every call tries.
+	dialWarnInterval = 10 * time.Second
+)
+
+var (
+	errPoolClosed = errors.New("connection pool is closed")
+	errNoStreams  = errors.New("the peer takes no calls on a new connection")
+)
+
+// backend carries calls to one endpoint. It is all the rest of the edge knows
+// of how an endpoint is reached, so that a later one can pick live servers
+// itself, with no load balancer in between, and change nothing else.
+type backend interface {
+	// RoundTrip sends one call, as http.RoundTripper describes. The call is
+	// in progress until the response's body is closed. Cancelling its context
+	// ends it at once, whatever it is waiting for.
+	http.RoundTripper
+
+	// Close ends every call still in progress and releases the connections.
+	// Later calls fail.
+	Close()
+}
+
+// pool is the backend for an endpoint behind one address: HTTP/2 connections
+// to it, opened as calls need them.
+//
+// Every connection carries at most maxStreams calls at a time, or fewer if
+// the peer announces a lower limit. The cap is the pool's own, and not left
+// to Go's HTTP/2 client, because the client assumes 1,000 for a peer that
+// announces none, which an Application Load Balancer, documented to take 128,
+// is not documented to announce. A call takes a place on a connection before
+// it is sent (reserve), since Go makes a call sent to a full connection wait
+// for another to end.
+//
+// A call goes to the oldest connection with a free place, so that when there
+// are fewer calls the newest connections empty and close. When every
+// connection is full the pool opens as many as the waiting calls need,
+// counting those already being opened, and a call waits for nothing but
+// that: never for another call to end (though it takes the place of one that
+// does), and no longer than its own context. When a connection can't be
+// opened, the calls it was for fail. Nothing is ever retried.
+//
+// A connection the peer is closing (it sent GOAWAY), or that broke, takes no
+// new call; those on it finish if they can. A connection that has had no call
+// for idleTimeout is closed. That does not depend on every place being free,
+// because Go can hold the place of a call that was cancelled: it resets such
+// a stream and, if nothing has come from the peer since the call was sent,
+// counts it until the peer answers a PING. Load balancers are not documented
+// to answer one. A connection can therefore lose places, which is safe, but
+// with no calls left it still closes.
+type pool struct {
+	log         *zap.Logger
+	dial        func(context.Context) (*http.ClientConn, error)
+	maxStreams  int
+	idleTimeout time.Duration
+
+	// ctx ends every dial when the pool closes, and dials counts them.
+	ctx    context.Context
+	cancel context.CancelFunc
+	dials  sync.WaitGroup
+
+	mu      sync.Mutex // guards everything below, and every poolConn
+	closed  bool
+	conns   []*poolConn // oldest first
+	waiting list.List   // of *waiter, oldest first
+	dialing int         // connections being opened
+
+	// placesPerConn is how many calls the next connection is expected to
+	// take: what the newest one did, or maxStreams before there is one. It
+	// only decides how many connections a burst of calls opens at once.
+	placesPerConn int
+
+	dialWarned time.Time // when a failed dial was last logged
+}
+
+type poolConn struct {
+	cc *http.ClientConn
+
+	// calls is how many calls hold the connection, from reserve to done.
+	calls     int
+	idleSince time.Time
+	idleTimer *time.Timer // nil until the connection is first idle
+}
+
+// waiter is a call waiting for a connection to be opened. conn or err is set
+// before ready is closed.
+type waiter struct {
+	ready chan struct{}
+	conn  *poolConn
+	err   error
+}
+
+func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*http.ClientConn, error)) *pool {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &pool{
+		log:           log,
+		dial:          dial,
+		maxStreams:    maxStreams,
+		idleTimeout:   connIdleTimeout,
+		ctx:           ctx,
+		cancel:        cancel,
+		placesPerConn: maxStreams,
+	}
+}
+
+func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
+	conn, err := p.acquire(req.Context())
+	if err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := conn.cc.RoundTrip(req) // uses up the place reserved
+	if err != nil {
+		p.done(conn)
+		return nil, err
+	}
+	if resp.Body == http.NoBody {
+		// Over already, which the caller can tell by the body.
+		p.done(conn)
+		return resp, nil
+	}
+	// Go's client stops looking at the context once the response has begun. A
+	// call that is waiting for the app's next message, or for a peer that
+	// takes in no more, would go on until something else happened on the
+	// connection. Closing the response's body is what resets the stream. It
+	// is closed only once, because each time Go tells the peer again that it
+	// may send as much more as was left unread.
+	body := &pooledBody{ReadCloser: resp.Body}
+	body.close = sync.OnceValue(resp.Body.Close)
+	unwatch := context.AfterFunc(req.Context(), func() { body.close() })
+	body.done = sync.OnceFunc(func() {
+		unwatch()
+		p.done(conn)
+	})
+	resp.Body = body
+	return resp, nil
+}
+
+// pooledBody is a response body that ends its call's hold on a connection
+// when it is closed.
+type pooledBody struct {
+	io.ReadCloser
+	close func() error
+	done  func()
+}
+
+func (b *pooledBody) Close() error {
+	defer b.done()
+	return b.close()
+}
+
+// acquire returns a connection with a place reserved on it for one call,
+// which must then either be sent on it or give the place back (release).
+func (p *pool) acquire(ctx context.Context) (*poolConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errPoolClosed
+	}
+	for _, conn := range p.conns {
+		if p.reserve(conn) {
+			p.mu.Unlock()
+			return conn, nil
+		}
+	}
+	p.conns = slices.DeleteFunc(p.conns, func(conn *poolConn) bool { return conn.cc.Err() != nil })
+	w := &waiter{ready: make(chan struct{})}
+	place := p.waiting.PushBack(w)
+	p.dialForWaiting()
+	p.mu.Unlock()
+
+	select {
+	case <-w.ready:
+		return w.conn, w.err
+	case <-ctx.Done():
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-w.ready:
+		// Answered just as the call ended.
+		if w.conn != nil {
+			w.conn.cc.Release()
+			p.doneLocked(w.conn)
+		}
+	default:
+		p.waiting.Remove(place)
+	}
+	return nil, ctx.Err()
+}
+
+// reserve takes a place on a connection, if it has one. Both counts are held
+// to the cap: InFlight is Go's, of every stream that is or will be open on
+// the connection, and calls is the pool's own, which spares asking about a
+// connection that is plainly full. Only the pool reserves, and only with mu
+// held, so neither can grow between the check and the reservation. Requires
+// mu.
+func (p *pool) reserve(conn *poolConn) bool {
+	if conn.calls >= p.maxStreams || conn.cc.InFlight() >= p.maxStreams || conn.cc.Reserve() != nil {
+		return false
+	}
+	conn.calls++
+	return true
+}
+
+// done ends a call's hold on a connection.
+func (p *pool) done(conn *poolConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.doneLocked(conn)
+}
+
+func (p *pool) doneLocked(conn *poolConn) {
+	conn.calls--
+	if p.closed {
+		return // Close has closed the connection
+	}
+	p.serveWaiting(conn)
+	if conn.calls > 0 {
+		return
+	}
+	if conn.cc.Err() != nil {
+		p.remove(conn)
+		return
+	}
+	p.startIdle(conn)
+}
+
+// startIdle starts the clock on a connection with no calls. Requires mu.
+func (p *pool) startIdle(conn *poolConn) {
+	conn.idleSince = time.Now()
+	if conn.idleTimer == nil {
+		conn.idleTimer = time.AfterFunc(p.idleTimeout, func() { p.closeIdle(conn) })
+	} else {
+		conn.idleTimer.Reset(p.idleTimeout)
+	}
+}
+
+// closeIdle closes a connection if it has had no call since its clock was
+// started. The clock isn't stopped when a call arrives; it is restarted when
+// the last one ends.
+func (p *pool) closeIdle(conn *poolConn) {
+	p.mu.Lock()
+	if conn.calls > 0 || time.Since(conn.idleSince) < p.idleTimeout {
+		p.mu.Unlock()
+		return
+	}
+	p.remove(conn)
+	p.mu.Unlock()
+	conn.cc.Close()
+}
+
+// remove forgets a connection. Requires mu.
+func (p *pool) remove(conn *poolConn) {
+	if i := slices.Index(p.conns, conn); i >= 0 {
+		p.conns = slices.Delete(p.conns, i, i+1)
+	}
+	if conn.idleTimer != nil {
+		conn.idleTimer.Stop()
+	}
+}
+
+// serveWaiting gives a connection's free places to the calls that have waited
+// longest. Requires mu.
+func (p *pool) serveWaiting(conn *poolConn) {
+	for p.waiting.Len() > 0 && p.reserve(conn) {
+		p.answerOldest(conn, nil)
+	}
+}
+
+// answerOldest ends the oldest waiting call's wait. Requires mu.
+func (p *pool) answerOldest(conn *poolConn, err error) {
+	w := p.waiting.Remove(p.waiting.Front()).(*waiter)
+	w.conn, w.err = conn, err
+	close(w.ready)
+}
+
+// dialForWaiting opens connections until enough are on their way for every
+// waiting call. Requires mu.
+func (p *pool) dialForWaiting() {
+	for !p.closed && p.waiting.Len() > p.dialing*p.placesPerConn {
+		p.dialing++
+		p.dials.Go(p.open)
+	}
+}
+
+// open opens one connection and gives it to the waiting calls, or fails the
+// ones it was for.
+func (p *pool) open() {
+	ctx, cancel := context.WithTimeout(p.ctx, dialTimeout)
+	defer cancel()
+	cc, err := p.dial(ctx)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.dialing--
+	if err == nil {
+		if places := min(p.maxStreams, cc.Available()); p.closed {
+			err = errPoolClosed
+		} else if places == 0 {
+			err = errNoStreams
+		} else {
+			p.placesPerConn = places
+		}
+		if err != nil {
+			go cc.Close()
+		}
+	}
+	if err != nil {
+		if !p.closed && time.Since(p.dialWarned) >= dialWarnInterval {
+			p.dialWarned = time.Now()
+			p.log.Warn("Failed to open a connection to an endpoint", zap.Error(err))
+		}
+		// The calls that the connections still being opened have no room for.
+		for p.waiting.Len() > p.dialing*p.placesPerConn {
+			p.answerOldest(nil, err)
+		}
+		return
+	}
+
+	conn := &poolConn{cc: cc}
+	p.conns = append(p.conns, conn)
+	p.serveWaiting(conn)
+	p.dialForWaiting()
+	if conn.calls == 0 {
+		p.startIdle(conn)
+	}
+}
+
+func (p *pool) Close() {
+	p.mu.Lock()
+	p.closed = true
+	conns := p.conns
+	p.conns = nil
+	for _, conn := range conns {
+		if conn.idleTimer != nil {
+			conn.idleTimer.Stop()
+		}
+	}
+	for p.waiting.Len() > 0 {
+		p.answerOldest(nil, errPoolClosed)
+	}
+	p.mu.Unlock()
+
+	p.cancel()
+	p.dials.Wait()
+	var closes sync.WaitGroup
+	for _, conn := range conns {
+		closes.Go(func() { conn.cc.Close() })
+	}
+	closes.Wait()
+}

@@ -61,6 +61,7 @@ func RunServerTests(t *testing.T, accounts account.Store, store bankplaid.Store,
 		{"CompleteSuperseded", testServer_CompleteSuperseded},
 		{"CompleteSupersededNotDated", testServer_CompleteSupersededNotDated},
 		{"CompleteLimitReached", testServer_CompleteLimitReached},
+		{"CompleteRateLimited", testServer_CompleteRateLimited},
 		{"CompleteEligibility", testServer_CompleteEligibility},
 		{"CompleteNoEligibleReadsLinkAgain", testServer_CompleteNoEligibleReadsLinkAgain},
 		{"CompleteText", testServer_CompleteText},
@@ -108,6 +109,7 @@ const (
 	completeInvalidPublicToken = bankplaidpb.CompleteBankLinkResponse_INVALID_PUBLIC_TOKEN
 	completeNoEligibleAccounts = bankplaidpb.CompleteBankLinkResponse_NO_ELIGIBLE_ACCOUNTS
 	completeKycRequired        = bankplaidpb.CompleteBankLinkResponse_KYC_REQUIRED
+	completeRateLimited        = bankplaidpb.CompleteBankLinkResponse_RATE_LIMITED
 )
 
 // Paths of Plaid's the fake is told to fail.
@@ -184,7 +186,7 @@ func testServer_Auth(t *testing.T, deps serverDeps) {
 
 	require.Equal(t, 1, env.count("ExchangePublicToken"))
 	require.Zero(t, env.count("CreateLinkToken"))
-	require.Zero(t, env.count("GetUsage"))
+	require.Equal(t, 1, env.count("GetUsage"))
 	env.requireLive(bank.itemID)
 }
 
@@ -309,6 +311,7 @@ func testServer_StoreFailures(t *testing.T, deps serverDeps) {
 	}{
 		{rpc: "StartBankLink", method: "GetUsage"},
 		{rpc: "CompleteBankLink", method: "GetAttempt"},
+		{rpc: "CompleteBankLink", method: "GetUsage"},
 		{rpc: "CompleteBankLink", method: "CompleteLink"},
 		{rpc: "ListBankLinks", method: "GetLinks"},
 		{rpc: "ListBankLinks", method: "GetConnection"},
@@ -405,9 +408,10 @@ func testServer_StartLinkLimits(t *testing.T, deps serverDeps) {
 	}
 	requireStarts(u, bankplaidpb.StartBankLinkResponse_RATE_LIMITED)
 
-	// It stops a link from being started, and not one from being completed.
-	env.linkBank(u, plaidtest.ItemSpec{InstitutionID: env.newBank()})
-	requireStarts(u, bankplaidpb.StartBankLinkResponse_LIMIT_REACHED)
+	full := env.newUser()
+	env.linkBanks(full, bankplaid.MaxBankLinks-1)
+	env.linkOften(full, bankplaid.MaxRecentLinks-bankplaid.MaxBankLinks+1)
+	requireStarts(full, bankplaidpb.StartBankLinkResponse_LIMIT_REACHED)
 
 	created := len(env.plaid.LinkTokenRequests())
 	env.block(u)
@@ -503,6 +507,11 @@ func testServer_CompleteReplays(t *testing.T, deps serverDeps) {
 		completeNoEligibleAccounts: func(env *serverEnv) (testUser, plaidtest.ItemSpec, func()) {
 			return env.newUser(), creditOnly(""), func() {}
 		},
+		completeRateLimited: func(env *serverEnv) (testUser, plaidtest.ItemSpec, func()) {
+			u := env.newUser()
+			env.linkOften(u, bankplaid.MaxRecentLinks)
+			return u, plaidtest.ItemSpec{}, func() { env.clock.Advance(bankplaid.RecentLinkWindow) }
+		},
 		completeInvalidPublicToken: func(env *serverEnv) (testUser, plaidtest.ItemSpec, func()) {
 			env.plaid.FailNextOn(exchange, plaid.CodeInvalidPublicToken)
 			return env.newUser(), plaidtest.ItemSpec{}, func() {}
@@ -589,6 +598,7 @@ func testServer_CompleteResumes(t *testing.T, deps serverDeps) {
 		claimed bool // the connection is the attempt's by then
 	}{
 		{"attempt not read", fails("GetAttempt"), false},
+		{"usage not read", fails("GetUsage"), false},
 		{"exchange failed", plaidFails(exchange, plaid.CodeInternalServerError), false},
 		{"exchange answer lost", plaidLoses(exchange), false},
 		{"not encrypted", fails("Encrypt"), false},
@@ -700,7 +710,7 @@ func testServer_CompleteGateLostBeforeResume(t *testing.T, deps serverDeps) {
 			require.Equal(t, read, env.count("GetAccounts"))
 			env.requireDisconnected(itemID)
 			requireLinked(t, env.store, u.id, 0)
-			requireRecentLinks(t, env.store, u.id)
+			requireRecentLinks(t, env.store, u.id, env.clock.Now())
 		})
 
 		t.Run(name+", not claimed", func(t *testing.T) {
@@ -908,17 +918,20 @@ func testServer_CompleteKeyAnsweredMeanwhile(t *testing.T, deps serverDeps) {
 }
 
 // testServer_CompleteClaimedMeanwhile checks a request whose own public token is
-// of no use while another request with its key has claimed a connection: it goes
-// on with that one, and does not give it up.
+// of no use, or may not be used any more, while another request with its key has
+// claimed a connection: it goes on with that one, and does not give it up.
 func testServer_CompleteClaimedMeanwhile(t *testing.T, deps serverDeps) {
 	for name, tc := range map[string]struct {
 		// late is what makes the public token of the request no good.
 		late func(env *serverEnv)
 		// other has the request send a public token another attempt has used.
 		other bool
+		// limited has the other's claim be the last the user may make.
+		limited bool
 	}{
 		"public token expired":    {late: func(env *serverEnv) { env.clock.Advance(plaidtest.PublicTokenLifetime) }},
 		"public token of another": {late: func(*serverEnv) {}, other: true},
+		"rate limit used up":      {late: func(*serverEnv) {}, limited: true},
 	} {
 		// setup returns a request that claims a connection in the middle of the
 		// other, and fails.
@@ -931,7 +944,12 @@ func testServer_CompleteClaimedMeanwhile(t *testing.T, deps serverDeps) {
 			if tc.other {
 				sent = env.linkBank(u, plaidtest.ItemSpec{InstitutionID: env.newBank()}).publicToken
 			}
-			env.beforeNext("ExchangePublicToken", func(context.Context) error {
+			before := "ExchangePublicToken"
+			if tc.limited {
+				env.linkOften(u, bankplaid.MaxRecentLinks-1)
+				before = "GetUsage"
+			}
+			env.beforeNext(before, func(context.Context) error {
 				env.plaid.FailNextOn(accountsGet, plaid.CodeInternalServerError)
 				_, err := env.complete(u, key, publicToken)
 				requireInternal(t, err)
@@ -944,9 +962,10 @@ func testServer_CompleteClaimedMeanwhile(t *testing.T, deps serverDeps) {
 
 		t.Run(name, func(t *testing.T) {
 			env, u, key, sent, itemID := setup(t)
+			removed := env.count("RemoveItem")
 			env.requireCompletes(u, key, sent, completeOK)
 			env.requireHooksUsed()
-			require.Zero(t, env.count("RemoveItem"))
+			require.Equal(t, removed, env.count("RemoveItem"))
 			env.requireLive(itemID)
 		})
 
@@ -1263,6 +1282,65 @@ func testServer_CompleteLimitReached(t *testing.T, deps serverDeps) {
 	requireLinked(t, env.store, u.id, bankplaid.MaxBankLinks)
 }
 
+// testServer_CompleteRateLimited checks that no public token is exchanged, which
+// is what Plaid charges for, once the user has made as many connections as
+// allowed, whatever came of them and however many times Link was opened before.
+func testServer_CompleteRateLimited(t *testing.T, deps serverDeps) {
+	env := newServerEnv(t, deps)
+	u := env.newUser()
+	banks := env.linkBanks(u, bankplaid.MaxBankLinks)
+
+	// All of these are through Link before any is completed, and none can be
+	// linked: there is no room.
+	refuse := func(want bankplaidpb.CompleteBankLinkResponse_Result) (bankplaid.IdempotencyKey, string) {
+		t.Helper()
+		publicToken, itemID := env.plaid.CreatePublicToken(plaidtest.ItemSpec{InstitutionID: env.newBank()})
+		key := newKey()
+		env.requireCompletes(u, key, publicToken, want)
+		if want == completeLimitReached {
+			env.requireDisconnected(itemID)
+		} else {
+			require.False(t, env.plaid.IsItemRemoved(itemID), "nothing is known of it here")
+			requireNoConnection(t, env.store, itemID)
+		}
+		return key, publicToken
+	}
+	for range bankplaid.MaxRecentLinks - bankplaid.MaxBankLinks {
+		refuse(completeLimitReached)
+	}
+	require.Equal(t, bankplaid.MaxRecentLinks, env.count("ExchangePublicToken"))
+	for range 3 {
+		refuse(completeRateLimited)
+	}
+	require.Equal(t, bankplaid.MaxRecentLinks, env.count("ExchangePublicToken"))
+	for _, bank := range banks {
+		env.requireLive(bank.itemID)
+	}
+
+	// It is one more than allowed, and not the last allowed, that is refused,
+	// and not a retry of the last, whose connection has been counted.
+	other := env.newUser()
+	env.linkOften(other, bankplaid.MaxRecentLinks-1)
+	publicToken, itemID := env.plaid.CreatePublicToken(plaidtest.ItemSpec{InstitutionID: env.newBank()})
+	key := newKey()
+	env.plaid.FailNextOn(accountsGet, plaid.CodeInternalServerError)
+	_, err := env.complete(other, key, publicToken)
+	requireInternal(t, err)
+	env.requireCompletes(other, newKey(), banks[0].publicToken, completeRateLimited)
+	env.requireCompletes(other, key, publicToken, completeOK)
+	env.requireLive(itemID)
+
+	// A caller who may not link a bank at all is told that instead.
+	env.block(other)
+	publicToken, _ = env.plaid.CreatePublicToken(plaidtest.ItemSpec{})
+	env.requireCompletes(other, newKey(), publicToken, completeDenied)
+
+	// It passes, for a new attempt.
+	env.clock.Advance(bankplaid.RecentLinkWindow)
+	env.mustRemove(u, banks[0].link.Id)
+	env.linkBank(u, plaidtest.ItemSpec{InstitutionID: env.newBank()})
+}
+
 func testServer_CompleteEligibility(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	env.plaid.AddForeignInstitution("ins_gb", "British Bank", "GB")
@@ -1284,8 +1362,11 @@ func testServer_CompleteEligibility(t *testing.T, deps serverDeps) {
 		"typed numbers":        {spec: plaidtest.ItemSpec{AuthMethod: "INSTANT_MATCH"}},
 		"small deposits":       {spec: plaidtest.ItemSpec{AuthMethod: "AUTOMATED_MICRODEPOSITS"}},
 		"unknown verification": {spec: plaidtest.ItemSpec{AuthMethod: "SOMETHING_NEW"}},
-		"no accounts":          {itemError: plaid.CodeNoAccounts},
-		"no auth accounts":     {itemError: plaid.CodeNoAuthAccounts},
+		"typed numbers, not named": {spec: plaidtest.ItemSpec{NoAuthMethod: true, Accounts: []plaidtest.AccountSpec{
+			{VerificationStatus: "database_insights_pass"},
+		}}},
+		"no accounts":      {itemError: plaid.CodeNoAccounts},
+		"no auth accounts": {itemError: plaid.CodeNoAuthAccounts},
 
 		"mixed": {
 			spec: plaidtest.ItemSpec{Accounts: []plaidtest.AccountSpec{
@@ -1294,6 +1375,7 @@ func testServer_CompleteEligibility(t *testing.T, deps serverDeps) {
 				{Name: "Euros", Currency: "EUR"},
 				checking,
 				{Name: "CD", Subtype: "cd"},
+				{Name: "Typed", VerificationStatus: "pending_automatic_verification"},
 			}},
 			want: []string{"Savings", "Checking"},
 		},

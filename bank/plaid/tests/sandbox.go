@@ -875,9 +875,14 @@ func testSandbox_LimitOnHowOften(t *testing.T, s *sandboxSuite) {
 	}
 	e.requireStarts(u, bankplaidpb.StartBankLinkResponse_RATE_LIMITED)
 
-	// It is not asked of one already been through Link with, nor of an update,
-	// nor does removing the bank help.
-	last = e.linkItem(u, items[bankplaid.MaxRecentLinks])
+	// Nor is one completed that has been through Link already, and its public
+	// token is not used. An update is not affected, and removing the bank does
+	// not help.
+	exchanged := e.count("ExchangePublicToken")
+	left := items[bankplaid.MaxRecentLinks]
+	e.mustComplete(u, newKey(), left.publicToken, completeRateLimited)
+	require.Equal(t, exchanged, e.count("ExchangePublicToken"))
+	e.requireAtPlaid(left, last.item)
 	update, err := e.startUpdate(u, last.link.Id)
 	require.NoError(t, err)
 	require.Equal(t, bankplaidpb.StartBankUpdateResponse_OK, update.Result)
@@ -886,7 +891,7 @@ func testSandbox_LimitOnHowOften(t *testing.T, s *sandboxSuite) {
 
 	e.clock.Advance(bankplaid.RecentLinkWindow)
 	e.requireStarts(u, bankplaidpb.StartBankLinkResponse_OK)
-	e.requireGone(items...)
+	e.requireGone(items[:bankplaid.MaxRecentLinks]...)
 }
 
 func testSandbox_ListFreshness(t *testing.T, s *sandboxSuite) {

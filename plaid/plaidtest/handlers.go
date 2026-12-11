@@ -482,6 +482,9 @@ func accountJSON(a *account) map[string]any {
 	if a.persistentID != "" {
 		out["persistent_account_id"] = a.persistentID
 	}
+	if a.verificationStatus != "" {
+		out["verification_status"] = a.verificationStatus
+	}
 	return out
 }
 

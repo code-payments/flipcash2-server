@@ -303,7 +303,8 @@ type Store interface {
 	// ClaimConnection records, as of now, the connection a public token was
 	// exchanged for, pending, and the attempt that exchanged it, and returns
 	// the connection as it stands. The connection is due for cleanup
-	// PendingCleanupDelay after now.
+	// PendingCleanupDelay after now. In the same write it counts as a recent
+	// link (see Usage), whatever becomes of it.
 	//
 	// A connection is claimed once. Claiming it again for the same user and
 	// attempt changes nothing and returns it as it is by then, so a retry goes
@@ -317,7 +318,8 @@ type Store interface {
 	// ErrAttemptConflict is returned when the attempt has been answered without
 	// this connection or has claimed another, which takes two requests with the
 	// same key at once. The connection is then recorded as being removed, due
-	// for cleanup at once, so it is not lost and no other attempt can claim it.
+	// for cleanup at once, so it is not lost and no other attempt can claim it,
+	// and counts as a recent link as well.
 	// The caller disconnects it at Plaid, deletes it, and starts over from
 	// GetAttempt. Claiming it again for the attempt is ErrAttemptConflict
 	// again. ErrConnectionClaimed is returned instead where both are true, so
@@ -351,8 +353,8 @@ type Store interface {
 	// links again and finds the bank linked. Nothing tells this apart once the
 	// user has removed that link, and the attempt then links the bank.
 	//
-	// Either way the link counts as a recent one (see Usage), the connection
-	// is linked, and all of it is one write with the answer.
+	// Either way the connection is linked, and all of it is one write with the
+	// answer.
 	//
 	// ErrAttemptAnswered is returned, and nothing is written, for an attempt
 	// already answered, including by an earlier try of this call: the caller
@@ -366,8 +368,7 @@ type Store interface {
 	// An attempt not recorded yet is recorded with its answer. One that
 	// claimed a connection has it removed in the same write: the connection is
 	// now being removed, due for cleanup at once, and is returned as Removing
-	// for the caller to disconnect. AnswerNoEligibleAccounts also counts as
-	// a recent link (see Usage), since a connection to the bank was made.
+	// for the caller to disconnect.
 	//
 	// An attempt already answered keeps its answer, whatever it is, and is
 	// returned with nothing written. So the caller answers with what is

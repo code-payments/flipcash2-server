@@ -130,6 +130,7 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	for _, a := range accounts.Accounts {
 		assert.NotEmpty(t, a.AccountID)
 		assert.Equal(t, plaid.CurrencyUSD, a.Balances.ISOCurrencyCode)
+		assert.Empty(t, a.VerificationStatus, "shared by signing in")
 	}
 
 	update, err := c.CreateUpdateLinkToken(ctx, "plaid-sandbox-test-user", exchange.AccessToken, plaid.PlatformIOS)

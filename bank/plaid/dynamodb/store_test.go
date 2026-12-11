@@ -306,19 +306,62 @@ func TestBankPlaid_DynamoDBClaimedWhileInConflict(t *testing.T) {
 	_, err := direct.RefuseAttempt(ctx, user, claim.Attempt, bankplaid.AnswerDenied, time.Now())
 	require.NoError(t, err)
 
+	// The first write finds the attempt answered, and the second is the one
+	// that records the connection as one to remove.
 	other := claimOf(user)
 	other.ItemID = claim.ItemID
-	s, ran := newRacedStore[*dynamodb.PutItemInput](func() {
-		_, err := direct.ClaimConnection(ctx, other, time.Now())
-		require.NoError(t, err)
+	var writes atomic.Int64
+	s := newInterceptedStore(func(input any) error {
+		if _, ok := input.(*dynamodb.TransactWriteItemsInput); ok && writes.Add(1) == 2 {
+			_, err := direct.ClaimConnection(ctx, other, time.Now())
+			require.NoError(t, err)
+		}
+		return nil
 	})
 	_, err = s.ClaimConnection(ctx, claim, time.Now())
-	require.True(t, ran())
+	require.GreaterOrEqual(t, writes.Load(), int64(2))
 	require.ErrorIs(t, err, bankplaid.ErrConnectionClaimed)
 	stored, err := direct.GetConnection(ctx, claim.ItemID)
 	require.NoError(t, err)
 	require.Equal(t, bankplaid.ConnectionPending, stored.State)
 	require.Equal(t, other.Attempt, stored.Attempt)
+}
+
+// TestBankPlaid_DynamoDBClaimedWhileClaiming checks that a connection claimed
+// just as another of the user's is counts as well as that one, whether or not
+// its attempt can take it on.
+func TestBankPlaid_DynamoDBClaimedWhileClaiming(t *testing.T) {
+	ctx := context.Background()
+	direct := newTestStore(t)
+	for _, answered := range []bool{false, true} {
+		for nth := int64(1); nth <= 2; nth++ {
+			user := model.MustGenerateUserID()
+			claim := claimOf(user)
+			if answered {
+				_, err := direct.RefuseAttempt(ctx, user, claim.Attempt, bankplaid.AnswerDenied, time.Now())
+				require.NoError(t, err)
+			} else if nth == 2 {
+				continue // it takes one write
+			}
+			var writes atomic.Int64
+			s := newInterceptedStore(func(input any) error {
+				if _, ok := input.(*dynamodb.TransactWriteItemsInput); ok && writes.Add(1) == nth {
+					mustClaim(t, direct, user)
+				}
+				return nil
+			})
+			_, err := s.ClaimConnection(ctx, claim, time.Now())
+			if answered {
+				require.ErrorIs(t, err, bankplaid.ErrAttemptConflict)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Greater(t, writes.Load(), nth)
+			usage, err := direct.GetUsage(ctx, user)
+			require.NoError(t, err)
+			require.Len(t, usage.RecentLinks, 2)
+		}
+	}
 }
 
 // TestBankPlaid_DynamoDBClaimAfterForgotten checks that claiming a connection

@@ -379,7 +379,8 @@ func TestGetAccounts(t *testing.T) {
 				"name": "Plaid Saving",
 				"official_name": null,
 				"type": "depository",
-				"subtype": "savings"
+				"subtype": "savings",
+				"verification_status": "pending_automatic_verification"
 			}
 		],
 		"item": {"item_id": "item-1", "institution_id": "ins_56"},
@@ -403,11 +404,12 @@ func TestGetAccounts(t *testing.T) {
 			Balances:            plaid.AccountBalances{ISOCurrencyCode: plaid.CurrencyUSD},
 		},
 		{
-			AccountID: "acct-2",
-			Name:      "Plaid Saving",
-			Mask:      "1111",
-			Type:      plaid.AccountTypeDepository,
-			Subtype:   "savings",
+			AccountID:          "acct-2",
+			Name:               "Plaid Saving",
+			Mask:               "1111",
+			Type:               plaid.AccountTypeDepository,
+			Subtype:            "savings",
+			VerificationStatus: "pending_automatic_verification",
 		},
 	}, res.Accounts)
 

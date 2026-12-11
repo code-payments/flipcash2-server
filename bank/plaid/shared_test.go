@@ -40,6 +40,8 @@ func TestLinkableAccounts(t *testing.T) {
 		plaidAccount("odd", func(a *plaid.Account) { a.Type = plaid.AccountTypeOther }),
 		plaidAccount("euros", func(a *plaid.Account) { a.Balances.ISOCurrencyCode = "EUR" }),
 		plaidAccount("no currency", func(a *plaid.Account) { a.Balances.ISOCurrencyCode = "" }),
+		plaidAccount("typed", func(a *plaid.Account) { a.VerificationStatus = "database_insights_pass" }),
+		plaidAccount("small deposits", func(a *plaid.Account) { a.VerificationStatus = "manually_verified" }),
 		plaidAccount("checking", nil),
 	})
 	require.Equal(t, []SharedAccount{

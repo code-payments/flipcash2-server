@@ -376,6 +376,15 @@ func (e *serverEnv) linkBanks(u testUser, n int) []linked {
 	return out
 }
 
+// linkOften links one bank new to the user n times over.
+func (e *serverEnv) linkOften(u testUser, n int) {
+	e.t.Helper()
+	bank := e.newBank()
+	for range n {
+		e.linkBank(u, plaidtest.ItemSpec{InstitutionID: bank})
+	}
+}
+
 // newBank makes a US bank known to the fake, and returns its ID.
 func (e *serverEnv) newBank() string {
 	id := newInstitutionID()

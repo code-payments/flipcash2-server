@@ -32,7 +32,7 @@ import (
 //	  #meta                 the user's bankplaid.Usage: link_count (N) and
 //	                        recent_links (L of N, oldest first), and version
 //	                        (N), which every write of it moves by one. A user
-//	                        who never linked a bank has none.
+//	                        who never had a connection recorded has none.
 //	  bank#<institution>    one link, keyed by Plaid's institution ID, which is
 //	                        what makes it one per bank: link_id, item_id (S,
 //	                        the key of the connection it runs on),
@@ -70,30 +70,30 @@ import (
 // far below what a partition can.
 //
 // A write that changes one record is a conditional write of that item: a read
-// of a link recorded (RecordRead), a connection deleted (DeleteConnection), and
-// a connection its attempt could not take on (ClaimConnection). The last is put
-// as removing from the start, only if no connection has the Item ID, and leaves
-// the attempt as it is, so it carries the key of an attempt that names another
-// connection or none. The rest change records that must agree, across the two
-// tables, and each is one TransactWriteItems:
+// of a link recorded (RecordRead) and a connection deleted (DeleteConnection).
+// The rest change records that must agree, across the two tables, and each is
+// one TransactWriteItems:
 //
 //	ClaimConnection  the connection and the attempt, each put only if there is
-//	                 none.
+//	                 none, and #meta, with one more recent link. A connection
+//	                 its attempt could not take on is put as removing from the
+//	                 start, with #meta, and leaves the attempt as it is, so it
+//	                 carries the key of an attempt that names another
+//	                 connection or none.
 //	CompleteLink     the link (put if there is none at the bank, or over the
-//	                 version read), #meta, the new connection (pending →
-//	                 linked), the attempt (answered, if it was not), and when
-//	                 a link is carried over the connection it ran on (linked →
-//	                 removing). For a new link #meta is conditioned on
-//	                 link_count being under MaxBankLinks, so the limit holds
-//	                 whatever was read before. A link is not carried over to a
+//	                 version read), the new connection (pending → linked), the
+//	                 attempt (answered, if it was not), for a new link #meta,
+//	                 and when a link is carried over the connection it ran on
+//	                 (linked → removing). #meta is conditioned on link_count
+//	                 being under MaxBankLinks, so the limit holds whatever was
+//	                 read before. A link is not carried over to a
 //	                 connection the one it runs on supersedes (see
 //	                 Connection.Supersedes). No condition says so: what decides
 //	                 it never changes on a connection that is linked, or is
 //	                 the caller's to give, and a link that came to run on
 //	                 another has moved its version.
-//	RefuseAttempt    the attempt (answered, if it was not), the connection it
-//	                 claimed if any (pending → removing), and #meta for the one
-//	                 refusal that counts as a recent link.
+//	RefuseAttempt    the attempt (answered, if it was not), and the connection
+//	                 it claimed if any (pending → removing).
 //	RemoveLink       the link and its connection, both deleted, and #meta.
 //
 // What to write is decided in Go from a read, on the same model helpers the
@@ -101,9 +101,8 @@ import (
 // AddRecentLink), and the write is conditioned on what was read. A link's
 // version starts again at 1 when the bank is linked anew after a removal, so a
 // link is conditioned on its ID too. #meta is conditioned on its version, which
-// every link added or removed moves. A first claim and the deletion of a
-// connection need no read first, since their conditions are all there is to
-// decide.
+// every link added or removed moves. The deletion of a connection needs no
+// read first, since its condition is all there is to decide.
 //
 // A write is lost when a condition fails, or when DynamoDB cancels it for
 // overlapping another transaction (TransactionConflict), which the SDK does
@@ -222,8 +221,8 @@ func (s *store) GetAttempt(ctx context.Context, userID *commonpb.UserId, key ban
 	return attemptFromItem(item)
 }
 
-// ClaimConnection writes before it reads, since a claim is almost always the
-// first of its connection.
+// ClaimConnection writes before it reads the connection and the attempt, since
+// a claim is almost always the first of its connection.
 func (s *store) ClaimConnection(ctx context.Context, claim *bankplaid.ConnectionClaim, now time.Time) (*bankplaid.Connection, error) {
 	if err := claim.Validate(); err != nil {
 		return nil, err
@@ -247,9 +246,23 @@ func (s *store) ClaimConnection(ctx context.Context, claim *bankplaid.Connection
 	}
 
 	return untilDecided(ctx, "claim bank connection", func() (*bankplaid.Connection, error) {
+		item, err := s.get(ctx, s.metaKey(claim.UserID))
+		if err != nil {
+			return nil, err
+		}
+		meta, err := metaFromItem(item)
+		if err != nil {
+			return nil, err
+		}
+		countLink := s.putMeta(claim.UserID, bankplaid.Usage{
+			LinkCount:   meta.usage.LinkCount,
+			RecentLinks: bankplaid.AddRecentLink(meta.usage.RecentLinks, now),
+		}, meta.version, false)
+
 		lost := s.transact(ctx,
 			types.TransactWriteItem{Put: s.putNewConnection(connection)},
 			s.putAttempt(attempt, false),
+			countLink,
 		)
 		if lost == nil {
 			return connection, nil
@@ -291,7 +304,10 @@ func (s *store) ClaimConnection(ctx context.Context, claim *bankplaid.Connection
 		}
 		// The attempt got further without this connection, which nothing but
 		// this call knows of.
-		if err := s.put(ctx, s.putNewConnection(removing(connection, now))); err != nil {
+		if err := s.transact(ctx,
+			types.TransactWriteItem{Put: s.putNewConnection(removing(connection, now))},
+			countLink,
+		); err != nil {
 			return nil, err
 		}
 		return nil, bankplaid.ErrAttemptConflict
@@ -358,10 +374,6 @@ func (s *store) CompleteLink(ctx context.Context, completion *bankplaid.LinkComp
 
 		link := completion.Link(held, attempt.ItemID, now)
 		linked := completion.Connection(connection)
-		usage := bankplaid.Usage{
-			LinkCount:   meta.usage.LinkCount,
-			RecentLinks: bankplaid.AddRecentLink(meta.usage.RecentLinks, now),
-		}
 		var (
 			writes      []types.TransactWriteItem
 			replaced    *bankplaid.Connection
@@ -372,7 +384,10 @@ func (s *store) CompleteLink(ctx context.Context, completion *bankplaid.LinkComp
 			if meta.usage.AtLimit() {
 				return nil, bankplaid.ErrLimitReached
 			}
-			usage.LinkCount++
+			writes = append(writes, s.putMeta(completion.UserID, bankplaid.Usage{
+				LinkCount:   meta.usage.LinkCount + 1,
+				RecentLinks: meta.usage.RecentLinks,
+			}, meta.version, true))
 		case held != nil && held.ItemID == runsOn:
 			running, err := decodeIfAny(items[4], connectionFromItem)
 			if err != nil {
@@ -403,7 +418,6 @@ func (s *store) CompleteLink(ctx context.Context, completion *bankplaid.LinkComp
 
 		if err := s.transact(ctx, append(writes,
 			types.TransactWriteItem{Put: putLink},
-			s.putMeta(completion.UserID, usage, meta.version, held == nil),
 			s.moveConnection(connection, linked),
 			s.putAttempt(attempt, true),
 		)...); err != nil {
@@ -452,21 +466,6 @@ func (s *store) RefuseAttempt(ctx context.Context, userID *commonpb.UserId, key 
 		attempt.Answer = answer
 		attempt.AnsweredAt = now
 		writes = append(writes, s.putAttempt(attempt, recorded))
-
-		if answer == bankplaid.AnswerNoEligibleAccounts {
-			item, err := s.get(ctx, s.metaKey(userID))
-			if err != nil {
-				return nil, err
-			}
-			meta, err := metaFromItem(item)
-			if err != nil {
-				return nil, err
-			}
-			writes = append(writes, s.putMeta(userID, bankplaid.Usage{
-				LinkCount:   meta.usage.LinkCount,
-				RecentLinks: bankplaid.AddRecentLink(meta.usage.RecentLinks, now),
-			}, meta.version, false))
-		}
 
 		if err := s.transact(ctx, writes...); err != nil {
 			return nil, err

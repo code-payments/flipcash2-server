@@ -118,6 +118,7 @@ func (m *memory) ClaimConnection(_ context.Context, claim *bankplaid.ConnectionC
 		CleanupDueAt: &dueAt,
 	}).Clone()
 	m.connections[claim.ItemID] = connection
+	u.usage.RecentLinks = bankplaid.AddRecentLink(u.usage.RecentLinks, now)
 	if recorded {
 		remove(connection, now)
 		return nil, bankplaid.ErrAttemptConflict
@@ -170,7 +171,6 @@ func (m *memory) CompleteLink(_ context.Context, completion *bankplaid.LinkCompl
 	attempt.Answer = bankplaid.AnswerOK
 	attempt.LinkID = link.ID
 	attempt.AnsweredAt = now
-	u.usage.RecentLinks = bankplaid.AddRecentLink(u.usage.RecentLinks, now)
 	return &bankplaid.CompletedLink{Link: link.Clone(), Replaced: replaced.Clone()}, nil
 }
 
@@ -198,9 +198,6 @@ func (m *memory) RefuseAttempt(_ context.Context, userID *commonpb.UserId, key b
 	if attempt.ItemID != "" {
 		removing = m.connections[attempt.ItemID]
 		remove(removing, now)
-	}
-	if answer == bankplaid.AnswerNoEligibleAccounts {
-		u.usage.RecentLinks = bankplaid.AddRecentLink(u.usage.RecentLinks, now)
 	}
 	return &bankplaid.RefusedAttempt{Attempt: attempt.Clone(), Removing: removing.Clone()}, nil
 }

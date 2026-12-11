@@ -158,6 +158,7 @@ type account struct {
 	subtype                  string
 	currency                 string
 	notPayable               bool
+	verificationStatus       string
 }
 
 type publicToken struct {
@@ -265,6 +266,10 @@ type AccountSpec struct {
 	// with nothing in /accounts/get to tell, as the accounts a user shares
 	// but does not verify at an Instant Match bank are.
 	NotPayable bool
+	// VerificationStatus is the account's verification_status, which Plaid
+	// gives one verified by micro-deposits or against its database. It
+	// defaults to none, as for one shared by signing in.
+	VerificationStatus string
 	// PersistentAccountID is the account's persistent ID; empty for one
 	// made from the bank and the mask at a TAN institution, and none
 	// elsewhere. NoPersistentID gives none at a TAN institution too.
@@ -375,6 +380,8 @@ func (s *Server) newAccount(it *item, spec AccountSpec) *account {
 		subtype:      spec.Subtype,
 		currency:     spec.Currency,
 		notPayable:   spec.NotPayable,
+
+		verificationStatus: spec.VerificationStatus,
 	}
 	if a.currency == "" {
 		a.currency = plaid.CurrencyUSD

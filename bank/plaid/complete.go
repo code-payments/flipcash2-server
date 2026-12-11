@@ -16,6 +16,10 @@ import (
 // in hand knew, to be gone on with from how it stands now.
 var errStartOver = errors.New("bank link attempt got further meanwhile")
 
+// errRateLimited is a public token not exchanged, since the user has linked
+// banks as often as allowed.
+var errRateLimited = errors.New("linked banks too often")
+
 // CompleteBankLink links the bank the caller picked in Link. See "Linking a
 // bank" in the package comment.
 func (s *Server) CompleteBankLink(ctx context.Context, req *bankplaidpb.CompleteBankLinkRequest) (*bankplaidpb.CompleteBankLinkResponse, error) {
@@ -72,6 +76,7 @@ func (s *Server) answerAttempt(ctx context.Context, attempt *Attempt) (*bankplai
 		AnswerLimitReached:       bankplaidpb.CompleteBankLinkResponse_LIMIT_REACHED,
 		AnswerInvalidPublicToken: bankplaidpb.CompleteBankLinkResponse_INVALID_PUBLIC_TOKEN,
 		AnswerNoEligibleAccounts: bankplaidpb.CompleteBankLinkResponse_NO_ELIGIBLE_ACCOUNTS,
+		AnswerRateLimited:        bankplaidpb.CompleteBankLinkResponse_RATE_LIMITED,
 	}
 	result, ok := results[attempt.Answer]
 	if !ok {
@@ -110,20 +115,25 @@ func (s *Server) finishAttempt(ctx context.Context, log *zap.Logger, attempt *At
 		connection, err = s.store.GetConnection(ctx, attempt.ItemID)
 	}
 	switch {
-	case plaid.IsInvalidPublicToken(err), errors.Is(err, ErrConnectionClaimed):
+	case plaid.IsInvalidPublicToken(err), errors.Is(err, ErrConnectionClaimed), errors.Is(err, errRateLimited):
 		// Whoever claimed the connection keeps it: a link may run on it. That
 		// may be this attempt, by a request that got there while the public
-		// token still worked, and refusing would give up what it claimed. One
-		// that claims only after this look still loses it: both requests are
-		// then refused alike, and the user links the bank again.
-		latest, err := s.store.GetAttempt(ctx, attempt.UserID, attempt.Key)
-		switch {
-		case err == nil && latest.ItemID != "":
-			return nil, errStartOver
-		case err != nil && !errors.Is(err, ErrAttemptNotFound):
-			return nil, fmt.Errorf("getting attempt again: %w", err)
+		// token still worked, or whose claim is what used up the rate limit,
+		// and refusing would give up what it claimed. One that claims only
+		// after this look still loses it: both requests are then refused
+		// alike, and the user links the bank again.
+		answer := AnswerInvalidPublicToken
+		if errors.Is(err, errRateLimited) {
+			answer = AnswerRateLimited
 		}
-		return s.refuseAttempt(ctx, log, attempt, AnswerInvalidPublicToken)
+		latest, lookErr := s.store.GetAttempt(ctx, attempt.UserID, attempt.Key)
+		switch {
+		case lookErr == nil && latest.ItemID != "":
+			return nil, errStartOver
+		case lookErr != nil && !errors.Is(lookErr, ErrAttemptNotFound):
+			return nil, fmt.Errorf("getting attempt again: %w", lookErr)
+		}
+		return s.refuseAttempt(ctx, log, attempt, answer)
 	case errors.Is(err, ErrConnectionNotFound):
 		return nil, errStartOver
 	case err != nil:
@@ -206,9 +216,19 @@ func (s *Server) connectionNotRead(ctx context.Context, log *zap.Logger, attempt
 }
 
 // claimConnection exchanges the public token for a connection and claims it
-// for the attempt. It is errStartOver when the attempt has been answered, or
-// has claimed another connection, in the meantime.
+// for the attempt. It is errRateLimited, with nothing exchanged, when the user
+// has linked banks as often as allowed, and errStartOver when the attempt has
+// been answered, or has claimed another connection, in the meantime.
 func (s *Server) claimConnection(ctx context.Context, log *zap.Logger, attempt *Attempt, publicToken string) (*Connection, error) {
+	// Plaid charges for a connection once its public token is exchanged.
+	usage, err := s.store.GetUsage(ctx, attempt.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("getting usage: %w", err)
+	}
+	if usage.IsRateLimited(s.now()) {
+		return nil, errRateLimited
+	}
+
 	exchange, err := s.plaidAPI.ExchangePublicToken(ctx, publicToken)
 	if err != nil {
 		return nil, fmt.Errorf("exchanging public token: %w", err)

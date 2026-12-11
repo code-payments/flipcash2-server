@@ -418,7 +418,7 @@ func TestAddRecentLink(t *testing.T) {
 }
 
 func TestAnswer_IsRefusal(t *testing.T) {
-	for _, answer := range []Answer{AnswerDenied, AnswerKYCRequired, AnswerLimitReached, AnswerInvalidPublicToken, AnswerNoEligibleAccounts} {
+	for _, answer := range []Answer{AnswerDenied, AnswerKYCRequired, AnswerLimitReached, AnswerInvalidPublicToken, AnswerNoEligibleAccounts, AnswerRateLimited} {
 		require.True(t, answer.IsRefusal(), answer)
 	}
 	for _, answer := range []Answer{AnswerNone, AnswerOK, "other"} {

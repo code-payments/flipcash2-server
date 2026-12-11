@@ -55,18 +55,22 @@
 //     once the link is no more.
 //  2. Otherwise the caller is checked, on every try and so on a resumed
 //     attempt too, which gives up its connection when it is refused.
-//  3. The public token is exchanged for a connection, and the connection
+//  3. A user who has linked banks as often as allowed is RATE_LIMITED, before
+//     the public token is exchanged, since that is when Plaid charges for a
+//     connection (see "How often banks are linked"). A resumed attempt that has
+//     claimed its connection skips this step and the next.
+//  4. The public token is exchanged for a connection, and the connection
 //     claimed for the attempt with its token encrypted. One another attempt
 //     has claimed is INVALID_PUBLIC_TOKEN and is left alone: Plaid exchanges a
 //     token sent twice, or the one of an update, for a connection a link may
-//     run on. A resumed attempt goes on with the connection it claimed.
-//  4. The accounts are read, and the bank. Only checking and savings accounts
+//     run on.
+//  5. The accounts are read, and the bank. Only checking and savings accounts
 //     in US dollars at a US bank, verified by sign-in, are linked (shared.go);
 //     none is NO_ELIGIBLE_ACCOUNTS, after which the link the user already has
 //     at the bank is read again, since linking a bank again breaks the first
 //     link at some. A connection with a problem is INVALID_PUBLIC_TOKEN: there
 //     is no link to repair yet.
-//  5. Store.CompleteLink links it and answers the attempt in one write, and
+//  6. Store.CompleteLink links it and answers the attempt in one write, and
 //     the connection a link ran on before is disconnected. An attempt that
 //     comes too late, after the user has linked the bank again, is
 //     INVALID_PUBLIC_TOKEN instead, and the link stays as it is. What was
@@ -94,13 +98,28 @@
 //   - retries after the public token's 30 minutes, and is answered
 //     INVALID_PUBLIC_TOKEN;
 //   - retries when the user may no longer link a bank, not verified with
-//     Coinbase or not staff any more, and is refused before the public token is
-//     used.
+//     Coinbase or not staff any more, or by then at the rate limit, and is
+//     refused before the public token is used.
 //
 // The connection then stays at Plaid, perhaps charged for, with no one at
 // Flipcash able to read or disconnect it: only the user can, at my.plaid.com.
 // The user has no link from it, and no list shows it. What is left is the log
 // of the failed call, with the Item ID if the exchange's answer arrived.
+//
+// # How often banks are linked
+//
+// A user may make MaxRecentLinks connections within RecentLinkWindow. Each
+// counts from when it is claimed, in the same write, whatever comes of it: a
+// link, a link carried over, or any refusal. StartBankLink checks this to spare
+// the user Link, and CompleteBankLink before each exchange, which is what keeps
+// a user who opened Link many times over from making Plaid charge Flipcash for
+// every one.
+//
+// Two gaps are accepted. Requests with public tokens of their own that check at
+// the same moment may each find room and go past it together: at most as many
+// as the user can sign in to banks for within the 30 minutes a public token
+// lives, and all of them count from then on. And a connection exchanged for but
+// never claimed is not counted, since nothing is known of it here.
 //
 // # Reading a link
 //

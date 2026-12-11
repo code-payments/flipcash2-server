@@ -118,6 +118,11 @@ type Account struct {
 	Mask                string      `json:"mask"`
 	Type                AccountType `json:"type"`
 	Subtype             string      `json:"subtype"`
+	// VerificationStatus is how far the account is verified by micro-deposits
+	// or against Plaid's database, of numbers the user typed, e.g.
+	// "pending_automatic_verification" or "database_insights_pass". It is
+	// empty for an account the user shared by signing in, which is neither.
+	VerificationStatus string `json:"verification_status"`
 	// Balances carries the account's currency, and no amount.
 	Balances AccountBalances `json:"balances"`
 }

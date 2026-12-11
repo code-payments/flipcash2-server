@@ -28,7 +28,8 @@ const (
 	MaxAccountsPerLink = 16
 
 	// MaxRecentLinks is how many times a user may link a bank within
-	// RecentLinkWindow (see Usage.IsRateLimited).
+	// RecentLinkWindow, counted by the connections made (see
+	// Usage.RecentLinks).
 	MaxRecentLinks   = 10
 	RecentLinkWindow = 24 * time.Hour
 
@@ -287,12 +288,13 @@ const (
 	AnswerLimitReached       Answer = "limit_reached"
 	AnswerInvalidPublicToken Answer = "invalid_public_token"
 	AnswerNoEligibleAccounts Answer = "no_eligible_accounts"
+	AnswerRateLimited        Answer = "rate_limited"
 )
 
 // IsRefusal reports whether a is an answer that links nothing.
 func (a Answer) IsRefusal() bool {
 	switch a {
-	case AnswerDenied, AnswerKYCRequired, AnswerLimitReached, AnswerInvalidPublicToken, AnswerNoEligibleAccounts:
+	case AnswerDenied, AnswerKYCRequired, AnswerLimitReached, AnswerInvalidPublicToken, AnswerNoEligibleAccounts, AnswerRateLimited:
 		return true
 	}
 	return false
@@ -333,10 +335,11 @@ func (a *Attempt) Clone() *Attempt {
 type Usage struct {
 	// LinkCount is how many banks they have linked.
 	LinkCount int
-	// RecentLinks are when they last linked a bank, oldest first: every link
-	// completed, including one carried over or since removed, and every
-	// attempt answered AnswerNoEligibleAccounts. Only the last
-	// MaxRecentLinks are kept, which is all IsRateLimited needs.
+	// RecentLinks are when they last linked a bank, oldest first: when each
+	// new connection was recorded (Store.ClaimConnection), whatever came of
+	// it, since Plaid charges for a connection whether or not a link is made
+	// with it. Only the last MaxRecentLinks are kept, which is all
+	// IsRateLimited needs.
 	RecentLinks []time.Time
 }
 
@@ -346,9 +349,11 @@ func (u *Usage) AtLimit() bool { return u.LinkCount >= MaxBankLinks }
 // IsRateLimited reports whether the user has linked banks as often as allowed
 // within the RecentLinkWindow before now.
 //
-// It is for refusing to start a link. Nothing refuses to complete one for it,
-// so a user who started several at once can go past it, which is accepted: by
-// then they have signed in to their bank.
+// It is asked before a link is started, and again before its public token is
+// exchanged for a connection. Requests that ask at the same moment may each
+// find room and go past it together, which is accepted: each takes a bank sign-in
+// of its own, finished within the life of a public token, and all of them
+// count from then on.
 func (u *Usage) IsRateLimited(now time.Time) bool {
 	var n int
 	for _, at := range u.RecentLinks {

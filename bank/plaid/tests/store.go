@@ -477,9 +477,9 @@ func testStore_Claim(t *testing.T, s bankplaid.Store) {
 	requireStoredConnection(t, s, want)
 	requireStoredAttempt(t, s, &bankplaid.Attempt{UserID: c.user, Key: c.key, ItemID: c.item, CreatedAt: base})
 
-	// A claim is not a link, nor counted as one.
+	// A claim is not a link, but counts toward how often banks are linked.
 	requireLinked(t, s, c.user, 0)
-	requireRecentLinks(t, s, c.user)
+	requireRecentLinks(t, s, c.user, base)
 }
 
 func testStore_ClaimAgainReturnsFirstToken(t *testing.T, s bankplaid.Store) {
@@ -496,6 +496,7 @@ func testStore_ClaimAgainReturnsFirstToken(t *testing.T, s bankplaid.Store) {
 	requireConnectionEqual(t, first, got)
 	requireStoredConnection(t, s, first)
 	requireStoredAttempt(t, s, &bankplaid.Attempt{UserID: c.user, Key: c.key, ItemID: c.item, CreatedAt: base})
+	requireRecentLinks(t, s, c.user, base)
 }
 
 func testStore_ClaimAgainAfterAnswer(t *testing.T, s bankplaid.Store) {
@@ -564,6 +565,7 @@ func testStore_ClaimedByAnotherAttempt(t *testing.T, s bankplaid.Store) {
 		} {
 			_, err := s.ClaimConnection(ctx, other.claim(), at(time.Minute))
 			require.ErrorIs(t, err, bankplaid.ErrConnectionClaimed, "%s, %s", state, name)
+			requireRecentLinks(t, s, another)
 			_, err = s.GetAttempt(ctx, other.user, other.key)
 			require.ErrorIs(t, err, bankplaid.ErrAttemptNotFound, "%s, %s", state, name)
 		}
@@ -639,6 +641,10 @@ func testStore_ClaimAttemptConflict(t *testing.T, s bankplaid.Store) {
 	}
 	requireListed(t, s, at(365*24*time.Hour), 10)
 
+	// Each was a connection made, and counts once: the two above, and the
+	// three in conflict.
+	requireRecentLinks(t, s, user, base, base, at(1*time.Minute), at(2*time.Minute), at(3*time.Minute))
+
 	// The same key is another attempt for another user.
 	other := newClaim(model.MustGenerateUserID())
 	other.key = first.key
@@ -672,6 +678,7 @@ func testStore_ConcurrentClaims(t *testing.T, s bankplaid.Store) {
 		require.NoError(t, errs[i])
 		requireConnectionEqual(t, stored, got[i])
 	}
+	requireRecentLinks(t, s, user, base)
 
 	// Attempts after one connection: one gets it.
 	item := newItemID()
@@ -693,8 +700,10 @@ func testStore_ConcurrentClaims(t *testing.T, s bankplaid.Store) {
 		require.ErrorIs(t, err, bankplaid.ErrAttemptNotFound)
 	}
 	require.Equal(t, 1, won)
+	requireRecentLinks(t, s, user, base, base)
 
-	// Connections under one attempt: one is claimed.
+	// Connections under one attempt: one is claimed, and every one counts.
+	user = model.MustGenerateUserID()
 	key := newKey()
 	fs = nil
 	for i := range n {
@@ -714,6 +723,7 @@ func testStore_ConcurrentClaims(t *testing.T, s bankplaid.Store) {
 		requireStoredConnection(t, s, mine[i].removing(base, base))
 	}
 	require.Equal(t, 1, won)
+	requireRecentLinks(t, s, user, slices.Repeat([]time.Time{base}, n)...)
 
 	// A connection in conflict, claimed several times over: it is recorded
 	// once, and each is told the same.
@@ -733,6 +743,7 @@ func testStore_ConcurrentClaims(t *testing.T, s bankplaid.Store) {
 	for i := range n {
 		require.ErrorIs(t, other[i], bankplaid.ErrAttemptConflict)
 	}
+	requireRecentLinks(t, s, user, slices.Repeat([]time.Time{base}, n+1)...)
 }
 
 func testStore_ConcurrentClaimAndConflict(t *testing.T, s bankplaid.Store) {
@@ -753,6 +764,7 @@ func testStore_ConcurrentClaimAndConflict(t *testing.T, s bankplaid.Store) {
 			func() { _, claimErr = s.ClaimConnection(ctx, fresh.claim(), base) },
 			func() { _, conflictErr = s.ClaimConnection(ctx, answered.claim(), base) },
 		)
+		requireRecentLinks(t, s, user, base)
 		if claimErr == nil {
 			require.ErrorIs(t, conflictErr, bankplaid.ErrConnectionClaimed)
 			requireState(t, s, fresh.item, bankplaid.ConnectionPending)
@@ -820,7 +832,7 @@ func testStore_NewLink(t *testing.T, s bankplaid.Store) {
 		Answer: bankplaid.AnswerOK, LinkID: link.ID,
 		CreatedAt: base, AnsweredAt: at(2 * time.Second),
 	})
-	requireRecentLinks(t, s, c.user, at(2*time.Second))
+	requireRecentLinks(t, s, c.user, base)
 }
 
 func testStore_CompleteAgain(t *testing.T, s bankplaid.Store) {
@@ -871,7 +883,7 @@ func testStore_LimitReached(t *testing.T, s bankplaid.Store) {
 		require.ErrorIs(t, err, bankplaid.ErrLimitReached)
 	}
 	requireLinked(t, s, user, bankplaid.MaxBankLinks)
-	requireRecentLinks(t, s, user, before.RecentLinks...)
+	requireRecentLinks(t, s, user, append(before.RecentLinks, at(time.Minute))...)
 	requireState(t, s, c.item, bankplaid.ConnectionPending)
 	requireStoredAttempt(t, s, &bankplaid.Attempt{UserID: user, Key: c.key, ItemID: c.item, CreatedAt: at(time.Minute)})
 
@@ -882,7 +894,7 @@ func testStore_LimitReached(t *testing.T, s bankplaid.Store) {
 	requireConnectionEqual(t, c.removing(at(time.Minute), at(2*time.Minute)), refused.Removing)
 	requireStoredConnection(t, s, refused.Removing)
 	requireLinked(t, s, user, bankplaid.MaxBankLinks)
-	requireRecentLinks(t, s, user, before.RecentLinks...)
+	requireRecentLinks(t, s, user, append(before.RecentLinks, at(time.Minute))...)
 }
 
 func testStore_ConcurrentCompletesAndRemovesUnderLimit(t *testing.T, s bankplaid.Store) {
@@ -952,7 +964,7 @@ func testStore_ConcurrentCompletesAtLastPlace(t *testing.T, s bankplaid.Store) {
 	requireLinked(t, s, user, bankplaid.MaxBankLinks)
 	usage, err := s.GetUsage(ctx, user)
 	require.NoError(t, err)
-	require.Len(t, usage.RecentLinks, bankplaid.MaxBankLinks)
+	require.Len(t, usage.RecentLinks, bankplaid.MaxBankLinks-1+n, "each claim, whether or not it was linked")
 }
 
 func testStore_ConcurrentCompletesOfOneAttempt(t *testing.T, s bankplaid.Store) {
@@ -1145,7 +1157,7 @@ func testStore_Superseded(t *testing.T, s bankplaid.Store) {
 		requireStoredConnection(t, s, pending)
 		requireStoredAttempt(t, s, &bankplaid.Attempt{UserID: user, Key: older.key, ItemID: older.item, CreatedAt: base})
 		requireLinked(t, s, user, 1)
-		requireRecentLinks(t, s, user, at(time.Minute))
+		requireRecentLinks(t, s, user, base, at(time.Minute))
 	}
 
 	// What is then disconnected is the connection left over, not the one the
@@ -1158,7 +1170,7 @@ func testStore_Superseded(t *testing.T, s bankplaid.Store) {
 	requireStoredConnection(t, s, running)
 	requireStoredLink(t, s, completed.Link)
 	requireLinked(t, s, user, 1)
-	requireRecentLinks(t, s, user, at(time.Minute))
+	requireRecentLinks(t, s, user, base, at(time.Minute))
 
 	// Once answered, it is answered, whatever else is so.
 	_, err = s.CompleteLink(ctx, older.completion(institution, later), later)
@@ -1299,7 +1311,7 @@ func testStore_RefuseBeforeClaim(t *testing.T, s bankplaid.Store) {
 
 	for _, answer := range []bankplaid.Answer{
 		bankplaid.AnswerDenied, bankplaid.AnswerKYCRequired, bankplaid.AnswerLimitReached,
-		bankplaid.AnswerInvalidPublicToken, bankplaid.AnswerNoEligibleAccounts,
+		bankplaid.AnswerInvalidPublicToken, bankplaid.AnswerNoEligibleAccounts, bankplaid.AnswerRateLimited,
 	} {
 		key := newKey()
 		want := &bankplaid.Attempt{UserID: user, Key: key, Answer: answer, CreatedAt: base, AnsweredAt: base}
@@ -1310,6 +1322,7 @@ func testStore_RefuseBeforeClaim(t *testing.T, s bankplaid.Store) {
 		requireStoredAttempt(t, s, want)
 	}
 	requireLinked(t, s, user, 0)
+	requireRecentLinks(t, s, user)
 }
 
 func testStore_RefuseAfterClaim(t *testing.T, s bankplaid.Store) {
@@ -1377,19 +1390,16 @@ func testStore_AnswersStand(t *testing.T, s bankplaid.Store) {
 	}
 	requireState(t, s, after.item, bankplaid.ConnectionRemoving)
 	requireLinked(t, s, user, 1)
-	requireRecentLinks(t, s, user, base)
+	requireRecentLinks(t, s, user, base, base)
 }
 
 func testStore_ConcurrentCompleteAndRefuse(t *testing.T, s bankplaid.Store) {
 	ctx := context.Background()
 
-	for i := range 10 {
+	for range 10 {
 		user := model.MustGenerateUserID()
 		c := mustClaim(t, s, user, base)
 		answer := bankplaid.AnswerDenied
-		if i%2 == 0 {
-			answer = bankplaid.AnswerNoEligibleAccounts // which writes the usage too
-		}
 		var (
 			completed              *bankplaid.CompletedLink
 			refused                *bankplaid.RefusedAttempt
@@ -1402,13 +1412,13 @@ func testStore_ConcurrentCompleteAndRefuse(t *testing.T, s bankplaid.Store) {
 		)
 		require.NoError(t, refuseErr)
 		requireStoredAttempt(t, s, refused.Attempt)
+		requireRecentLinks(t, s, user, base)
 		if completeErr == nil {
 			require.Equal(t, bankplaid.AnswerOK, refused.Attempt.Answer)
 			require.Equal(t, completed.Link.ID, refused.Attempt.LinkID)
 			require.Nil(t, refused.Removing)
 			requireState(t, s, c.item, bankplaid.ConnectionLinked)
 			requireLinked(t, s, user, 1)
-			requireRecentLinks(t, s, user, base)
 			continue
 		}
 		require.ErrorIs(t, completeErr, bankplaid.ErrAttemptAnswered)
@@ -1416,11 +1426,6 @@ func testStore_ConcurrentCompleteAndRefuse(t *testing.T, s bankplaid.Store) {
 		requireConnectionEqual(t, c.removing(base, base), refused.Removing)
 		requireStoredConnection(t, s, refused.Removing)
 		requireLinked(t, s, user, 0)
-		if answer == bankplaid.AnswerNoEligibleAccounts {
-			requireRecentLinks(t, s, user, base)
-		} else {
-			requireRecentLinks(t, s, user)
-		}
 	}
 }
 
@@ -1441,8 +1446,9 @@ func testStore_ConcurrentClaimAndRefuse(t *testing.T, s bankplaid.Store) {
 		require.Equal(t, bankplaid.AnswerDenied, refused.Attempt.Answer)
 		requireStoredAttempt(t, s, refused.Attempt)
 		// Either way the connection is to be removed, and one of the two is
-		// told so.
+		// told so. It was made, so it counts.
 		requireStoredConnection(t, s, c.removing(base, base))
+		requireRecentLinks(t, s, c.user, base)
 		if claimErr == nil {
 			require.Equal(t, c.item, refused.Attempt.ItemID)
 			requireConnectionEqual(t, c.removing(base, base), refused.Removing)
@@ -1484,50 +1490,49 @@ func testStore_ConcurrentRefusals(t *testing.T, s bankplaid.Store) {
 	requireRecentLinks(t, s, user, base)
 }
 
+// testStore_RecentLinks checks that a connection counts when it is claimed, once,
+// whatever its attempt is answered and whatever becomes of the link.
 func testStore_RecentLinks(t *testing.T, s bankplaid.Store) {
 	ctx := context.Background()
 	user := model.MustGenerateUserID()
 	institution := newInstitutionID()
+	var want []time.Time
+	claim := func() claimed {
+		t.Helper()
+		want = append(want, at(time.Duration(len(want)+1)*time.Minute))
+		c := mustClaim(t, s, user, want[len(want)-1])
+		requireRecentLinks(t, s, user, want...)
+		return c
+	}
 
-	_, completed := mustLink(t, s, user, institution, at(1*time.Minute))
-	requireRecentLinks(t, s, user, at(1*time.Minute))
-	_, completed = mustLink(t, s, user, institution, at(2*time.Minute))
-	require.NotNil(t, completed.Replaced)
-	requireRecentLinks(t, s, user, at(1*time.Minute), at(2*time.Minute))
-
-	// A refusal counts for no eligible accounts alone, where a connection to
-	// the bank was made.
-	for i, answer := range []bankplaid.Answer{
-		bankplaid.AnswerDenied, bankplaid.AnswerKYCRequired, bankplaid.AnswerLimitReached, bankplaid.AnswerInvalidPublicToken,
+	// Answered long after, it counts from when it was claimed.
+	later := at(time.Hour)
+	var link *bankplaid.BankLink
+	for range 2 { // a new link, and one carried over
+		completed, err := s.CompleteLink(ctx, claim().completion(institution, later), later)
+		require.NoError(t, err)
+		link = completed.Link
+		requireRecentLinks(t, s, user, want...)
+	}
+	for _, answer := range []bankplaid.Answer{
+		bankplaid.AnswerDenied, bankplaid.AnswerKYCRequired, bankplaid.AnswerLimitReached,
+		bankplaid.AnswerInvalidPublicToken, bankplaid.AnswerNoEligibleAccounts,
 	} {
-		now := at(time.Duration(3+i) * time.Minute)
-		c := mustClaim(t, s, user, now)
-		_, err := s.RefuseAttempt(ctx, user, c.key, answer, now)
-		require.NoError(t, err)
+		c := claim()
+		for range 2 {
+			_, err := s.RefuseAttempt(ctx, user, c.key, answer, later)
+			require.NoError(t, err)
+		}
+		requireRecentLinks(t, s, user, want...)
 	}
-	requireRecentLinks(t, s, user, at(1*time.Minute), at(2*time.Minute))
-	c := mustClaim(t, s, user, at(8*time.Minute))
-	for range 2 {
-		_, err := s.RefuseAttempt(ctx, user, c.key, bankplaid.AnswerNoEligibleAccounts, at(9*time.Minute))
-		require.NoError(t, err)
-	}
-	requireRecentLinks(t, s, user, at(1*time.Minute), at(2*time.Minute), at(9*time.Minute))
+	claim() // and is left unfinished
 	requireLinked(t, s, user, 1)
 
-	removed, err := s.RemoveLink(ctx, user, completed.Link.ID, completed.Link.ItemID)
+	removed, err := s.RemoveLink(ctx, user, link.ID, link.ItemID)
 	require.NoError(t, err)
 	require.True(t, removed)
-	requireRecentLinks(t, s, user, at(1*time.Minute), at(2*time.Minute), at(9*time.Minute))
-
-	// It counts for a user who never linked a bank as well.
-	other := mustClaim(t, s, model.MustGenerateUserID(), base)
-	_, err = s.RefuseAttempt(ctx, other.user, other.key, bankplaid.AnswerNoEligibleAccounts, base)
-	require.NoError(t, err)
-	requireRecentLinks(t, s, other.user, base)
-	requireLinked(t, s, other.user, 0)
-	mustLink(t, s, other.user, newInstitutionID(), at(time.Minute))
-	requireRecentLinks(t, s, other.user, base, at(time.Minute))
-	requireLinked(t, s, other.user, 1)
+	requireLinked(t, s, user, 0)
+	requireRecentLinks(t, s, user, want...)
 }
 
 func testStore_RecentLinksKeepsLast(t *testing.T, s bankplaid.Store) {

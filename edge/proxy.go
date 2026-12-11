@@ -62,13 +62,40 @@ func newEndpointOver(log *zap.Logger, config EndpointConfig, backend backend, bu
 		// stream, which a client takes for INTERNAL.
 		proxy: &httputil.ReverseProxy{
 			Rewrite:        func(r *httputil.ProxyRequest) { rewrite(r, scheme, config.Address) },
-			Transport:      backend,
+			Transport:      keepMetadata{backend},
 			ModifyResponse: modifyResponse,
 			ErrorHandler:   answerFailure,
 			BufferPool:     buffers,
 			ErrorLog:       newErrorLog(log, "Proxying reported a problem"),
 		},
 	}
+}
+
+// betweenNeighbours are the headers ReverseProxy strips from an answer because
+// HTTP says they are between neighbours, but that are metadata like any other
+// in gRPC. The others it strips are about the connection, which HTTP/2 has no
+// headers for, and Trailer, which is how HTTP announces trailers.
+var betweenNeighbours = []string{"Proxy-Authenticate", "Proxy-Authorization", "Te"}
+
+// keepMetadata is a backend that keeps those headers of an answer for
+// modifyResponse to put back, which is called with them already gone.
+type keepMetadata struct{ http.RoundTripper }
+
+func (k keepMetadata) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := k.RoundTripper.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	c := requestCall(r)
+	for _, name := range betweenNeighbours {
+		if values, ok := res.Header[name]; ok {
+			if c.stripped == nil {
+				c.stripped = http.Header{}
+			}
+			c.stripped[name] = values
+		}
+	}
+	return res, nil
 }
 
 // requestCall returns the call of a request the proxy step was given, which
@@ -112,6 +139,7 @@ func modifyResponse(res *http.Response) error {
 	c := requestCall(res.Request)
 	c.httpStatus = res.StatusCode
 	withoutDefaults(c.writer.Header())
+	maps.Copy(res.Header, c.stripped)
 
 	// Trailers the backend announced would be copied under their own names,
 	// mixing with headers of the same name. Without the announcement they go

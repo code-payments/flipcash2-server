@@ -127,5 +127,6 @@
 //     load balancer makes of it, as it was before there was an edge.
 //   - HTTP doesn't allow a few names in trailers, such as "authorization" and
 //     "content-type", so a backend's trailing metadata by such a name is
-//     dropped.
+//     dropped. Nor is metadata named "trailer" passed on, in either
+//     direction: in HTTP that announces trailers.
 package edge

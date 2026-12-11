@@ -98,12 +98,12 @@ func receiveAll(stream interface {
 // and metadata around them, ending with err.
 func answerAll(err error) func(*testBackend) {
 	decorate := func(stream grpc.ServerStream) {
-		stream.SetHeader(metadata.Pairs("x-header", "a", "x-header", "b", "x-header-bin", "\x00\xff", "x-both", "header"))
+		stream.SetHeader(metadata.Pairs("x-header", "a", "x-header", "b", "x-header-bin", "\x00\xff", "x-both", "header", "te", "x", "proxy-authenticate", "y", "proxy-authorization", "z"))
 		stream.SetTrailer(metadata.Pairs("x-trailer", "c", "x-trailer", "d", "x-trailer-bin", "\x01\xfe", "x-both", "trailer"))
 	}
 	return func(b *testBackend) {
 		b.unary = func(ctx context.Context, req *testgrpc.SimpleRequest) (*testgrpc.SimpleResponse, error) {
-			grpc.SetHeader(ctx, metadata.Pairs("x-header", "a", "x-header", "b", "x-header-bin", "\x00\xff", "x-both", "header"))
+			grpc.SetHeader(ctx, metadata.Pairs("x-header", "a", "x-header", "b", "x-header-bin", "\x00\xff", "x-both", "header", "te", "x", "proxy-authenticate", "y", "proxy-authorization", "z"))
 			grpc.SetTrailer(ctx, metadata.Pairs("x-trailer", "c", "x-trailer", "d", "x-trailer-bin", "\x01\xfe", "x-both", "trailer"))
 			return &testgrpc.SimpleResponse{Payload: req.Payload}, err
 		}

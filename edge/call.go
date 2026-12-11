@@ -45,9 +45,10 @@ type call struct {
 	request context.Context // the app's: done once the app gives up or is gone
 	timeout string          // the grpc-timeout header
 
-	endpoint   string // once routed
-	forwarded  bool   // handed to the endpoint's proxy
-	httpStatus int    // of the backend's answer, once there is one
+	endpoint   string      // once routed
+	forwarded  bool        // handed to the endpoint's proxy
+	httpStatus int         // of the backend's answer, once there is one
+	stripped   http.Header // of the backend's answer, see betweenNeighbours
 
 	cancel context.CancelFunc
 	body   io.Closer // the request's

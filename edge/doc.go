@@ -67,9 +67,10 @@
 // # What it guarantees
 //
 //   - All four kinds of call work, with their metadata, trailers, status and
-//     status details as they were sent, and an answer is passed on as it
-//     comes. So are grpc-timeout, which the backend enforces, and user-agent,
-//     which backends read the app's version from.
+//     status details as they were sent, but for a few names listed at the
+//     end. That includes grpc-timeout, which the backend enforces, and
+//     user-agent, which backends read the app's version from. An answer is
+//     passed on as it comes.
 //   - A call the app gives up on is cancelled at the backend.
 //   - Backends get exactly one x-forwarded-for value, the resolved address.
 //     What the app sent as one never reaches them.
@@ -132,4 +133,10 @@
 //     "content-type", so a backend's trailing metadata by such a name is
 //     dropped. Nor is metadata named "trailer" passed on, in either
 //     direction: in HTTP that announces trailers.
+//   - HTTP/2 forbids headers about the connection: "connection",
+//     "keep-alive", "proxy-connection", "transfer-encoding" and "upgrade".
+//     gRPC servers let metadata by most of those names through. Here it makes
+//     a request fail with INTERNAL, and is dropped from an answer.
+//   - "expect: 100-continue" is dropped from a request, and a "cookie" with
+//     several pairs arrives as one value for each, as HTTP/2 allows.
 package edge

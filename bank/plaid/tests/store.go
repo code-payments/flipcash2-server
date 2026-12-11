@@ -529,6 +529,8 @@ func testStore_ClaimAgainAfterAnswer(t *testing.T, s bankplaid.Store) {
 	// Once the connection is gone too, there is only the answer to go on. One
 	// Plaid still exchanges a token for is there to be disconnected again.
 	require.NoError(t, s.DeleteConnection(ctx, refused.item))
+	// It is the one connection all the same, and counts once.
+	requireRecentLinks(t, s, user, base, base)
 	before, err := s.GetAttempt(ctx, user, refused.key)
 	require.NoError(t, err)
 	_, err = s.ClaimConnection(ctx, refused.claim(), at(time.Minute))
@@ -536,6 +538,15 @@ func testStore_ClaimAgainAfterAnswer(t *testing.T, s bankplaid.Store) {
 	requireStoredConnection(t, s, refused.removing(at(time.Minute), at(time.Minute)))
 	requireStoredAttempt(t, s, before)
 	requireLinked(t, s, user, 1)
+	requireRecentLinks(t, s, user, base, base)
+
+	// Another connection for the attempt is another link.
+	other := newClaim(user)
+	other.key = refused.key
+	_, err = s.ClaimConnection(ctx, other.claim(), at(2*time.Minute))
+	require.ErrorIs(t, err, bankplaid.ErrAttemptConflict)
+	requireStoredConnection(t, s, other.removing(at(2*time.Minute), at(2*time.Minute)))
+	requireRecentLinks(t, s, user, base, base, at(2*time.Minute))
 }
 
 func testStore_ClaimedByAnotherAttempt(t *testing.T, s bankplaid.Store) {

@@ -330,7 +330,8 @@ type Store interface {
 	// this connection or has claimed another, which takes two requests with the
 	// same key at once. The connection is then recorded as being removed, due
 	// for cleanup at once, so it is not lost and no other attempt can claim it,
-	// and counts as a recent link as well.
+	// and counts as a recent link as well, unless the attempt had claimed it
+	// before it was deleted, which counted it.
 	// The caller disconnects it at Plaid, deletes it, and starts over from
 	// GetAttempt. Claiming it again for the attempt is ErrAttemptConflict
 	// again. ErrConnectionClaimed is returned instead where both are true, so

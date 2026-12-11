@@ -887,6 +887,26 @@ func testServer_CompleteKeyAnsweredMeanwhile(t *testing.T, deps serverDeps) {
 		})
 	}
 
+	// Answered by a request with the same public token, which is done with the
+	// connection, and has deleted it, when this one claims it. It is the one
+	// connection, so it counts once.
+	t.Run("same connection refused before ClaimConnection", func(t *testing.T) {
+		env := newServerEnv(t, deps)
+		u := env.newUser()
+		key := newKey()
+		publicToken, itemID := env.plaid.CreatePublicToken(creditOnly(env.newBank()))
+		env.beforeNext("ClaimConnection", func(context.Context) error {
+			env.requireCompletes(u, key, publicToken, completeNoEligibleAccounts)
+			env.requireDisconnected(itemID)
+			return nil
+		})
+		env.requireCompletes(u, key, publicToken, completeNoEligibleAccounts)
+		env.requireHooksUsed()
+		env.requireDisconnected(itemID)
+		requireLinked(t, env.store, u.id, 0)
+		requireRecentLinks(t, env.store, u.id, env.clock.Now())
+	})
+
 	// A resumed attempt, answered just before it looks at the connection it had
 	// claimed, which is then gone, being removed, or a link's. It is not read.
 	for name, tc := range map[string]struct {

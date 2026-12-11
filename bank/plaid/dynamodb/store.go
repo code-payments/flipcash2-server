@@ -81,7 +81,8 @@ import (
 //	                 its attempt could not take on is put as removing from the
 //	                 start, with #meta, and leaves the attempt as it is, so it
 //	                 carries the key of an attempt that names another
-//	                 connection or none.
+//	                 connection or none. One the attempt had claimed and is
+//	                 done with is put so too, without #meta: it was counted.
 //	CompleteLink     the link (put if there is none at the bank, or over the
 //	                 version read), the new connection (pending → linked), the
 //	                 attempt (answered, if it was not), for a new link #meta,
@@ -309,11 +310,13 @@ func (s *store) ClaimConnection(ctx context.Context, claim *bankplaid.Connection
 			return nil, inconsistent(claim.UserID, "attempt %s is unanswered and its connection %s is gone", claim.Attempt, claim.ItemID)
 		}
 		// The attempt got further without this connection, which nothing but
-		// this call knows of.
-		if err := s.transact(ctx,
-			types.TransactWriteItem{Put: s.putNewConnection(removing(connection, now))},
-			countLink,
-		); err != nil {
+		// this call knows of, or is done with it, and then it was counted when
+		// the attempt claimed it.
+		writes := []types.TransactWriteItem{{Put: s.putNewConnection(removing(connection, now))}}
+		if earlier.ItemID != claim.ItemID {
+			writes = append(writes, countLink)
+		}
+		if err := s.transact(ctx, writes...); err != nil {
 			return nil, err
 		}
 		return nil, bankplaid.ErrAttemptConflict

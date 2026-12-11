@@ -118,7 +118,10 @@ func (m *memory) ClaimConnection(_ context.Context, claim *bankplaid.ConnectionC
 		CleanupDueAt: &dueAt,
 	}).Clone()
 	m.connections[claim.ItemID] = connection
-	u.usage.RecentLinks = bankplaid.AddRecentLink(u.usage.RecentLinks, now)
+	if !recorded || attempt.ItemID != claim.ItemID {
+		// Otherwise it was counted when the attempt claimed it.
+		u.usage.RecentLinks = bankplaid.AddRecentLink(u.usage.RecentLinks, now)
+	}
 	if recorded {
 		remove(connection, now)
 		return nil, bankplaid.ErrAttemptConflict

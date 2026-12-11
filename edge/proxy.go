@@ -3,10 +3,12 @@ package edge
 import (
 	"crypto/tls"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 
 	"go.uber.org/zap"
@@ -90,8 +92,12 @@ func rewrite(r *httputil.ProxyRequest, scheme, address string) {
 			r.Out.Header[name] = values
 		}
 	}
+	// In any case: net/http sends a name as the map has it, and a check can
+	// have put one there that isn't in the canonical form.
+	maps.DeleteFunc(r.Out.Header, func(name string, _ []string) bool {
+		return strings.EqualFold(name, forwardedForHeader) || strings.EqualFold(name, internalrpc.APIKeyHeaderName)
+	})
 	r.Out.Header[forwardedForHeader] = []string{c.ClientAddr.String()}
-	r.Out.Header.Del(internalrpc.APIKeyHeaderName)
 
 	// gRPC clients send no trailers, and they could carry either header.
 	r.Out.Trailer = nil

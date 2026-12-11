@@ -848,6 +848,9 @@ func TestEdge_Checks(t *testing.T) {
 			case "tamper":
 				r.Header.Set("x-forwarded-for", "198.51.100.1")
 				r.Header.Set(internalrpc.APIKeyHeaderName, "key")
+				r.Header["x-forwarded-for"] = []string{"198.51.100.2"}
+				r.Header["X-FORWARDED-FOR"] = []string{"198.51.100.3"}
+				r.Header[internalrpc.APIKeyHeaderName] = []string{"key"}
 				r.Header.Set("x-added", "by a check")
 				r.URL.Path = duplexMethod
 				r.RequestURI = duplexMethod

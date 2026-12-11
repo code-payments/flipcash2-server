@@ -91,6 +91,8 @@ func RunStoreTests(t *testing.T, s bankplaid.Store, teardown func()) {
 
 		{"DeleteConnection", testStore_DeleteConnection},
 		{"CleanupListing", testStore_CleanupListing},
+		{"ClaimForCleanup", testStore_ClaimForCleanup},
+		{"ClaimForCleanupAtOnce", testStore_ClaimForCleanupAtOnce},
 
 		{"UsersAreIsolated", testStore_UsersAreIsolated},
 		{"ReturnsCopies", testStore_ReturnsCopies},
@@ -2206,6 +2208,99 @@ func testStore_CleanupListing(t *testing.T, s bankplaid.Store) {
 	requireListed(t, s, base, 10, replaced.item)
 }
 
+// testStore_ClaimForCleanup checks that a connection due is put off, and that
+// nothing else about it changes: it can still be linked, refused or deleted as
+// before.
+func testStore_ClaimForCleanup(t *testing.T, s bankplaid.Store) {
+	ctx := context.Background()
+	user := model.MustGenerateUserID()
+	claim := func(itemID string, asOf, until time.Time) *bankplaid.Connection {
+		t.Helper()
+		before, err := s.GetConnection(ctx, itemID)
+		require.NoError(t, err)
+		before.CleanupDueAt = &until
+		connection, err := s.ClaimForCleanup(ctx, itemID, asOf, until)
+		require.NoError(t, err)
+		requireConnectionEqual(t, before, connection)
+		requireStoredConnection(t, s, before)
+		return connection
+	}
+	refuse := func(itemID string, asOf time.Time) {
+		t.Helper()
+		before, beforeErr := s.GetConnection(ctx, itemID)
+		_, err := s.ClaimForCleanup(ctx, itemID, asOf, asOf.Add(time.Hour))
+		require.ErrorIs(t, err, bankplaid.ErrNotDueForCleanup)
+		after, afterErr := s.GetConnection(ctx, itemID)
+		require.Equal(t, beforeErr, afterErr)
+		if beforeErr == nil {
+			requireConnectionEqual(t, before, after)
+		}
+	}
+
+	// One being removed, due at base.
+	removing := mustClaim(t, s, user, at(-time.Hour))
+	_, err := s.RefuseAttempt(ctx, user, removing.key, bankplaid.AnswerDenied, base)
+	require.NoError(t, err)
+	refuse(removing.item, at(-time.Nanosecond))
+	claim(removing.item, base, at(time.Hour))
+	requireState(t, s, removing.item, bankplaid.ConnectionRemoving)
+	refuse(removing.item, base)
+	refuse(removing.item, at(time.Hour-time.Nanosecond))
+	requireListed(t, s, at(time.Hour-time.Nanosecond), 10)
+	requireListed(t, s, at(time.Hour), 10, removing.item)
+	claim(removing.item, at(2*time.Hour), at(3*time.Hour))
+	require.NoError(t, s.DeleteConnection(ctx, removing.item))
+	refuse(removing.item, at(24*time.Hour))
+	requireNoConnection(t, s, removing.item)
+
+	// Two pending, of which one is then linked and the other refused.
+	toLink := mustClaim(t, s, user, at(-bankplaid.PendingCleanupDelay))
+	toRefuse := mustClaim(t, s, user, at(-bankplaid.PendingCleanupDelay))
+	for _, c := range []claimed{toLink, toRefuse} {
+		refuse(c.item, at(-time.Nanosecond))
+		claim(c.item, base, at(time.Hour))
+		requireState(t, s, c.item, bankplaid.ConnectionPending)
+	}
+	_, err = s.CompleteLink(ctx, toLink.completion(newInstitutionID(), base), base)
+	require.NoError(t, err)
+	requireLinked(t, s, user, 1)
+	refused, err := s.RefuseAttempt(ctx, user, toRefuse.key, bankplaid.AnswerInvalidPublicToken, base)
+	require.NoError(t, err)
+	requireConnectionEqual(t, toRefuse.removing(at(-bankplaid.PendingCleanupDelay), base), refused.Removing)
+	requireListed(t, s, base, 10, toRefuse.item)
+
+	// One a link runs on is never due, nor is one that does not exist.
+	refuse(toLink.item, at(365*24*time.Hour))
+	requireState(t, s, toLink.item, bankplaid.ConnectionLinked)
+	for _, itemID := range []string{newItemID(), ""} {
+		refuse(itemID, at(365*24*time.Hour))
+		requireNoConnection(t, s, itemID)
+	}
+}
+
+func testStore_ClaimForCleanupAtOnce(t *testing.T, s bankplaid.Store) {
+	ctx := context.Background()
+	user := model.MustGenerateUserID()
+	for range 10 {
+		c := mustClaim(t, s, user, at(-bankplaid.PendingCleanupDelay))
+		errs := make([]error, 5)
+		var fs []func()
+		for i := range errs {
+			fs = append(fs, func() { _, errs[i] = s.ClaimForCleanup(ctx, c.item, base, at(time.Hour)) })
+		}
+		together(fs...)
+		got := 0
+		for _, err := range errs {
+			if err == nil {
+				got++
+				continue
+			}
+			require.ErrorIs(t, err, bankplaid.ErrNotDueForCleanup)
+		}
+		require.Equal(t, 1, got)
+	}
+}
+
 func testStore_UsersAreIsolated(t *testing.T, s bankplaid.Store) {
 	ctx := context.Background()
 	a, b := model.MustGenerateUserID(), model.MustGenerateUserID()
@@ -2375,6 +2470,11 @@ func testStore_ReturnsCopies(t *testing.T, s bankplaid.Store) {
 		scribbleConnection(due[0])
 		return true
 	}, listedTimeout, listedInterval)
+	requireStoredConnection(t, s, want)
+	taken, err := s.ClaimForCleanup(ctx, want.ItemID, at(2*time.Minute), at(time.Hour))
+	require.NoError(t, err)
+	want = taken.Clone()
+	scribbleConnection(taken)
 	requireStoredConnection(t, s, want)
 	refusedUser := copyOf(user)
 	refused, err := s.RefuseAttempt(ctx, refusedUser, newKey(), bankplaid.AnswerDenied, base)

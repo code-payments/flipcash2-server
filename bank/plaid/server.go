@@ -228,6 +228,14 @@
 // The server disconnects a connection only when the store says it is one to
 // remove, never because of what Plaid or a client sent.
 //
+// The Worker cleans up what is left behind (worker.go): those connections, and
+// the ones whose CompleteBankLink stopped part-way and did not finish within
+// PendingCleanupDelay, however often it was retried. The attempt of the latter
+// is given up on, so a retry after that is INVALID_PUBLIC_TOKEN and the user
+// links the bank again. Until they are cleaned up Flipcash can still reach
+// accounts the user takes to be disconnected. Only a connection that was
+// exchanged for and never recorded is out of its reach (see "Linking a bank").
+//
 // # Failures
 //
 // Every failure is Internal and logged as a warning, whether or not it may
@@ -238,10 +246,6 @@
 //   - Anything about an account or routing number that changed, which a webhook
 //     tells (AUTH DEFAULT_UPDATE). It is logged as a warning, and nothing here
 //     uses the numbers. Payouts will have to stop using the old ones.
-//   - The worker that finishes with connections left behind
-//     (Store.GetConnectionsDueForCleanup): the ones that could not be
-//     disconnected, and the ones claimed by an attempt that was never retried.
-//     Until there is one, they stay connected at Plaid.
 //   - Rate limiting of the RPCs. IsRateLimited limits only how often banks are
 //     linked. A client that keeps listing a link Plaid does not answer about
 //     has it read each time.
@@ -257,7 +261,17 @@
 // NewServer. Losing the KMS key, or pointing the cipher at another, makes every
 // stored token unreadable: no link could then be read, or disconnected.
 //
-// It also mounts WebhookHandler at a public https address, and sets that address
+// It also runs a Worker over the same store, cipher and client, on one server or
+// all of them, so that process needs the Plaid credentials and the right to
+// decrypt with the KMS key. A minute is often enough for it to look.
+//
+// Every process that serves or cleans up one set of tables calls Plaid with the
+// same client ID and environment, for as long as the tables live. Plaid does not
+// document what it answers about a token of another client's, and should that be
+// that the Item is gone, the server and the Worker would take the bank for
+// disconnected and forget a connection that still works.
+//
+// It mounts WebhookHandler at a public https address, and sets that address
 // as plaid.LinkConfig.Webhook before any bank is linked: a connection keeps the
 // address it was linked with, none for one linked without, and nothing here
 // changes it later. Its path has a long random part, kept out of this
@@ -553,7 +567,7 @@ func (s *Server) RemoveBankLink(ctx context.Context, req *bankplaidpb.RemoveBank
 			if err != nil {
 				return struct{}{}, err
 			}
-			if err := s.removeAtPlaid(work, connection); err != nil {
+			if err := removeAtPlaid(work, s.tokens, s.plaidAPI, connection); err != nil {
 				return struct{}{}, err
 			}
 			if _, err := s.store.RemoveLink(work, userID, linkID, link.ItemID); err != nil {

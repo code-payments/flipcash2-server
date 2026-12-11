@@ -333,6 +333,18 @@ func (m *memory) GetConnectionsDueForCleanup(_ context.Context, asOf time.Time, 
 	return due[:min(len(due), max(limit, 0))], nil
 }
 
+func (m *memory) ClaimForCleanup(_ context.Context, itemID string, asOf, until time.Time) (*bankplaid.Connection, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	connection, ok := m.connections[itemID]
+	if !ok || connection.CleanupDueAt == nil || connection.CleanupDueAt.After(asOf) {
+		return nil, bankplaid.ErrNotDueForCleanup
+	}
+	connection.CleanupDueAt = &until
+	return connection.Clone(), nil
+}
+
 // remove marks a connection held as being removed, due for cleanup at now.
 func remove(c *bankplaid.Connection, now time.Time) {
 	c.State = bankplaid.ConnectionRemoving

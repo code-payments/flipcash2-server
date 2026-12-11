@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
@@ -540,7 +541,7 @@ func TestBankPlaid_DynamoDBConflicts(t *testing.T) {
 			err = cancelledTransaction(len(input.TransactItems))
 		case *dynamodb.TransactGetItemsInput:
 			err = cancelledTransaction(len(input.TransactItems))
-		case *dynamodb.PutItemInput, *dynamodb.DeleteItemInput:
+		case *dynamodb.PutItemInput, *dynamodb.DeleteItemInput, *dynamodb.UpdateItemInput:
 			err = &types.TransactionConflictException{}
 		default:
 			return nil
@@ -601,6 +602,10 @@ func TestBankPlaid_DynamoDBConflicts(t *testing.T) {
 		}},
 		{"remove", func() error {
 			_, err := s.RemoveLink(ctx, user, linked.Link.ID, linked.Link.ItemID)
+			return err
+		}},
+		{"claim for cleanup", func() error {
+			_, err := s.ClaimForCleanup(ctx, removing.ItemID, now, now.Add(time.Hour))
 			return err
 		}},
 		{"delete", func() error { return s.DeleteConnection(ctx, removing.ItemID) }},
@@ -812,4 +817,48 @@ func completionOf(c *bankplaid.Connection, institutionID string) *bankplaid.Link
 		}},
 		ReadAt: time.Now(),
 	}
+}
+
+// TestBankPlaid_DynamoDBUnreadableConnection checks that a connection due for
+// cleanup that cannot be read does not hide the ones behind it, nor take up the
+// room of one, and is named.
+func TestBankPlaid_DynamoDBUnreadableConnection(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	user := model.MustGenerateUserID()
+
+	var connections []*bankplaid.Connection
+	for range 4 {
+		connections = append(connections, mustClaim(t, s, user))
+	}
+	for _, damaged := range []int{0, 2} {
+		_, err := testEnv.Client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:        aws.String(connectionsTable),
+			Key:              s.connectionKey(connections[damaged].ItemID).key,
+			UpdateExpression: aws.String("REMOVE " + attrClaimedAt),
+		})
+		require.NoError(t, err)
+	}
+
+	asOf := time.Now().Add(2 * bankplaid.PendingCleanupDelay)
+	for limit, want := range map[int][]string{
+		1:  {connections[1].ItemID},
+		2:  {connections[1].ItemID, connections[3].ItemID},
+		10: {connections[1].ItemID, connections[3].ItemID},
+	} {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			due, err := s.GetConnectionsDueForCleanup(ctx, asOf, limit)
+			require.ErrorContains(c, err, connections[0].ItemID)
+			if limit > 1 {
+				require.ErrorContains(c, err, connections[2].ItemID)
+			}
+			var got []string
+			for _, connection := range due {
+				got = append(got, connection.ItemID)
+			}
+			require.Equal(c, want, got)
+		}, 5*time.Second, 20*time.Millisecond, "limit %d", limit)
+	}
+	_, err := s.GetConnection(ctx, connections[0].ItemID)
+	require.ErrorContains(t, err, connections[0].ItemID)
 }

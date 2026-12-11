@@ -52,6 +52,10 @@ var (
 	// ErrConnectionInUse is returned by DeleteConnection for a connection
 	// that is not being removed.
 	ErrConnectionInUse = errors.New("bank connection is in use")
+
+	// ErrNotDueForCleanup is returned by ClaimForCleanup for a connection that
+	// is not due, or not there.
+	ErrNotDueForCleanup = errors.New("bank connection is not due for cleanup")
 )
 
 // ConnectionClaim is what ClaimConnection records: the connection a public
@@ -440,6 +444,20 @@ type Store interface {
 	// CleanupDueAt is at or before asOf, longest due first: the ones pending
 	// that no attempt finished, and the ones being removed that are not yet
 	// gone at Plaid. It is eventually consistent, so one may be listed for a
-	// moment after it was dealt with. Nothing works through them yet.
+	// moment after it was dealt with. The Worker works through them.
+	//
+	// An error may come with connections, which are due all the same. One that
+	// cannot be read is left out, so that it does not hide the others, and the
+	// error names it.
 	GetConnectionsDueForCleanup(ctx context.Context, asOf time.Time, limit int) ([]*Connection, error)
+
+	// ClaimForCleanup takes a connection on for cleanup: it moves its
+	// CleanupDueAt on to until, which is after asOf, and returns the connection
+	// as it stands. Of those who ask at once only one gets it, and should they
+	// not finish, it is due again at until. Nothing else about the connection
+	// changes, so an attempt can still finish with one that is pending.
+	//
+	// ErrNotDueForCleanup is returned, and nothing is written, for one that is
+	// not due at asOf, which one a link runs on never is, or does not exist.
+	ClaimForCleanup(ctx context.Context, itemID string, asOf, until time.Time) (*Connection, error)
 }

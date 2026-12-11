@@ -113,6 +113,17 @@ func RunServerTests(t *testing.T, accounts account.Store, store bankplaid.Store,
 		{"WebhookNotLogged", testServer_WebhookNotLogged},
 
 		{"TokensNotLogged", testServer_TokensNotLogged},
+
+		{"WorkerLeftOver", testServer_WorkerLeftOver},
+		{"WorkerAbandoned", testServer_WorkerAbandoned},
+		{"WorkerRetriedMeanwhile", testServer_WorkerRetriedMeanwhile},
+		{"WorkerTriesAgain", testServer_WorkerTriesAgain},
+		{"WorkerStuck", testServer_WorkerStuck},
+		{"WorkersAtOnce", testServer_WorkersAtOnce},
+		{"WorkerStart", testServer_WorkerStart},
+		{"WorkerStopped", testServer_WorkerStopped},
+		{"WorkerDamagedRecords", testServer_WorkerDamagedRecords},
+		{"WorkerMetrics", testServer_WorkerMetrics},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.run(t, deps)

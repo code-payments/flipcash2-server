@@ -54,6 +54,11 @@ type serverEnv struct {
 	*hooks
 	calls *callRecorder
 
+	// worker is the cleanup worker, over the server's store, cipher and Plaid,
+	// hooks included. newWorker returns one like it over another store.
+	worker    *bankplaid.Worker
+	newWorker func(store bankplaid.Store) *bankplaid.Worker
+
 	// plaid is the fake of Plaid, nil in an env on another one (see
 	// newServerEnvOn).
 	plaid    *plaidtest.Server
@@ -133,14 +138,20 @@ func newServerEnvOn(
 	requesterIP := func(context.Context) (netip.Addr, error) { return netip.MustParseAddr("203.0.113.7"), nil }
 	// The Kyc server reads a profile only to submit, which no test here does.
 	kycServer := coinbase.NewServer(log, authz, env.accounts, nil, env.kycStore, coinbaseFake.Client(), requesterIP)
+	tokens := &hookedCipher{TokenCipher: deps.tokens, hooks: env.hooks}
+	plaidAPI := &hookedAPI{API: newPlaid(log), hooks: env.hooks}
+	env.newWorker = func(store bankplaid.Store) *bankplaid.Worker {
+		return bankplaid.NewWorker(log, &hookedStore{Store: store, hooks: env.hooks}, tokens, plaidAPI, bankplaid.WithWorkerClock(clock.Now))
+	}
+	env.worker = env.newWorker(deps.store)
 	bankServer := bankplaid.NewServer(
 		log,
 		authz,
 		env.accounts,
 		coinbase.NewStatusReader(env.kycStore, coinbaseFake.Client()),
 		&hookedStore{Store: deps.store, hooks: env.hooks},
-		&hookedCipher{TokenCipher: deps.tokens, hooks: env.hooks},
-		&hookedAPI{API: newPlaid(log), hooks: env.hooks},
+		tokens,
+		plaidAPI,
 		append([]bankplaid.ServerOption{bankplaid.WithClock(clock.Now)}, opts...)...,
 	)
 	cc := testutil.RunGRPCServer(t, log,
@@ -667,6 +678,16 @@ func (s *hookedStore) GetConnection(ctx context.Context, itemID string) (*bankpl
 
 func (s *hookedStore) DeleteConnection(ctx context.Context, itemID string) error {
 	return hookedErr(s.hooks, ctx, "DeleteConnection", func() error { return s.Store.DeleteConnection(ctx, itemID) })
+}
+
+func (s *hookedStore) GetConnectionsDueForCleanup(ctx context.Context, asOf time.Time, limit int) ([]*bankplaid.Connection, error) {
+	return hooked(s.hooks, ctx, "GetConnectionsDueForCleanup", func() ([]*bankplaid.Connection, error) {
+		return s.Store.GetConnectionsDueForCleanup(ctx, asOf, limit)
+	})
+}
+
+func (s *hookedStore) ClaimForCleanup(ctx context.Context, itemID string, asOf, until time.Time) (*bankplaid.Connection, error) {
+	return hooked(s.hooks, ctx, "ClaimForCleanup", func() (*bankplaid.Connection, error) { return s.Store.ClaimForCleanup(ctx, itemID, asOf, until) })
 }
 
 type hookedAPI struct {

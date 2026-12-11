@@ -106,6 +106,8 @@ func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store
 		{"RemoveAtOnce", testSandbox_RemoveAtOnce},
 		{"RemoveWhileListed", testSandbox_RemoveWhileListed},
 
+		{"Worker", testSandbox_Worker},
+
 		{"WebhookCodes", testSandbox_WebhookCodes},
 		{"WebhookLoginRequired", testSandbox_WebhookLoginRequired},
 		{"WebhookLoginRepaired", testSandbox_WebhookLoginRepaired},

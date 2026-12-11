@@ -292,13 +292,13 @@ func (s *Server) refuseNoEligibleAccounts(ctx context.Context, log *zap.Logger, 
 // nothing for nil.
 //
 // It fails nothing: one it could not remove keeps that mark, and its access
-// token, for a cleanup worker.
+// token, for the Worker.
 func (s *Server) disconnect(ctx context.Context, log *zap.Logger, connection *Connection) {
 	if connection == nil || connection.State != ConnectionRemoving {
 		return
 	}
 	log = log.With(zap.String("item_id", connection.ItemID))
-	if err := s.removeAtPlaid(ctx, connection); err != nil {
+	if err := removeAtPlaid(ctx, s.tokens, s.plaidAPI, connection); err != nil {
 		log.Warn("Failed to disconnect a bank connection at plaid; it is left to be cleaned up", zap.Error(err))
 		return
 	}
@@ -309,12 +309,12 @@ func (s *Server) disconnect(ctx context.Context, log *zap.Logger, connection *Co
 
 // removeAtPlaid removes a connection at Plaid. One already gone there is
 // removed.
-func (s *Server) removeAtPlaid(ctx context.Context, connection *Connection) error {
-	accessToken, err := s.tokens.Decrypt(ctx, connection.Owner(), connection.AccessToken)
+func removeAtPlaid(ctx context.Context, tokens TokenCipher, plaidAPI plaid.API, connection *Connection) error {
+	accessToken, err := tokens.Decrypt(ctx, connection.Owner(), connection.AccessToken)
 	if err != nil {
 		return err
 	}
-	if err := s.plaidAPI.RemoveItem(ctx, accessToken); err != nil && !plaid.IsItemNotFound(err) {
+	if err := plaidAPI.RemoveItem(ctx, accessToken); err != nil && !plaid.IsItemNotFound(err) {
 		return fmt.Errorf("removing bank connection at plaid: %w", err)
 	}
 	return nil

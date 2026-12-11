@@ -72,8 +72,8 @@ import (
 //
 // A write that changes one record is a conditional write of that item: a read
 // of a link recorded (RecordRead), a disconnect announced for one recorded or
-// cleared (RecordDisconnect, ClearDisconnect), and a connection deleted
-// (DeleteConnection). The rest change records that must agree, across the two
+// cleared (RecordDisconnect, ClearDisconnect), and a connection taken on for
+// cleanup or deleted (ClaimForCleanup, DeleteConnection). The rest change records that must agree, across the two
 // tables, and each is one TransactWriteItems:
 //
 //	ClaimConnection  the connection and the attempt, each put only if there is
@@ -104,8 +104,8 @@ import (
 // the write is conditioned on what was read. A link's version starts again at 1
 // when the bank is linked anew after a removal, so a link is conditioned on its
 // ID too. #meta is conditioned on its version, which every link added or
-// removed moves. The deletion of a connection needs no read first, since its
-// condition is all there is to decide.
+// removed moves. Taking on or deleting a connection needs no read first, since
+// its condition is all there is to decide.
 //
 // A write is lost when a condition fails, or when DynamoDB cancels it for
 // overlapping another transaction (TransactionConflict), which the SDK does
@@ -120,7 +120,9 @@ import (
 //
 // A request the SDK sends again after losing the response is recognised by
 // DynamoDB from the ClientRequestToken the SDK sets. A caller that repeats a
-// call is answered from the attempt.
+// call is answered from the attempt. A ClaimForCleanup sent again finds the
+// connection put off already and is not given it: no one works on it, and it
+// is due again at the time the first one set.
 const (
 	// cleanupIndex is the sparse GSI backing GetConnectionsDueForCleanup.
 	cleanupIndex = "by_cleanup"
@@ -710,20 +712,52 @@ func (s *store) GetConnectionsDueForCleanup(ctx context.Context, asOf time.Time,
 		// The range key is the due time, so the query is longest due first.
 		Limit: aws.Int32(int32(min(limit, math.MaxInt32))),
 	})
+	var failed error
 	for pages.HasMorePages() && len(due) < limit {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			failed = errors.Join(failed, err)
+			break
 		}
 		for _, item := range page.Items {
 			connection, err := connectionFromItem(item)
 			if err != nil {
-				return nil, err
+				failed = errors.Join(failed, err)
+				continue
 			}
 			due = append(due, connection)
 		}
 	}
-	return due[:min(len(due), limit)], nil
+	return due[:min(len(due), limit)], failed
+}
+
+func (s *store) ClaimForCleanup(ctx context.Context, itemID string, asOf, until time.Time) (*bankplaid.Connection, error) {
+	if itemID == "" {
+		return nil, bankplaid.ErrNotDueForCleanup // DynamoDB refuses an empty key
+	}
+	return untilDecided(ctx, "claim bank connection for cleanup", func() (*bankplaid.Connection, error) {
+		out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:                aws.String(s.connectionsTable),
+			Key:                      s.connectionKey(itemID).key,
+			UpdateExpression:         aws.String("SET #due = :until"),
+			ConditionExpression:      aws.String("#due <= :asOf"),
+			ExpressionAttributeNames: map[string]string{"#due": attrCleanupDueAt},
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":asOf":  avTime(asOf),
+				":until": avTime(until),
+			},
+			ReturnValues: types.ReturnValueAllNew,
+		})
+		// The condition is the whole decision, and fails too where there is no
+		// due time, so its failure is the answer and not a race.
+		var failed *types.ConditionalCheckFailedException
+		if errors.As(err, &failed) {
+			return nil, bankplaid.ErrNotDueForCleanup
+		} else if err != nil {
+			return nil, asLostRace(err)
+		}
+		return connectionFromItem(out.Attributes)
+	})
 }
 
 // untilDecided runs try until it returns anything but errLostRace, waiting
@@ -1232,7 +1266,7 @@ func connectionFromItem(item map[string]types.AttributeValue) (*bankplaid.Connec
 		c.CleanupDueAt = &dueAt
 	}
 	if d.err != nil {
-		return nil, fmt.Errorf("stored bank connection: %w", d.err)
+		return nil, fmt.Errorf("stored bank connection %q: %w", c.ItemID, d.err)
 	}
 	return c, nil
 }

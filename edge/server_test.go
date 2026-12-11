@@ -1053,7 +1053,7 @@ func TestNewServer_RefusesABadSetup(t *testing.T) {
 
 	t.Setenv("GODEBUG", "http2debug=0")
 	require.NoError(t, build(good))
-	for _, value := range []string{"http2debug=1", "gctrace=0,http2debug=2"} {
+	for _, value := range []string{"http2debug=1", "gctrace=0,http2debug=2", "gctrace=0, http2debug=2", "http2debug=10"} {
 		t.Setenv("GODEBUG", value)
 		require.Error(t, build(good), value)
 	}

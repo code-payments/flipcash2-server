@@ -43,12 +43,12 @@ func (l *errorLog) Write(line []byte) (int, error) {
 }
 
 // checkDebugLogging refuses the GODEBUG settings that make net/http write
-// every header's value, and at level 2 every body, to the standard logger.
+// every header's value, and at level 2 every body, to the standard logger. It
+// looks for them as net/http does: anywhere in the variable.
 func checkDebugLogging() error {
-	for setting := range strings.SplitSeq(os.Getenv("GODEBUG"), ",") {
-		if strings.HasPrefix(setting, "http2debug=") && setting != "http2debug=0" {
-			return errors.New("GODEBUG has http2debug set, which logs headers and bodies")
-		}
+	setting := os.Getenv("GODEBUG")
+	if strings.Contains(setting, "http2debug=1") || strings.Contains(setting, "http2debug=2") {
+		return errors.New("GODEBUG has http2debug set, which logs headers and bodies")
 	}
 	return nil
 }

@@ -40,8 +40,8 @@ var (
 // itself, with no load balancer in between, and change nothing else.
 type backend interface {
 	// RoundTrip sends one call, as http.RoundTripper describes. The call is
-	// in progress until the response's body is closed. Cancelling its context
-	// ends it at once, whatever it is waiting for.
+	// in progress until the response's body is closed or its context ends,
+	// which ends it at once, whatever it is waiting for.
 	http.RoundTripper
 
 	// Close ends every call still in progress and releases the connections.
@@ -152,17 +152,22 @@ func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Go's client stops looking at the context once the response has begun. A
 	// call that is waiting for the app's next message, or for a peer that
 	// takes in no more, would go on until something else happened on the
-	// connection. Closing the response's body is what resets the stream. It
-	// is closed only once, because each time Go tells the peer again that it
-	// may send as much more as was left unread.
-	body := &pooledBody{ReadCloser: resp.Body}
-	body.close = sync.OnceValue(resp.Body.Close)
-	unwatch := context.AfterFunc(req.Context(), func() { body.close() })
-	body.done = sync.OnceFunc(func() {
-		unwatch()
-		p.done(conn)
+	// connection. Closing the response's body is what resets the stream. The
+	// place is given back then too, and not only by the caller's Close, which
+	// a handler that panics never gets to.
+	//
+	// It all happens only once, also because each time the body is closed Go
+	// tells the peer again that it may send as much more as was left unread.
+	body := resp.Body
+	end := sync.OnceValue(func() error {
+		defer p.done(conn)
+		return body.Close()
 	})
-	resp.Body = body
+	resp.Body = &pooledBody{
+		ReadCloser: body,
+		end:        end,
+		unwatch:    context.AfterFunc(req.Context(), func() { end() }),
+	}
 	return resp, nil
 }
 
@@ -170,13 +175,13 @@ func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
 // when it is closed.
 type pooledBody struct {
 	io.ReadCloser
-	close func() error
-	done  func()
+	end     func() error
+	unwatch func() bool // stops waiting for the call's context
 }
 
 func (b *pooledBody) Close() error {
-	defer b.done()
-	return b.close()
+	b.unwatch()
+	return b.end()
 }
 
 // acquire returns a connection with a place reserved on it for one call,

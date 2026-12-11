@@ -230,6 +230,23 @@ func TestPool_CancellingEndsACallInProgress(t *testing.T) {
 	}
 }
 
+// As when the handler reading the response panicked.
+func TestPool_ResponseNeverClosedGivesItsPlaceBack(t *testing.T) {
+	backend := newHoldServer(t, 250, nil)
+	p := newTestPool(t, backend.Addr().String(), 4)
+	p.idleTimeout = 100 * time.Millisecond
+	for _, path := range []string{"/hold", "/quick"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		for range 8 {
+			_, err := poolRequest(ctx, p, path)
+			require.NoError(t, err)
+		}
+		cancel()
+		requireNoCalls(t, p)
+	}
+	require.Eventually(t, func() bool { return backend.openConns() == 0 }, waitFor, tick)
+}
+
 // A peer that never answers Go's PINGs leaves the places of reset streams
 // taken. The connection must neither go over the cap nor stay open for good.
 func TestPool_ClosesAConnectionWithNoCallsAndNoFreePlaces(t *testing.T) {

@@ -888,6 +888,33 @@ func TestEdge_Checks(t *testing.T) {
 	edge.requireNothingLeft(t, backend.wireListener)
 }
 
+type panickingWriter struct{ http.ResponseWriter }
+
+func (w panickingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (panickingWriter) Write([]byte) (int, error)     { panic("writing") }
+
+// A panic while an answer is being copied, here from a writer a check put in
+// front of the real one.
+func TestEdge_PanicWhileAnsweringLeavesNothingBehind(t *testing.T) {
+	address := startHTTPBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", grpcContentType)
+		w.Write([]byte("an answer"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	edge := startEdge(t, backendConfig(address), WithChecks(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(panickingWriter{w}, r)
+		})
+	}))
+	for range 5 {
+		_, err := callKinds["two-way streaming"](testContext(t), edge.client)
+		require.Equal(t, codes.Internal, status.Code(err), err)
+	}
+	require.Equal(t, 5, edge.logs.FilterMessageSnippet("panicked").Len())
+	edge.requireNothingLeft(t)
+}
+
 // An app that doesn't read its stream holds up nobody else on the connection
 // it shares with them, nor do calls a backend doesn't take in.
 func TestEdge_SlowCallsDontStallOthers(t *testing.T) {

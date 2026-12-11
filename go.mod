@@ -16,7 +16,7 @@ require (
 	github.com/aws/smithy-go v1.29.0
 	github.com/buckket/go-blurhash v1.1.0
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261211003933-4c8eec9bd3cc
+	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261211134855-7702158ea930
 	github.com/code-payments/ocp-protobuf-api v1.20.0
 	github.com/code-payments/ocp-server v1.30.1-0.20261202000332-448e1d901892
 	github.com/devsisters/go-applereceipt v0.0.0-20240805020915-fa22a0160fc2
@@ -128,5 +128,3 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261123191846-1e707ab9fbc2 // indirect
 )
-
-replace github.com/code-payments/flipcash2-protobuf-api => ../flipcash2-protobuf-api

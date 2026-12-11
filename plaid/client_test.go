@@ -181,7 +181,7 @@ func TestCreateLinkToken_IOS(t *testing.T) {
 		"auth": map[string]any{
 			"auth_type_select_enabled":        false,
 			"automated_microdeposits_enabled": false,
-			"instant_match_enabled":           true,
+			"instant_match_enabled":           false,
 			"same_day_microdeposits_enabled":  false,
 			"instant_microdeposits_enabled":   false,
 			"reroute_to_credentials":          "OFF",
@@ -396,6 +396,7 @@ func TestGetAccounts(t *testing.T) {
 			Mask:                "0000",
 			Type:                plaid.AccountTypeDepository,
 			Subtype:             "checking",
+			Balances:            plaid.AccountBalances{ISOCurrencyCode: plaid.CurrencyUSD},
 		},
 		{
 			AccountID: "acct-2",
@@ -516,7 +517,13 @@ func TestErrors_Predicates(t *testing.T) {
 	}{
 		{mk(400, plaid.ErrorTypeItemError, "ITEM_NOT_FOUND"), plaid.IsItemNotFound, false},
 		{mk(400, plaid.ErrorTypeItemError, "ITEM_LOGIN_REQUIRED"), plaid.IsItemLoginRequired, false},
-		{mk(400, plaid.ErrorTypeItemError, "ITEM_LOCKED"), plaid.IsItemLocked, false},
+		{mk(400, plaid.ErrorTypeItemError, "ITEM_CONCURRENTLY_DELETED"), plaid.IsItemNotFound, false},
+		{mk(400, plaid.ErrorTypeItemError, "ITEM_LOCKED"), plaid.IsActionRequiredAtBank, false},
+		{mk(400, plaid.ErrorTypeItemError, "PASSWORD_RESET_REQUIRED"), plaid.IsActionRequiredAtBank, false},
+		{mk(400, plaid.ErrorTypeItemError, "USER_SETUP_REQUIRED"), plaid.IsActionRequiredAtBank, false},
+		{mk(400, plaid.ErrorTypeItemError, "ITEM_NOT_SUPPORTED"), plaid.IsUnsupported, false},
+		{mk(400, plaid.ErrorTypeInstitutionError, "INSTITUTION_NO_LONGER_SUPPORTED"), plaid.IsUnsupported, false},
+		{mk(400, plaid.ErrorTypeInvalidInput, "USER_PERMISSION_REVOKED"), plaid.IsUserPermissionRevoked, false},
 		{mk(400, plaid.ErrorTypeItemError, "NO_ACCOUNTS"), plaid.IsNoAccounts, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_PUBLIC_TOKEN"), plaid.IsInvalidPublicToken, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_ACCESS_TOKEN"), plaid.IsInvalidAccessToken, false},
@@ -528,6 +535,9 @@ func TestErrors_Predicates(t *testing.T) {
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_API_KEYS"), plaid.IsConfigError, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "UNAUTHORIZED_ENVIRONMENT"), plaid.IsConfigError, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_PRODUCT"), plaid.IsConfigError, false},
+		{mk(400, plaid.ErrorTypeInvalidRequest, "INVALID_FIELD"), plaid.IsConfigError, false},
+		{mk(429, plaid.ErrorTypeRateLimitExceeded, "CREDITS_EXHAUSTED"), plaid.IsConfigError, false},
+		{mk(429, plaid.ErrorTypeRateLimitExceeded, "TRIAL_CONNECTION_LIMIT"), plaid.IsConfigError, false},
 		{mk(500, plaid.ErrorTypeAPIError, "INTERNAL_SERVER_ERROR"), plaid.IsRetryable, true},
 	} {
 		t.Run(plaid.ErrorCode(tc.err)+fmt.Sprint(tc.err.(*plaid.Error).StatusCode), func(t *testing.T) {
@@ -538,11 +548,13 @@ func TestErrors_Predicates(t *testing.T) {
 
 	other := mk(400, plaid.ErrorTypeItemError, "ITEM_LOGIN_REQUIRED")
 	for _, p := range []func(error) bool{
-		plaid.IsItemNotFound, plaid.IsItemLocked, plaid.IsNoAccounts, plaid.IsInvalidPublicToken,
-		plaid.IsInvalidAccessToken, plaid.IsRateLimited, plaid.IsInstitutionDown, plaid.IsConfigError,
+		plaid.IsItemNotFound, plaid.IsActionRequiredAtBank, plaid.IsUnsupported, plaid.IsUserPermissionRevoked,
+		plaid.IsNoAccounts, plaid.IsInvalidPublicToken, plaid.IsInvalidAccessToken, plaid.IsRateLimited,
+		plaid.IsInstitutionDown, plaid.IsConfigError,
 	} {
 		assert.False(t, p(other))
 	}
+	assert.False(t, plaid.IsRateLimited(mk(429, plaid.ErrorTypeRateLimitExceeded, "CREDITS_EXHAUSTED")), "a plan that ran out does not pass with time")
 
 	assert.Equal(t, "", plaid.ErrorCode(errors.New("not plaid")))
 	assert.True(t, plaid.IsRetryable(errors.New("transport failure")))

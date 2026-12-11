@@ -50,7 +50,10 @@ type Item struct {
 	InstitutionName string `json:"institution_name"`
 	Webhook         string `json:"webhook"`
 	// AuthMethod is how the Item's Auth data was obtained, e.g.
-	// INSTANT_AUTH or INSTANT_MATCH.
+	// AuthMethodInstantAuth. It is the Item's, not each account's, so it is
+	// only worth checking right after linking: at an Instant Match bank an
+	// update can clear or change it without any account being verified
+	// (observed in the Sandbox).
 	AuthMethod string `json:"auth_method"`
 	// Error is set when the Item needs attention (see Item.Error.Err).
 	Error             *ItemError `json:"error"`
@@ -84,8 +87,18 @@ func (e *ItemError) Err() error {
 	return &Error{Type: e.ErrorType, Code: e.ErrorCode}
 }
 
+// AuthMethodInstantAuth is Item.AuthMethod for accounts verified by the user
+// signing in to their bank, the one way Flipcash's Link policy allows.
+const AuthMethodInstantAuth = "INSTANT_AUTH"
+
 // Account is one of an Item's accounts, as /accounts/get reports it. Only
-// identifying fields are decoded; balances are not.
+// identifying fields and the currency are decoded; amounts are not.
+//
+// Plaid does not narrow the accounts to the ones Flipcash links: an Item can
+// carry other types and other currencies, and Plaid issues processor tokens
+// for some of them (money market, HSA and cash management accounts, and
+// accounts in euros, all observed in the Sandbox). A caller checks Type,
+// Subtype and Balances.ISOCurrencyCode itself.
 type Account struct {
 	// AccountID changes when Plaid cannot reconcile the account with the
 	// bank, and differs on every Item (see the package doc).
@@ -98,7 +111,19 @@ type Account struct {
 	Mask                string      `json:"mask"`
 	Type                AccountType `json:"type"`
 	Subtype             string      `json:"subtype"`
+	// Balances carries the account's currency, and no amount.
+	Balances AccountBalances `json:"balances"`
 }
+
+// AccountBalances is what is decoded of an account's balances.
+type AccountBalances struct {
+	// ISOCurrencyCode is the account's currency, e.g. CurrencyUSD; empty
+	// when Plaid has no ISO 4217 code for it.
+	ISOCurrencyCode string `json:"iso_currency_code"`
+}
+
+// CurrencyUSD is US dollars, the one currency Flipcash links.
+const CurrencyUSD = "USD"
 
 // Accounts is the result of /accounts/get: the accounts the user shares,
 // and the Item.

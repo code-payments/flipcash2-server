@@ -143,11 +143,13 @@ func (c *Client) GetInstitution(ctx context.Context, institutionID string) (*Ins
 
 // CreateProcessorToken creates a processor token for one account on an
 // Item, for the payment processor processor (Plaid's name for it, e.g.
-// "dwolla"). Each account on an Item has its own, and asking for one again
-// returns the same token. An account no longer on the Item, or one that
-// cannot move money (anything but checking and savings, say), is
-// INVALID_ACCOUNT_ID, an Item in error fails with its error, and a processor
-// not enabled for Flipcash in Plaid's Dashboard is INVALID_PRODUCT.
+// "dwolla"). Each account on an Item has its own. Asking for one again
+// returns the same token, but concurrent first calls for an account may each
+// get a different one, so a caller creates it once and keeps it. An account
+// no longer on the Item, or one that cannot move money (a CD or a credit
+// card, or one Plaid could not verify), is INVALID_ACCOUNT_ID, an Item in
+// error fails with its error, and a processor not enabled for Flipcash in
+// Plaid's Dashboard is INVALID_PRODUCT.
 func (c *Client) CreateProcessorToken(ctx context.Context, accessToken, accountID, processor string) (string, error) {
 	return trace(ctx, "CreateProcessorToken", func() (string, error) {
 		if err := requireNonEmpty("access token", accessToken); err != nil {

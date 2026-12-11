@@ -110,7 +110,7 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	assert.Equal(t, sandboxInstitutionID, item.InstitutionID)
 	assert.Nil(t, item.Error)
 	// How the accounts were verified is known as soon as they are linked.
-	assert.Equal(t, "INSTANT_AUTH", item.AuthMethod)
+	assert.Equal(t, plaid.AuthMethodInstantAuth, item.AuthMethod)
 
 	inst, err := c.GetInstitution(ctx, item.InstitutionID)
 	require.NoError(t, err)
@@ -122,6 +122,7 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	require.NotEmpty(t, accounts.Accounts)
 	for _, a := range accounts.Accounts {
 		assert.NotEmpty(t, a.AccountID)
+		assert.Equal(t, plaid.CurrencyUSD, a.Balances.ISOCurrencyCode)
 	}
 
 	update, err := c.CreateUpdateLinkToken(ctx, "plaid-sandbox-test-user", exchange.AccessToken, plaid.PlatformIOS)
@@ -185,6 +186,11 @@ func TestSandbox_ProcessorTokens(t *testing.T) {
 	again, err := c.CreateProcessorToken(ctx, exchange.AccessToken, checking.AccountID, processor)
 	require.NoError(t, err)
 	assert.Contains(t, tokens, again, "asking again returns the same token")
+
+	// Plaid gives one for accounts Flipcash does not link, too.
+	moneyMarket := depositoryAccount(t, c, exchange.AccessToken, "money market")
+	_, err = c.CreateProcessorToken(ctx, exchange.AccessToken, moneyMarket.AccountID, processor)
+	assert.NoError(t, err, "money market")
 
 	// An account on another Item, and one that cannot move money.
 	_, other := sandboxItem(t, c, sandbox, sandboxInstitutionID)

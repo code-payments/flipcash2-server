@@ -72,7 +72,7 @@ func TestFake_LinkFlow(t *testing.T) {
 	assert.Equal(t, "https://app.example.com/plaid/oauth", reqs[0].RedirectURI)
 	assert.Empty(t, reqs[0].AndroidPackageName)
 	assert.Empty(t, reqs[0].AccessToken)
-	assert.Equal(t, true, reqs[0].Auth["instant_match_enabled"])
+	assert.Equal(t, false, reqs[0].Auth["instant_match_enabled"])
 	assert.Equal(t, false, reqs[0].Auth["same_day_microdeposits_enabled"])
 
 	exchange := link(t, s, api, plaidtest.ItemSpec{
@@ -87,6 +87,7 @@ func TestFake_LinkFlow(t *testing.T) {
 	assert.Equal(t, exchange.ItemID, item.ItemID)
 	assert.Equal(t, plaidtest.DefaultInstitutionID, item.InstitutionID)
 	assert.Equal(t, plaidtest.DefaultInstitutionName, item.InstitutionName)
+	assert.Equal(t, plaid.AuthMethodInstantAuth, item.AuthMethod)
 	assert.Nil(t, item.Error)
 	assert.Nil(t, item.ConsentExpirationTime)
 
@@ -259,6 +260,132 @@ func TestFake_Accounts(t *testing.T) {
 	assert.True(t, plaid.IsNoAccounts(err))
 	_, err = api.GetItem(ctx, exchange.AccessToken)
 	require.NoError(t, err)
+}
+
+// TestFake_RelinkedBank checks that a bank linked again is another Item with
+// other account IDs, and that only a TAN bank's accounts are known again.
+func TestFake_RelinkedBank(t *testing.T) {
+	s, api, _ := newFake(t)
+	ctx := context.Background()
+	for institutionID, persistent := range map[string]bool{
+		plaidtest.TANInstitutionID:     true,
+		plaidtest.DefaultInstitutionID: false,
+	} {
+		spec := plaidtest.ItemSpec{
+			InstitutionID: institutionID,
+			Accounts:      []plaidtest.AccountSpec{{}, {Subtype: plaid.AccountSubtypeSavings}},
+		}
+		first, second := link(t, s, api, spec), link(t, s, api, spec)
+		assert.NotEqual(t, first.ItemID, second.ItemID)
+		before, err := api.GetAccounts(ctx, first.AccessToken)
+		require.NoError(t, err)
+		after, err := api.GetAccounts(ctx, second.AccessToken)
+		require.NoError(t, err)
+		for i, mask := range []string{"0000", "1111"} {
+			assert.Equal(t, mask, before.Accounts[i].Mask)
+			assert.Equal(t, mask, after.Accounts[i].Mask)
+			assert.NotEqual(t, before.Accounts[i].AccountID, after.Accounts[i].AccountID)
+			assert.Equal(t, persistent, before.Accounts[i].PersistentAccountID != "")
+			assert.Equal(t, before.Accounts[i].PersistentAccountID, after.Accounts[i].PersistentAccountID)
+		}
+		assert.Equal(t, persistent, before.Accounts[0].PersistentAccountID != before.Accounts[1].PersistentAccountID)
+	}
+
+	// So is an account dropped and shared again on the same Item.
+	exchange := link(t, s, api, plaidtest.ItemSpec{InstitutionID: plaidtest.TANInstitutionID, Accounts: []plaidtest.AccountSpec{{}, {}}})
+	before, err := api.GetAccounts(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	s.RemoveAccount(exchange.ItemID, before.Accounts[1].AccountID)
+	s.AddAccount(exchange.ItemID, plaidtest.AccountSpec{Mask: before.Accounts[1].Mask})
+	after, err := api.GetAccounts(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	assert.NotEqual(t, before.Accounts[1].AccountID, after.Accounts[1].AccountID)
+	assert.Equal(t, before.Accounts[1].PersistentAccountID, after.Accounts[1].PersistentAccountID)
+}
+
+func TestFake_UpdatePublicToken(t *testing.T) {
+	s, api, _ := newFake(t)
+	ctx := context.Background()
+	exchange := link(t, s, api, plaidtest.ItemSpec{})
+
+	again, err := api.ExchangePublicToken(ctx, s.CreateUpdatePublicToken(exchange.ItemID))
+	require.NoError(t, err)
+	assert.Equal(t, exchange.ItemID, again.ItemID)
+	assert.Equal(t, exchange.AccessToken, again.AccessToken)
+}
+
+// TestFake_UnusableAccounts checks that the fake lets through what Plaid
+// does: accounts Flipcash must refuse itself, and one nothing marks until a
+// processor token is asked for.
+func TestFake_UnusableAccounts(t *testing.T) {
+	s, api, _ := newFake(t)
+	ctx := context.Background()
+	exchange := link(t, s, api, plaidtest.ItemSpec{
+		AuthMethod: "INSTANT_MATCH",
+		Accounts: []plaidtest.AccountSpec{
+			{Currency: "EUR"},
+			{Subtype: "money market"},
+			{NotPayable: true},
+			{Type: plaid.AccountTypeCredit, Subtype: "credit card"},
+		},
+	})
+	accounts, err := api.GetAccounts(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	assert.Equal(t, "INSTANT_MATCH", accounts.Item.AuthMethod)
+	for i, want := range []struct {
+		currency string
+		payable  bool
+	}{{"EUR", true}, {"USD", true}, {"USD", false}, {"USD", false}} {
+		assert.Equal(t, want.currency, accounts.Accounts[i].Balances.ISOCurrencyCode)
+		_, err := api.CreateProcessorToken(ctx, exchange.AccessToken, accounts.Accounts[i].AccountID, "dwolla")
+		if want.payable {
+			assert.NoError(t, err)
+		} else {
+			assert.True(t, plaid.IsCode(err, plaid.CodeInvalidAccountID))
+		}
+	}
+}
+
+func TestFake_LoseNextAnswer(t *testing.T) {
+	s, api, _ := newFake(t)
+	ctx := context.Background()
+
+	// The exchange landed, so trying again answers with the same Item.
+	publicToken, itemID := s.CreatePublicToken(plaidtest.ItemSpec{})
+	s.LoseNextAnswer("/item/public_token/exchange")
+	_, err := api.ExchangePublicToken(ctx, publicToken)
+	require.Error(t, err)
+	assert.Empty(t, plaid.ErrorCode(err))
+	assert.True(t, plaid.IsRetryable(err))
+	exchange, err := api.ExchangePublicToken(ctx, publicToken)
+	require.NoError(t, err)
+	assert.Equal(t, itemID, exchange.ItemID)
+
+	// It waits for its endpoint.
+	s.LoseNextAnswer("/item/remove")
+	_, err = api.GetItem(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	assert.Error(t, api.RemoveItem(ctx, exchange.AccessToken))
+	assert.True(t, s.IsItemRemoved(itemID))
+	assert.True(t, plaid.IsItemNotFound(api.RemoveItem(ctx, exchange.AccessToken)))
+
+	assert.Panics(t, func() { s.LoseNextAnswer("/not/an/endpoint") })
+}
+
+func TestFake_FailNextOn(t *testing.T) {
+	s, api, _ := newFake(t)
+	ctx := context.Background()
+	exchange := link(t, s, api, plaidtest.ItemSpec{})
+
+	s.FailNextOn("/accounts/get", plaid.CodePasswordResetRequired)
+	_, err := api.GetItem(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	_, err = api.GetAccounts(ctx, exchange.AccessToken)
+	assert.True(t, plaid.IsActionRequiredAtBank(err))
+	_, err = api.GetAccounts(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+
+	assert.Panics(t, func() { s.FailNextOn("/not/an/endpoint", plaid.CodeItemLocked) })
 }
 
 func TestFake_ProcessorTokens(t *testing.T) {

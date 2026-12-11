@@ -8,9 +8,11 @@
 // reads, updates and removes the Item through the API, and the test changes
 // the Item underneath it as the bank, the user or Plaid would: SetItemError,
 // ClearItemError, SetConsentExpirationTime, ChangeAccountID, AddAccount,
-// RemoveAccount and RemoveItem. FailNext and FailNextStatus make the next
-// request fail. LinkTokenRequests and ProcessorTokens show what was asked
-// for. It is deterministic: IDs, tokens and request IDs come from counters,
+// RemoveAccount and RemoveItem. CreateUpdatePublicToken gives the public
+// token Link returns from an update. FailNext, FailNextOn and FailNextStatus
+// make a request fail before it does anything; LoseNextAnswer lets it take
+// effect and drops the answer. LinkTokenRequests and ProcessorTokens show
+// what was asked for. It is deterministic: IDs, tokens and request IDs come from counters,
 // time from an injectable clock.
 //
 // What follows Plaid's docs:
@@ -33,19 +35,26 @@
 //   - /processor/token/create for an account not on the Item is
 //     INVALID_ACCOUNT_ID; /institutions/get_by_id for an unknown
 //     institution is INVALID_INSTITUTION.
-//   - persistent_account_id is sent only for accounts that have one.
+//   - persistent_account_id is sent only for accounts that have one. By
+//     default it is made from the bank and the mask, so linking a bank again
+//     finds the same accounts under new account IDs, as at Sandbox's Chase.
 //
 // What was observed in Plaid's Sandbox and its docs do not say:
 //
 //   - A new link's auth.reroute_to_credentials may be anything but OFF only
-//     with same-day micro-deposits or Database Insights on; otherwise it is
-//     INVALID_FIELD.
+//     with same-day micro-deposits on, and auth.database_insights_enabled
+//     may not be true at all; otherwise it is INVALID_FIELD.
 //   - Exchanging a public token again before it expires returns the same
 //     access token and Item; once the Item is removed, it is
-//     INVALID_PUBLIC_TOKEN.
+//     INVALID_PUBLIC_TOKEN. The public token of an update exchanges to the
+//     Item updated and its access token.
 //   - /processor/token/create returns the same token for the same account
 //     and processor, fails with the Item's error when it is in one, and is
-//     INVALID_ACCOUNT_ID for an account other than checking or savings.
+//     INVALID_ACCOUNT_ID for an account that cannot move money: a CD or a
+//     credit card, say, or one Plaid could not verify (AccountSpec.
+//     NotPayable). Money market, HSA and cash management accounts, and
+//     accounts in other currencies, do get one, so code that must not use
+//     them has to refuse them itself.
 //
 // Where the fake decides what Plaid's docs leave open:
 //
@@ -56,7 +65,10 @@
 //   - /link/token/create in update mode does not care whether the Item is
 //     in error; it refuses only a removed or unknown Item.
 //   - Link itself is not modelled: CreatePublicToken stands for a user
-//     finishing Link, and the account hooks stand for an update.
+//     finishing Link, and the account hooks stand for an update. So a test
+//     can leave an Item with no accounts, which Link does not let a user do.
+//   - Concurrent first calls to /processor/token/create for one account all
+//     get the same token, where Plaid may give each its own.
 package plaidtest
 
 import (
@@ -118,6 +130,7 @@ type item struct {
 	institutionID     string
 	webhook           string
 	accounts          []*account
+	authMethod        string
 	err               *errorSpec
 	consentExpiration *time.Time
 	removed           bool
@@ -129,6 +142,8 @@ type account struct {
 	name, officialName, mask string
 	accountType              plaid.AccountType
 	subtype                  string
+	currency                 string
+	notPayable               bool
 }
 
 type publicToken struct {
@@ -143,9 +158,14 @@ type errorSpec struct {
 	code      string
 }
 
+// failure is what a request meets instead of, or after, being handled.
 type failure struct {
-	spec    *errorSpec
-	rawBody bool
+	// endpoint is the path it is for; empty for any.
+	endpoint string
+	spec     *errorSpec
+	rawBody  bool
+	// loseAnswer handles the request and then drops the connection.
+	loseAnswer bool
 }
 
 // Option configures a Server.
@@ -218,15 +238,22 @@ type AccountSpec struct {
 	// Name defaults to "Plaid Checking" or "Plaid Saving".
 	Name         string
 	OfficialName string
-	// Mask defaults to the next four digits of a counter.
+	// Mask defaults to the first of 0000, 1111, 2222, ... no other account
+	// on the Item has, as Sandbox's test user's accounts are numbered.
 	Mask string
 	// Type defaults to depository.
 	Type plaid.AccountType
 	// Subtype defaults to checking.
 	Subtype string
+	// Currency is the account's ISO currency code. It defaults to USD.
+	Currency string
+	// NotPayable makes it an account Plaid gives no processor token for,
+	// with nothing in /accounts/get to tell, as the accounts a user shares
+	// but does not verify at an Instant Match bank are.
+	NotPayable bool
 	// PersistentAccountID is the account's persistent ID; empty for one
-	// made up at a TAN institution, and none elsewhere. NoPersistentID
-	// gives none at a TAN institution too.
+	// made from the bank and the mask at a TAN institution, and none
+	// elsewhere. NoPersistentID gives none at a TAN institution too.
 	PersistentAccountID string
 	NoPersistentID      bool
 }
@@ -238,6 +265,8 @@ type ItemSpec struct {
 	InstitutionID string
 	// Accounts default to one checking account.
 	Accounts []AccountSpec
+	// AuthMethod is the Item's auth_method. It defaults to INSTANT_AUTH.
+	AuthMethod string
 	// Webhook is the Item's webhook URL.
 	Webhook string
 }
@@ -259,30 +288,47 @@ func (s *Server) CreatePublicToken(spec ItemSpec) (publicTokenValue string, item
 	if spec.InstitutionID == "" {
 		spec.InstitutionID = DefaultInstitutionID
 	}
-	inst, ok := s.institutions[spec.InstitutionID]
-	if !ok {
+	if _, ok := s.institutions[spec.InstitutionID]; !ok {
 		panic(fmt.Sprintf("plaidtest: unknown institution %q", spec.InstitutionID))
 	}
 	if len(spec.Accounts) == 0 {
 		spec.Accounts = []AccountSpec{{}}
 	}
+	if spec.AuthMethod == "" {
+		spec.AuthMethod = plaid.AuthMethodInstantAuth
+	}
 
 	it := &item{
 		id:            s.nextID("item"),
 		institutionID: spec.InstitutionID,
+		authMethod:    spec.AuthMethod,
 		webhook:       spec.Webhook,
 	}
 	for _, a := range spec.Accounts {
-		it.accounts = append(it.accounts, s.newAccount(a, inst.tan))
+		it.accounts = append(it.accounts, s.newAccount(it, a))
 	}
 	s.items[it.id] = it
-
-	token := s.nextID("public-sandbox")
-	s.publicTokens[token] = &publicToken{itemID: it.id, expires: s.now().Add(PublicTokenLifetime)}
-	return token, it.id
+	return s.newPublicToken(it.id), it.id
 }
 
-func (s *Server) newAccount(spec AccountSpec, tan bool) *account {
+// CreateUpdatePublicToken returns the public token Link returns when a user
+// finishes an update of an Item. Nothing needs it: it exchanges to the same
+// Item and access token. It is here to test that sending it as if a new bank
+// had been linked does no harm.
+func (s *Server) CreateUpdatePublicToken(itemID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.newPublicToken(s.mustItem(itemID).id)
+}
+
+func (s *Server) newPublicToken(itemID string) string {
+	token := s.nextID("public-sandbox")
+	s.publicTokens[token] = &publicToken{itemID: itemID, expires: s.now().Add(PublicTokenLifetime)}
+	return token
+}
+
+// newAccount makes an account to be added to it.
+func (s *Server) newAccount(it *item, spec AccountSpec) *account {
 	a := &account{
 		id:           s.nextID("acct"),
 		persistentID: spec.PersistentAccountID,
@@ -291,6 +337,11 @@ func (s *Server) newAccount(spec AccountSpec, tan bool) *account {
 		mask:         spec.Mask,
 		accountType:  spec.Type,
 		subtype:      spec.Subtype,
+		currency:     spec.Currency,
+		notPayable:   spec.NotPayable,
+	}
+	if a.currency == "" {
+		a.currency = plaid.CurrencyUSD
 	}
 	if a.accountType == "" {
 		a.accountType = plaid.AccountTypeDepository
@@ -305,15 +356,29 @@ func (s *Server) newAccount(spec AccountSpec, tan bool) *account {
 		}
 	}
 	if a.mask == "" {
-		a.mask = fmt.Sprintf("%04d", s.counter%10000)
+		a.mask = it.unusedMask()
 	}
-	if a.persistentID == "" && tan && !spec.NoPersistentID {
-		a.persistentID = s.nextID("persistent")
+	if a.persistentID == "" && s.institutions[it.institutionID].tan {
+		a.persistentID = fmt.Sprintf("persistent-%s-%s", it.institutionID, a.mask)
 	}
 	if spec.NoPersistentID {
 		a.persistentID = ""
 	}
 	return a
+}
+
+// unusedMask returns the first of 0000, 1111, 2222, ... that no account on
+// the Item has.
+func (it *item) unusedMask() string {
+	used := make(map[string]bool, len(it.accounts))
+	for _, a := range it.accounts {
+		used[a.mask] = true
+	}
+	for n := 0; ; n++ {
+		if mask := fmt.Sprintf("%04d", n*1111); !used[mask] {
+			return mask
+		}
+	}
 }
 
 // SetItemError puts an Item into the error code (ITEM_LOGIN_REQUIRED,
@@ -366,7 +431,7 @@ func (s *Server) AddAccount(itemID string, spec AccountSpec) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	it := s.mustItem(itemID)
-	a := s.newAccount(spec, s.institutions[it.institutionID].tan)
+	a := s.newAccount(it, spec)
 	it.accounts = append(it.accounts, a)
 	return a.id
 }
@@ -423,6 +488,33 @@ func (s *Server) FailNext(code string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failures = append(s.failures, failure{spec: spec})
+}
+
+// FailNextOn is FailNext for the next request to endpoint, a path such as
+// "/accounts/get", whatever other requests come before it. It panics on an
+// endpoint the fake does not serve.
+func (s *Server) FailNextOn(endpoint, code string) {
+	spec := mustErrorSpec(code)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mustEndpoint(endpoint)
+	s.failures = append(s.failures, failure{endpoint: endpoint, spec: spec})
+}
+
+// LoseNextAnswer lets the next request to endpoint take effect and then
+// drops its connection, so the caller gets a transport error for a write
+// that landed. It panics on an endpoint the fake does not serve.
+func (s *Server) LoseNextAnswer(endpoint string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mustEndpoint(endpoint)
+	s.failures = append(s.failures, failure{endpoint: endpoint, loseAnswer: true})
+}
+
+func (s *Server) mustEndpoint(endpoint string) {
+	if _, ok := s.handlers()[endpoint]; !ok {
+		panic(fmt.Sprintf("plaidtest: unknown endpoint %q", endpoint))
+	}
 }
 
 // FailNextStatus makes the next request fail with HTTP status and a body
@@ -527,30 +619,38 @@ func (s *Server) nextID(prefix string) string {
 // knownErrors are the codes FailNext and SetItemError take, with the
 // error_type and HTTP status Plaid's error reference gives each.
 var knownErrors = map[string]errorSpec{
-	plaid.CodeItemNotFound:             {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeItemLoginRequired:        {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeItemLocked:               {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeNoAccounts:               {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeAccessNotGranted:         {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	"NO_AUTH_ACCOUNTS":                 {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
-	plaid.CodeInvalidPublicToken:       {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidAccessToken:       {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidAccountID:         {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidInstitution:       {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidAPIKeys:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInvalidProduct:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
-	plaid.CodeInstitutionDown:          {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	plaid.CodeInstitutionNotResponding: {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	plaid.CodeInstitutionNotAvailable:  {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
-	"RATE_LIMIT":                       {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"ITEM_GET_LIMIT":                   {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"ACCOUNTS_LIMIT":                   {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
-	"INVALID_FIELD":                    {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
-	"MISSING_FIELDS":                   {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
-	"UNKNOWN_FIELDS":                   {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
-	"NOT_FOUND":                        {http.StatusNotFound, plaid.ErrorTypeInvalidRequest, ""},
-	plaid.CodeInternalServerError:      {http.StatusInternalServerError, plaid.ErrorTypeAPIError, ""},
-	plaid.CodePlannedMaintenance:       {http.StatusServiceUnavailable, plaid.ErrorTypeAPIError, ""},
+	plaid.CodeItemNotFound:                 {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemLoginRequired:            {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemLocked:                   {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodePasswordResetRequired:        {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeUserSetupRequired:            {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemNotSupported:             {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeItemConcurrentlyDeleted:      {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeUserPermissionRevoked:        {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeNoAccounts:                   {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeAccessNotGranted:             {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	"NO_AUTH_ACCOUNTS":                     {http.StatusBadRequest, plaid.ErrorTypeItemError, ""},
+	plaid.CodeInvalidPublicToken:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidAccessToken:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidAccountID:             {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidInstitution:           {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidAPIKeys:               {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidProduct:               {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInstitutionDown:              {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionNotResponding:     {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionNotAvailable:      {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeInstitutionNoLongerSupported: {http.StatusBadRequest, plaid.ErrorTypeInstitutionError, ""},
+	plaid.CodeCreditsExhausted:             {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	plaid.CodeTrialConnectionLimit:         {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"RATE_LIMIT":                           {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"ITEM_GET_LIMIT":                       {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"ACCOUNTS_LIMIT":                       {http.StatusTooManyRequests, plaid.ErrorTypeRateLimitExceeded, ""},
+	"INVALID_FIELD":                        {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	"MISSING_FIELDS":                       {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	"UNKNOWN_FIELDS":                       {http.StatusBadRequest, plaid.ErrorTypeInvalidRequest, ""},
+	"NOT_FOUND":                            {http.StatusNotFound, plaid.ErrorTypeInvalidRequest, ""},
+	plaid.CodeInternalServerError:          {http.StatusInternalServerError, plaid.ErrorTypeAPIError, ""},
+	plaid.CodePlannedMaintenance:           {http.StatusServiceUnavailable, plaid.ErrorTypeAPIError, ""},
 }
 
 func mustErrorSpec(code string) *errorSpec {

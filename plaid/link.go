@@ -18,23 +18,28 @@ import (
 //     (additional_consented_products) so it can be added later without
 //     sending the user back through Link;
 //   - depository checking and savings accounts only (account_filters);
-//   - accounts verified only by the user signing in to their bank: Instant
-//     Auth, and Instant Match (sign-in plus account and routing numbers,
-//     matched against the mask the bank returns). Instant Auth has no
-//     switch: it is Link's default flow. Every flow that verifies without a
-//     sign-in, or by deposits, is off: Auth Type Select, Automated
-//     Micro-deposits, Instant Micro-deposits, Same-Day Micro-deposits, and
-//     Database Match / Database Insights. Reroute to Credentials, which
-//     sends a user from manual entry to signing in, is OFF: with those
-//     flows off there is no manual entry to be sent from, and Plaid refuses
-//     any other value then (INVALID_FIELD, observed in the Sandbox).
+//   - accounts verified only by Instant Auth, the user signing in to their
+//     bank, which has no switch: it is Link's default flow. Instant Match
+//     (sign-in plus typed account and routing numbers) is off, at the cost
+//     of the banks only it covers, some 800 to Instant Auth's 9,000: it
+//     verifies one account per Item however many the user shares, the
+//     others get no processor token, and nothing in /accounts/get tells
+//     them apart (observed in the Sandbox). Link tells a user who picks
+//     such a bank that it is not supported. Every flow that verifies
+//     without a sign-in, or by deposits, is off too: Auth Type Select,
+//     Automated Micro-deposits, Instant Micro-deposits, Same-Day
+//     Micro-deposits, and Database Match / Database Insights. Reroute to
+//     Credentials, which sends a user from manual entry to signing in, is
+//     OFF: with those flows off there is no manual entry to be sent from,
+//     and Plaid refuses any other value then (INVALID_FIELD, observed in
+//     the Sandbox).
 //
 // Two of those are not fully in this request's hands. Plaid documents that
 // when the Dashboard's Account Verification pane is enabled, its settings
 // override this auth object; and Database Match / Database Insights are
 // deprecated in favour of Database Auth, which is switched on only in that
-// pane. So the Plaid Dashboard must leave Database Auth and the
-// micro-deposit flows off, and should not manage Auth through that pane.
+// pane. So the Plaid Dashboard must leave Instant Match, Database Auth and
+// the micro-deposit flows off, and should not manage Auth through that pane.
 //
 // Update mode (CreateUpdateLinkToken) sends no products and no auth object
 // (Plaid says update mode takes no product-specific parameters), sets
@@ -183,7 +188,6 @@ func (c *Client) CreateLinkToken(ctx context.Context, clientUserID string, platf
 		req.AdditionalConsentedProducts = linkConsentedProducts
 		req.Webhook = c.link.Webhook
 		req.Auth = &linkTokenAuthOptions{
-			InstantMatchEnabled:  true,
 			RerouteToCredentials: linkRerouteToCredential,
 		}
 		return c.createLinkToken(ctx, req)

@@ -34,16 +34,29 @@ const (
 	CodeItemLoginRequired = "ITEM_LOGIN_REQUIRED"
 	// The bank locked the user's login; they unlock it at the bank.
 	CodeItemLocked = "ITEM_LOCKED"
+	// The user must reset their password at the bank.
+	CodePasswordResetRequired = "PASSWORD_RESET_REQUIRED"
+	// The user must finish something at the bank, such as setting up online
+	// access, before Plaid can reach their accounts.
+	CodeUserSetupRequired = "USER_SETUP_REQUIRED"
+	// Plaid cannot support the user's accounts at this bank.
+	CodeItemNotSupported = "ITEM_NOT_SUPPORTED"
+	// The user revoked access at my.plaid.com. Update mode may restore the
+	// Item; Plaid says to remove it when a link token for that is refused.
+	CodeUserPermissionRevoked = "USER_PERMISSION_REVOKED"
+	// The Item was removed while the request was in progress.
+	CodeItemConcurrentlyDeleted = "ITEM_CONCURRENTLY_DELETED"
 	// No open account is left on the Item (closed, revoked, or churned).
 	CodeNoAccounts = "NO_ACCOUNTS"
 	// The user did not grant an OAuth permission the request needs.
 	CodeAccessNotGranted = "ACCESS_NOT_GRANTED"
 
-	// The public token is unknown, expired, or already exchanged.
+	// The public token is unknown or expired, or its Item was removed.
 	CodeInvalidPublicToken = "INVALID_PUBLIC_TOKEN"
 	// The access token is unknown or from another environment.
 	CodeInvalidAccessToken = "INVALID_ACCESS_TOKEN"
-	// The account ID is not one of the Item's accounts (any more).
+	// The account ID is not one of the Item's accounts (any more), or, for a
+	// processor token, the account cannot move money.
 	CodeInvalidAccountID = "INVALID_ACCOUNT_ID"
 	// The institution ID does not exist.
 	CodeInvalidInstitution = "INVALID_INSTITUTION"
@@ -51,6 +64,9 @@ const (
 	CodeInstitutionDown          = "INSTITUTION_DOWN"
 	CodeInstitutionNotResponding = "INSTITUTION_NOT_RESPONDING"
 	CodeInstitutionNotAvailable  = "INSTITUTION_NOT_AVAILABLE"
+	// Plaid no longer supports the bank, or not the way the Item connects
+	// to it. It does not pass with time.
+	CodeInstitutionNoLongerSupported = "INSTITUTION_NO_LONGER_SUPPORTED"
 
 	CodeInvalidAPIKeys                  = "INVALID_API_KEYS"
 	CodeUnauthorizedEnvironment         = "UNAUTHORIZED_ENVIRONMENT"
@@ -60,6 +76,10 @@ const (
 	CodeIncompatibleAPIVersion          = "INCOMPATIBLE_API_VERSION"
 	CodeInvalidConfiguration            = "INVALID_CONFIGURATION"
 	CodeInstitutionRegistrationRequired = "INSTITUTION_REGISTRATION_REQUIRED"
+	// Flipcash's Plaid plan has run out of calls or connections. Plaid types
+	// them RATE_LIMIT_EXCEEDED, but they do not pass with time.
+	CodeCreditsExhausted     = "CREDITS_EXHAUSTED"
+	CodeTrialConnectionLimit = "TRIAL_CONNECTION_LIMIT"
 
 	CodeInternalServerError = "INTERNAL_SERVER_ERROR"
 	CodePlannedMaintenance  = "PLANNED_MAINTENANCE"
@@ -139,21 +159,47 @@ func IsCode(err error, code string) bool {
 	return ok && e.Code == code
 }
 
-// IsItemNotFound reports whether the Item is gone at Plaid.
-func IsItemNotFound(err error) bool { return IsCode(err, CodeItemNotFound) }
+// IsItemNotFound reports whether the Item is gone at Plaid, including one
+// removed while the request was in progress.
+func IsItemNotFound(err error) bool {
+	return IsCode(err, CodeItemNotFound) || IsCode(err, CodeItemConcurrentlyDeleted)
+}
 
 // IsItemLoginRequired reports whether the user must sign in again in update
 // mode.
 func IsItemLoginRequired(err error) bool { return IsCode(err, CodeItemLoginRequired) }
 
-// IsItemLocked reports whether the bank locked the user's login.
-func IsItemLocked(err error) bool { return IsCode(err, CodeItemLocked) }
+// IsActionRequiredAtBank reports whether the user must do something with
+// their bank directly before Plaid can reach their accounts: unlock their
+// login, reset their password, or finish setting up online access.
+func IsActionRequiredAtBank(err error) bool {
+	switch ErrorCode(err) {
+	case CodeItemLocked, CodePasswordResetRequired, CodeUserSetupRequired:
+		return true
+	}
+	return false
+}
+
+// IsUnsupported reports whether the Item can no longer be used through
+// Plaid, and neither the user nor time changes that: Plaid does not support
+// the bank any more, or not the user's accounts there.
+func IsUnsupported(err error) bool {
+	switch ErrorCode(err) {
+	case CodeItemNotSupported, CodeInstitutionNoLongerSupported:
+		return true
+	}
+	return false
+}
+
+// IsUserPermissionRevoked reports whether the user revoked Flipcash's access
+// through Plaid's own portal, with the Item still there to restore.
+func IsUserPermissionRevoked(err error) bool { return IsCode(err, CodeUserPermissionRevoked) }
 
 // IsNoAccounts reports whether the Item has no open account left.
 func IsNoAccounts(err error) bool { return IsCode(err, CodeNoAccounts) }
 
-// IsInvalidPublicToken reports whether a public token is unknown, expired or
-// already used.
+// IsInvalidPublicToken reports whether a public token is unknown or expired,
+// or its Item was removed. One already exchanged is not refused until then.
 func IsInvalidPublicToken(err error) bool { return IsCode(err, CodeInvalidPublicToken) }
 
 // IsInvalidAccessToken reports whether an access token is unknown to Plaid
@@ -162,11 +208,17 @@ func IsInvalidPublicToken(err error) bool { return IsCode(err, CodeInvalidPublic
 func IsInvalidAccessToken(err error) bool { return IsCode(err, CodeInvalidAccessToken) }
 
 // IsRateLimited reports whether Plaid asked the caller to slow down: any
-// RATE_LIMIT_EXCEEDED error (per Item, per endpoint, or per client), or a
-// 429 with no Plaid body.
+// RATE_LIMIT_EXCEEDED error (per Item, per endpoint, or per client) that
+// passes with time, or a 429 with no Plaid body. A plan that has run out is
+// not one (see IsConfigError).
 func IsRateLimited(err error) bool {
 	e, ok := AsError(err)
-	return ok && (e.Type == ErrorTypeRateLimitExceeded || e.StatusCode == http.StatusTooManyRequests)
+	return ok && !isPlanExhausted(e.Code) &&
+		(e.Type == ErrorTypeRateLimitExceeded || e.StatusCode == http.StatusTooManyRequests)
+}
+
+func isPlanExhausted(code string) bool {
+	return code == CodeCreditsExhausted || code == CodeTrialConnectionLimit
 }
 
 // IsInstitutionDown reports whether the bank is temporarily unreachable
@@ -181,11 +233,24 @@ func IsInstitutionDown(err error) bool {
 }
 
 // IsConfigError reports whether err says Flipcash's Plaid setup is wrong
-// (keys, environment, products, Link customization, API version, or
-// registration with a bank), not anything about the user: an operator must
-// act, and no retry helps.
+// (keys, environment, products, Link customization, API version,
+// registration with a bank, or a plan that has run out), not anything about
+// the user: an operator must act, and no retry helps.
+//
+// Every INVALID_REQUEST is one, since the client builds the requests: a
+// redirect URI or Android package name not registered in Plaid's Dashboard
+// comes back as its INVALID_FIELD. So a caller must not read an error it
+// does not know as something wrong with the user's link, or a mistake in the
+// Dashboard would tell every user to repair theirs.
 func IsConfigError(err error) bool {
-	switch ErrorCode(err) {
+	e, ok := AsError(err)
+	if !ok {
+		return false
+	}
+	if e.Type == ErrorTypeInvalidRequest || isPlanExhausted(e.Code) {
+		return true
+	}
+	switch e.Code {
 	case CodeInvalidAPIKeys, CodeUnauthorizedEnvironment, CodeUnauthorizedRouteAccess,
 		CodeInvalidProduct, CodeInvalidLinkCustomization, CodeIncompatibleAPIVersion,
 		CodeInvalidConfiguration, CodeInstitutionRegistrationRequired:

@@ -17,27 +17,23 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	requestID := s.nextID("req")
 
-	if len(s.failures) > 0 {
-		f := s.failures[0]
-		s.failures = s.failures[1:]
-		if f.rawBody {
-			w.WriteHeader(f.spec.status)
-			_, _ = io.WriteString(w, "<html><body>upstream failure</body></html>")
-			return
-		}
+	f := s.nextFailure(r.URL.Path)
+	switch {
+	case f == nil:
+	case f.loseAnswer:
+		// The request is handled below, then its connection is dropped.
+		w = discardResponse{header: make(http.Header)}
+		defer panic(http.ErrAbortHandler)
+	case f.rawBody:
+		w.WriteHeader(f.spec.status)
+		_, _ = io.WriteString(w, "<html><body>upstream failure</body></html>")
+		return
+	default:
 		writeError(w, requestID, f.spec)
 		return
 	}
 
-	handler, ok := map[string]func([]byte, string) (any, *errorSpec){
-		"/link/token/create":          s.linkTokenCreate,
-		"/item/public_token/exchange": s.publicTokenExchange,
-		"/item/get":                   s.itemGet,
-		"/accounts/get":               s.accountsGet,
-		"/item/remove":                s.itemRemove,
-		"/institutions/get_by_id":     s.institutionsGetByID,
-		"/processor/token/create":     s.processorTokenCreate,
-	}[r.URL.Path]
+	handler, ok := s.handlers()[r.URL.Path]
 	if !ok || r.Method != http.MethodPost {
 		writeError(w, requestID, mustErrorSpec("NOT_FOUND"))
 		return
@@ -74,6 +70,38 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(res)
 }
+
+// handlers are the endpoints the fake serves, by path.
+func (s *Server) handlers() map[string]func([]byte, string) (any, *errorSpec) {
+	return map[string]func([]byte, string) (any, *errorSpec){
+		"/link/token/create":          s.linkTokenCreate,
+		"/item/public_token/exchange": s.publicTokenExchange,
+		"/item/get":                   s.itemGet,
+		"/accounts/get":               s.accountsGet,
+		"/item/remove":                s.itemRemove,
+		"/institutions/get_by_id":     s.institutionsGetByID,
+		"/processor/token/create":     s.processorTokenCreate,
+	}
+}
+
+// nextFailure takes the first queued failure that applies to endpoint off the
+// queue; nil when none does.
+func (s *Server) nextFailure(endpoint string) *failure {
+	for i, f := range s.failures {
+		if f.endpoint == "" || f.endpoint == endpoint {
+			s.failures = append(s.failures[:i:i], s.failures[i+1:]...)
+			return &f
+		}
+	}
+	return nil
+}
+
+// discardResponse is a response nobody will read.
+type discardResponse struct{ header http.Header }
+
+func (d discardResponse) Header() http.Header         { return d.header }
+func (d discardResponse) Write(b []byte) (int, error) { return len(b), nil }
+func (d discardResponse) WriteHeader(int)             {}
 
 func writeError(w http.ResponseWriter, requestID string, spec *errorSpec) {
 	w.Header().Set("Content-Type", "application/json")
@@ -195,8 +223,10 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 		if len(req.Products) == 0 {
 			return nil, mustErrorSpec("MISSING_FIELDS")
 		}
-		if reroute, ok := req.Auth["reroute_to_credentials"]; ok && reroute != "OFF" &&
-			req.Auth["same_day_microdeposits_enabled"] != true && req.Auth["database_insights_enabled"] != true {
+		if req.Auth["database_insights_enabled"] == true {
+			return nil, mustErrorSpec("INVALID_FIELD")
+		}
+		if reroute, ok := req.Auth["reroute_to_credentials"]; ok && reroute != "OFF" && req.Auth["same_day_microdeposits_enabled"] != true {
 			return nil, mustErrorSpec("INVALID_FIELD")
 		}
 		if req.Update != nil {
@@ -363,8 +393,7 @@ func (s *Server) processorTokenCreate(body []byte, requestID string) (any, *erro
 	eligible := false
 	for _, a := range it.accounts {
 		if a.id == req.AccountID {
-			eligible = a.accountType == plaid.AccountTypeDepository &&
-				(a.subtype == plaid.AccountSubtypeChecking || a.subtype == plaid.AccountSubtypeSavings)
+			eligible = a.canMoveMoney()
 		}
 	}
 	if !eligible {
@@ -400,7 +429,7 @@ func (s *Server) itemJSON(it *item) map[string]any {
 		"institution_id":          it.institutionID,
 		"institution_name":        s.institutions[it.institutionID].name,
 		"webhook":                 it.webhook,
-		"auth_method":             "INSTANT_AUTH",
+		"auth_method":             it.authMethod,
 		"error":                   itemErr,
 		"available_products":      []string{plaid.ProductIdentity},
 		"billed_products":         []string{plaid.ProductAuth},
@@ -411,13 +440,26 @@ func (s *Server) itemJSON(it *item) map[string]any {
 	}
 }
 
+// canMoveMoney reports whether Plaid gives a processor token for the account:
+// the depository subtypes the Sandbox gave one for, unless it is NotPayable.
+func (a *account) canMoveMoney() bool {
+	if a.accountType != plaid.AccountTypeDepository || a.notPayable {
+		return false
+	}
+	switch a.subtype {
+	case plaid.AccountSubtypeChecking, plaid.AccountSubtypeSavings, "money market", "hsa", "cash management":
+		return true
+	}
+	return false
+}
+
 func accountJSON(a *account) map[string]any {
 	out := map[string]any{
 		"account_id": a.id,
 		"balances": map[string]any{
 			"available":         nil,
 			"current":           100,
-			"iso_currency_code": "USD",
+			"iso_currency_code": a.currency,
 		},
 		"mask":          a.mask,
 		"name":          a.name,

@@ -46,7 +46,10 @@
 //     access token never expires on its own, but an Item can be removed:
 //     by /item/remove, by the user at my.plaid.com, or by Plaid on a data
 //     deletion request. Every later call on it then fails ITEM_NOT_FOUND
-//     (IsItemNotFound), which is what "gone at Plaid" means.
+//     (IsItemNotFound), which is what "gone at Plaid" means. Plaid's docs
+//     are of two minds about my.plaid.com: they also give
+//     USER_PERMISSION_REVOKED (IsUserPermissionRevoked) for it, where the
+//     Item still exists and update mode may restore it.
 //   - /item/get answers 200 with item.error set when the Item needs
 //     attention (ITEM_LOGIN_REQUIRED and the rest): an Item in error is not
 //     a failed call there. Item-data endpoints such as /accounts/get fail
@@ -61,7 +64,10 @@
 //     minutes, but needs an answer for a retry that is refused. It also
 //     means a successful exchange is not proof of a new Item: a caller
 //     checks the Item ID against the ones it holds before it treats the
-//     Item as new, or removes it.
+//     Item as new, or removes it. The public token Link returns in update
+//     mode is such a case: it is a new token for the Item being updated,
+//     and exchanges to that Item and its access token (observed in the
+//     Sandbox).
 //   - A link token expires after 4 hours for a new link and 30 minutes in
 //     update mode (LinkToken.Expiration says which).
 //   - An account_id is stable only while Plaid can reconcile the account
@@ -74,8 +80,8 @@
 //     persistent_account_id survives all of these, but only at banks that
 //     issue tokenized account numbers (Chase, PNC, US Bank), and is empty
 //     elsewhere.
-//   - consent_expiration_time is set only at the few US banks whose OAuth
-//     consent expires.
+//   - consent_expiration_time is set only at the US banks whose OAuth
+//     consent expires, many of the largest among them.
 //   - Plaid rate-limits per Item and per endpoint (ITEM_GET_LIMIT,
 //     ACCOUNTS_LIMIT and others, all of error_type RATE_LIMIT_EXCEEDED,
 //     HTTP 429): IsRateLimited.

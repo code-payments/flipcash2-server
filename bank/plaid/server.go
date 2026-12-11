@@ -26,7 +26,7 @@
 // processor token is ever stored. An access token is stored only encrypted
 // (TokenCipher), decrypted only to call Plaid, and never kept. No token is
 // logged: logs carry the user ID, the idempotency key, the link and Item IDs,
-// and Plaid's error type, code and request ID.
+// the type and code of a webhook, and Plaid's error type, code and request ID.
 //
 // # Who may link a bank
 //
@@ -126,8 +126,9 @@
 // What a link shows is what Plaid last said of it. ListBankLinks reads a link
 // again when that is at least freshFor old, or when its next action is
 // TRY_LATER, however recent; the links are read at once, each given readTimeout
-// for Plaid to answer. CompleteBankUpdate always reads. findingOf is the one
-// place that judges what a failed read means (read.go):
+// for Plaid to answer. CompleteBankUpdate always reads, and so does a webhook
+// that says something changed. findingOf is the one place that judges what a
+// failed read means (read.go):
 //
 //   - the connection is gone at Plaid: the link is removed;
 //   - it has no accounts: the link is left with none;
@@ -146,6 +147,65 @@
 //
 // The next action is worked out from what is recorded each time a link is
 // returned (next_action.go).
+//
+// # Plaid's webhooks
+//
+// Plaid sends a webhook when something happens to a connection, so a link that
+// breaks is known to have before anyone lists it. WebhookHandler receives them
+// (webhook.go). Anyone can call it, and Plaid signs what it sends, so one that
+// is not signed by Plaid, over this very body and within the last 5 minutes, is
+// refused before anything is done about it (plaid.WebhookVerifier).
+//
+// A webhook is a prompt to read and never says itself how a link is: webhooks
+// come late, twice, and in any order, and what is read is what is true now. So
+// ERROR, LOGIN_REPAIRED, CONSENT_UPDATED, USER_PERMISSION_REVOKED and
+// USER_ACCOUNT_REVOKED each have the link read, and everything under "Reading a
+// link" holds of that read. After a USER_ACCOUNT_REVOKED, which says the user
+// withdrew access to one account at their bank, the link holds whatever
+// accounts Plaid still returns. Whether it leaves that account out is to be
+// seen in Production: a warning is logged when it does not.
+//
+// PENDING_DISCONNECT is the exception, since no read tells that Plaid is going
+// to disconnect a link. It is recorded on the link (BankLink.DisconnectsAt),
+// for which the user is asked to renew it as for a consent that ends. What is
+// recorded:
+//
+//   - belongs to the connection, and is not carried over to the next;
+//   - is the last time Plaid gave. One worked out because Plaid gave none does
+//     not replace a time still ahead, since it is later each time the same
+//     webhook comes;
+//   - is cleared by CompleteBankUpdate, or by a read started after its time
+//     that finds the connection working.
+//
+// When the reason is that the user's consent ends, though, the link is read and
+// nothing else is recorded. The connection itself says when consent ends, and
+// goes on being right when the user moves it.
+//
+// One Plaid sends again after CompleteBankUpdate cleared it is recorded again,
+// and the user asked to renew a link they have renewed, until they do or its
+// time passes. It takes Plaid not getting the first answer, which is rare enough
+// to accept: telling the two apart would mean storing what was dealt with.
+//
+// What is answered decides whether Plaid sends a webhook again, which it does
+// for up to 24 hours:
+//
+//   - 200 to one that was handled, or that is about nothing here: an event
+//     nothing is done about, or a connection no link runs on. The latter is
+//     ordinary. One may come for a connection just replaced or removed, or
+//     about one of another company's, who can have Plaid send webhooks here;
+//   - 401, 405 or 413 to what is not Plaid's. It is not sent again;
+//   - 503 when the store failed, Plaid gave no answer about the link, or it did
+//     not give the key to verify it with. Plaid sends it again some 7 times;
+//   - 429 when Plaid was not asked for that key, because strangers have had it
+//     asked for too many that do not exist. Plaid is told to send it again in
+//     webhookRetryAfter, so it has thousands of tries to get in among them.
+//
+// Plaid signs a webhook anew each time it sends it, so one that comes again hours
+// later is not refused as old. Its docs do not say so; the Sandbox tests check.
+//
+// Plaid waits 10 seconds, so the body has webhookTimeout to arrive in, and all
+// of the work has to end by then. A read of the link cut off by that records
+// nothing, like one whose caller left.
 //
 // # Updating and removing a link
 //
@@ -175,10 +235,9 @@
 //
 // # Not built
 //
-//   - Plaid's webhooks. Until they are handled, Flipcash learns of a problem
-//     with a link only when it reads it, a link holds no disconnect Plaid has
-//     announced, since only a webhook tells of one, and an account whose access
-//     the user withdrew at their bank stays until a read leaves it out.
+//   - Anything about an account or routing number that changed, which a webhook
+//     tells (AUTH DEFAULT_UPDATE). It is logged as a warning, and nothing here
+//     uses the numbers. Payouts will have to stop using the old ones.
 //   - The worker that finishes with connections left behind
 //     (Store.GetConnectionsDueForCleanup): the ones that could not be
 //     disconnected, and the ones claimed by an attempt that was never retried.
@@ -197,6 +256,17 @@
 // over the store and client the Kyc server uses, and registers the service with
 // NewServer. Losing the KMS key, or pointing the cipher at another, makes every
 // stored token unreadable: no link could then be read, or disconnected.
+//
+// It also mounts WebhookHandler at a public https address, and sets that address
+// as plaid.LinkConfig.Webhook before any bank is linked: a connection keeps the
+// address it was linked with, none for one linked without, and nothing here
+// changes it later. Its path has a long random part, kept out of this
+// repository. The signature is what keeps strangers from having anything done,
+// but only Plaid knows a path like that, which keeps them from using up what
+// verifying a webhook takes. Nothing in front of the handler may change the
+// body, whose hash is what Plaid signs, or log it. The HTTP server has timeouts
+// of its own, as any public one, since the handler is not called before the
+// headers are read.
 //
 // Plaid must give created_at on /item/get, by which connections are ordered. It
 // does in the Sandbox, but its docs say it leaves it out for an API client not
@@ -271,6 +341,7 @@ type Server struct {
 	store    Store
 	tokens   TokenCipher
 	plaidAPI plaid.API
+	webhooks *plaid.WebhookVerifier
 
 	now         func() time.Time
 	readTimeout time.Duration
@@ -303,6 +374,7 @@ func NewServer(
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.webhooks = plaid.NewWebhookVerifier(log, plaidAPI, s.now)
 	return s
 }
 
@@ -421,9 +493,9 @@ func (s *Server) StartBankUpdate(ctx context.Context, req *bankplaidpb.StartBank
 // CompleteBankUpdate brings one of the caller's links in line with what the
 // user shares at Plaid after an update.
 //
-// It is also where a disconnect Plaid announced for the link would be cleared,
-// before the read and whatever comes of it. There is none to clear: only a
-// webhook tells of one, and none is handled yet.
+// A disconnect Plaid announced for the link is taken to be dealt with by the
+// update, since nothing Plaid says of the link afterwards tells. It is cleared
+// before the read, and whatever comes of the read.
 func (s *Server) CompleteBankUpdate(ctx context.Context, req *bankplaidpb.CompleteBankUpdateRequest) (*bankplaidpb.CompleteBankUpdateResponse, error) {
 	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
 	if err != nil {
@@ -434,6 +506,9 @@ func (s *Server) CompleteBankUpdate(ctx context.Context, req *bankplaidpb.Comple
 
 	var reading linkReading
 	link, err := s.store.GetLink(ctx, userID, linkID)
+	if err == nil && link.DisconnectsAt != nil {
+		link, err = s.store.ClearDisconnect(ctx, userID, linkID, link.ItemID)
+	}
 	if err == nil {
 		reading, err = s.readLink(ctx, link)
 	}

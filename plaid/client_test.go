@@ -669,9 +669,15 @@ func TestNoSecretsInLogsOrErrors(t *testing.T) {
 			_, err := sandbox.CreatePublicToken(ctx, "ins_109508")
 			return err
 		},
-		"SandboxResetLogin":  func() error { return sandbox.ResetLogin(ctx, accessToken) },
-		"SandboxLinkToken":   func() error { _, err := sandbox.GetLinkToken(ctx, linkToken); return err },
-		"SandboxFireWebhook": func() error { return sandbox.FireWebhook(ctx, accessToken, "NEW_ACCOUNTS_AVAILABLE") },
+		"SandboxResetLogin": func() error { return sandbox.ResetLogin(ctx, accessToken) },
+		"SandboxLinkToken":  func() error { _, err := sandbox.GetLinkToken(ctx, linkToken); return err },
+		"SandboxFireWebhook": func() error {
+			return sandbox.FireWebhook(ctx, accessToken, plaid.WebhookTypeItem, plaid.WebhookCodeLoginRepaired)
+		},
+		"GetWebhookVerificationKey": func() error {
+			_, err := c.GetWebhookVerificationKey(ctx, "key-1")
+			return err
+		},
 	}
 
 	responses := []struct {
@@ -760,9 +766,14 @@ func TestSandbox_Encoding(t *testing.T) {
 		plaid.SandboxAccount{Type: plaid.AccountTypeCredit, Subtype: "credit card", Name: "Card"},
 	)
 	require.NoError(t, err)
-	_, err = sandbox.CreatePublicTokenAs(ctx, "ins_109508", user)
+	_, err = sandbox.CreatePublicTokenAs(ctx, "ins_109508", plaid.SandboxUser{}, "https://example.com/plaid")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"webhook": "https://example.com/plaid"}, r.last(t).body["options"])
+
+	_, err = sandbox.CreatePublicTokenAs(ctx, "ins_109508", user, "")
 	require.NoError(t, err)
 	options := r.last(t).body["options"].(map[string]any)
+	assert.NotContains(t, options, "webhook")
 	assert.Equal(t, "user_custom", options["override_username"])
 	// The password is itself a JSON document, in a string.
 	var config map[string]any
@@ -786,7 +797,8 @@ func TestSandbox_Encoding(t *testing.T) {
 	assert.Equal(t, "/sandbox/item/reset_login", r.last(t).path)
 	assert.Equal(t, testAccess, r.last(t).body["access_token"])
 
-	require.NoError(t, sandbox.FireWebhook(ctx, testAccess, "NEW_ACCOUNTS_AVAILABLE"))
+	require.NoError(t, sandbox.FireWebhook(ctx, testAccess, plaid.WebhookTypeAuth, plaid.WebhookCodeDefaultUpdate))
 	assert.Equal(t, "/sandbox/item/fire_webhook", r.last(t).path)
-	assert.Equal(t, "NEW_ACCOUNTS_AVAILABLE", r.last(t).body["webhook_code"])
+	assert.Equal(t, "AUTH", r.last(t).body["webhook_type"])
+	assert.Equal(t, "DEFAULT_UPDATE", r.last(t).body["webhook_code"])
 }

@@ -94,6 +94,24 @@ func RunServerTests(t *testing.T, accounts account.Store, store bankplaid.Store,
 		{"GivesUp", testServer_GivesUp},
 		{"NotTheirs", testServer_NotTheirs},
 
+		{"WebhookRefused", testServer_WebhookRefused},
+		{"WebhookUnsigned", testServer_WebhookUnsigned},
+		{"WebhookBodyCutOff", testServer_WebhookBodyCutOff},
+		{"WebhookNotVerifiedYet", testServer_WebhookNotVerifiedYet},
+		{"WebhookIgnored", testServer_WebhookIgnored},
+		{"WebhookReadsLink", testServer_WebhookReadsLink},
+		{"WebhookAccountRevoked", testServer_WebhookAccountRevoked},
+		{"WebhookNumbersChanged", testServer_WebhookNumbersChanged},
+		{"WebhookFails", testServer_WebhookFails},
+		{"WebhookSlowPlaid", testServer_WebhookSlowPlaid},
+		{"WebhookDisconnect", testServer_WebhookDisconnect},
+		{"WebhookDisconnectOfConsent", testServer_WebhookDisconnectOfConsent},
+		{"WebhookDisconnectUpdated", testServer_WebhookDisconnectUpdated},
+		{"WebhookDisconnectPassed", testServer_WebhookDisconnectPassed},
+		{"WebhookMeanwhile", testServer_WebhookMeanwhile},
+		{"WebhooksAtOnce", testServer_WebhooksAtOnce},
+		{"WebhookNotLogged", testServer_WebhookNotLogged},
+
 		{"TokensNotLogged", testServer_TokensNotLogged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,6 +138,7 @@ const (
 	itemGet         = "/item/get"
 	itemRemove      = "/item/remove"
 	institutionsGet = "/institutions/get_by_id"
+	webhookKeyGet   = "/webhook_verification_key/get"
 )
 
 // creditOnly is an Item with nothing on it Flipcash links.
@@ -1775,6 +1794,7 @@ var codeKinds = map[string]codeKind{
 	plaid.CodeInvalidAccessToken:              codeSaysNothing,
 	plaid.CodeInvalidAccountID:                codeSaysNothing,
 	plaid.CodeInvalidInstitution:              codeSaysNothing,
+	plaid.CodeInvalidWebhookVerificationKeyID: codeSaysNothing,
 	plaid.CodeProductNotReady:                 codeSaysNothing,
 	plaid.CodeProductNotEnabled:               codeSaysNothing,
 	plaid.CodeProductsNotSupported:            codeSaysNothing,

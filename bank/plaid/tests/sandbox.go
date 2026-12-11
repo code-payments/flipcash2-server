@@ -23,9 +23,12 @@ import (
 )
 
 // RunSandboxTests runs the Bank server against Plaid's real Sandbox, which cfg
-// is to name, driving it only through its six RPCs, as an app does, and looking
-// at Plaid's side with a client of its own. Only Plaid is real: Coinbase is the
-// fake the rest of the suite uses.
+// is to name, driving it only through its six RPCs, as an app does, and its
+// webhook endpoint, as Plaid does, and looking at Plaid's side with a client of
+// its own. Only Plaid is real: Coinbase is the fake the rest of the suite uses.
+//
+// Plaid has to reach the tests to send them a webhook. Those that need one are
+// skipped unless webhooks says how it can.
 //
 // An Item stands for a user who has been through Link: the Sandbox makes one
 // without it. Every Item is removed when its test ends, pass or fail, whether
@@ -50,11 +53,15 @@ import (
 //   - a bank that breaks its first link when it is linked again, as some do;
 //   - accounts verified by anything but signing in, and an Item with no bank,
 //     no auth method or no time it was made;
+//   - Plaid disconnecting an Item, or announcing it by itself: the webhook is
+//     fired, and changes nothing about the Item. Nor do the other ones fired,
+//     so a link that was broken is had by writing that to the store;
+//   - Plaid sending a webhook again later than the first time it does;
 //   - a public token expiring, which takes 30 minutes;
 //   - an account changing its ID on the same Item, or one with no name: Plaid
 //     names the accounts of a test user that the test does not.
-func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store, tokens bankplaid.TokenCipher, cfg plaid.Config, teardown func()) {
-	s := newSandboxSuite(t, serverDeps{accounts: accounts, store: store, tokens: tokens}, cfg)
+func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store, tokens bankplaid.TokenCipher, cfg plaid.Config, webhooks SandboxWebhookConfig, teardown func()) {
+	s := newSandboxSuite(t, serverDeps{accounts: accounts, store: store, tokens: tokens}, cfg, webhooks)
 	t.Cleanup(teardown)
 	t.Cleanup(func() { s.items.report(t) })
 
@@ -98,6 +105,15 @@ func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store
 		{"RemoveReadLimited", testSandbox_RemoveReadLimited},
 		{"RemoveAtOnce", testSandbox_RemoveAtOnce},
 		{"RemoveWhileListed", testSandbox_RemoveWhileListed},
+
+		{"WebhookCodes", testSandbox_WebhookCodes},
+		{"WebhookLoginRequired", testSandbox_WebhookLoginRequired},
+		{"WebhookLoginRepaired", testSandbox_WebhookLoginRepaired},
+		{"WebhookDisconnect", testSandbox_WebhookDisconnect},
+		{"WebhookConsentUpdated", testSandbox_WebhookConsentUpdated},
+		{"WebhookReplayed", testSandbox_WebhookReplayed},
+		{"WebhookNotOurs", testSandbox_WebhookNotOurs},
+		{"WebhookSentAgain", testSandbox_WebhookSentAgain},
 
 		{"WrongSecret", testSandbox_WrongSecret},
 		{"TokensNotLogged", testSandbox_TokensNotLogged},

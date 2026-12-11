@@ -95,8 +95,9 @@ type sandboxPublicTokenCreateRequest struct {
 }
 
 type sandboxPublicTokenCreateRequestOptions struct {
-	OverrideUsername string `json:"override_username"`
-	OverridePassword string `json:"override_password"`
+	OverrideUsername string `json:"override_username,omitempty"`
+	OverridePassword string `json:"override_password,omitempty"`
+	Webhook          string `json:"webhook,omitempty"`
 }
 
 type sandboxPublicTokenCreateResponse struct {
@@ -107,6 +108,7 @@ type sandboxPublicTokenCreateResponse struct {
 type sandboxFireWebhookRequest struct {
 	credentials
 	AccessToken string `json:"access_token"`
+	WebhookType string `json:"webhook_type"`
 	WebhookCode string `json:"webhook_code"`
 }
 
@@ -114,11 +116,12 @@ type sandboxFireWebhookRequest struct {
 // default test user (user_good), with products ["auth"], skipping Link, and
 // returns its public token.
 func (s *Sandbox) CreatePublicToken(ctx context.Context, institutionID string) (string, error) {
-	return s.CreatePublicTokenAs(ctx, institutionID, SandboxUser{})
+	return s.CreatePublicTokenAs(ctx, institutionID, SandboxUser{}, "")
 }
 
-// CreatePublicTokenAs is CreatePublicToken for another test user.
-func (s *Sandbox) CreatePublicTokenAs(ctx context.Context, institutionID string, user SandboxUser) (string, error) {
+// CreatePublicTokenAs is CreatePublicToken for another test user, and an Item
+// that has its webhooks sent to webhook; empty for none.
+func (s *Sandbox) CreatePublicTokenAs(ctx context.Context, institutionID string, user SandboxUser, webhook string) (string, error) {
 	if err := requireNonEmpty("institution id", institutionID); err != nil {
 		return "", err
 	}
@@ -128,8 +131,9 @@ func (s *Sandbox) CreatePublicTokenAs(ctx context.Context, institutionID string,
 		InstitutionID:   institutionID,
 		InitialProducts: linkProducts,
 	}
-	if user != (SandboxUser{}) {
-		req.Options = &sandboxPublicTokenCreateRequestOptions{OverrideUsername: user.Username, OverridePassword: user.Password}
+	options := sandboxPublicTokenCreateRequestOptions{OverrideUsername: user.Username, OverridePassword: user.Password, Webhook: webhook}
+	if options != (sandboxPublicTokenCreateRequestOptions{}) {
+		req.Options = &options
 	}
 	if err := s.c.do(ctx, pathSandboxPublicTokenCreate, req, &res); err != nil {
 		return "", err
@@ -149,17 +153,20 @@ func (s *Sandbox) ResetLogin(ctx context.Context, accessToken string) error {
 	return s.c.do(ctx, pathSandboxItemResetLogin, req, nil)
 }
 
-// FireWebhook has Plaid send a Sandbox Item's webhook webhookCode (e.g.
-// NEW_ACCOUNTS_AVAILABLE, PENDING_DISCONNECT, USER_PERMISSION_REVOKED) to
-// the Item's webhook URL.
-func (s *Sandbox) FireWebhook(ctx context.Context, accessToken, webhookCode string) error {
+// FireWebhook has Plaid send a webhook of a Sandbox Item to the Item's webhook
+// URL. It changes nothing about the Item, whatever the webhook says. Plaid
+// fires only some: not WebhookCodeError, which ResetLogin has it send.
+func (s *Sandbox) FireWebhook(ctx context.Context, accessToken, webhookType, webhookCode string) error {
 	if err := requireNonEmpty("access token", accessToken); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("webhook type", webhookType); err != nil {
 		return err
 	}
 	if err := requireNonEmpty("webhook code", webhookCode); err != nil {
 		return err
 	}
-	req := sandboxFireWebhookRequest{credentials: s.c.credentials(), AccessToken: accessToken, WebhookCode: webhookCode}
+	req := sandboxFireWebhookRequest{credentials: s.c.credentials(), AccessToken: accessToken, WebhookType: webhookType, WebhookCode: webhookCode}
 	return s.c.do(ctx, pathSandboxItemFireWebhook, req, nil)
 }
 

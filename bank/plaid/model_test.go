@@ -166,6 +166,7 @@ func newTestLink() *BankLink {
 		Accounts:         []*BankAccount{held("a", ""), held("b", "")},
 		ItemError:        &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLoginRequired},
 		ConsentExpiresAt: &consent,
+		DisconnectsAt:    ptr(now.Add(72 * time.Hour)),
 		ReadAt:           now,
 		Version:          3,
 	}
@@ -250,6 +251,73 @@ func TestLinkRead_Apply(t *testing.T) {
 	require.NotSame(t, &consent, link.ConsentExpiresAt)
 }
 
+// TestLinkRead_Apply_AnnouncedDisconnect checks that only a read that finds the
+// connection working after the time Plaid announced ends the announcement.
+func TestLinkRead_Apply_AnnouncedDisconnect(t *testing.T) {
+	itemError := &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLoginRequired}
+	for name, tc := range map[string]struct {
+		read  LinkRead
+		after time.Duration
+		ended bool
+	}{
+		"before":                 {LinkRead{AccountsKnown: true}, -time.Nanosecond, false},
+		"at":                     {LinkRead{AccountsKnown: true}, 0, false},
+		"after":                  {LinkRead{AccountsKnown: true, Accounts: []SharedAccount{shared("a", "")}}, time.Nanosecond, true},
+		"after, no accounts":     {LinkRead{AccountsKnown: true}, time.Nanosecond, true},
+		"after, with a problem":  {LinkRead{ItemError: itemError}, time.Hour, false},
+		"after, unreachable":     {LinkRead{Unreachable: true}, time.Hour, false},
+		"after, on another item": {LinkRead{ItemID: "other", AccountsKnown: true}, time.Hour, false},
+	} {
+		link := newTestLink()
+		announced := *link.DisconnectsAt
+		read := tc.read
+		if read.ItemID == "" {
+			read.ItemID = link.ItemID
+		}
+		read.StartedAt = announced.Add(tc.after)
+		read.Apply(link)
+		if tc.ended {
+			require.Nil(t, link.DisconnectsAt, name)
+		} else {
+			require.Equal(t, &announced, link.DisconnectsAt, name)
+		}
+	}
+}
+
+func TestBankLink_AnnounceDisconnect(t *testing.T) {
+	soon, later := now.Add(time.Hour), now.Add(2*time.Hour)
+	for name, tc := range map[string]struct {
+		held   *time.Time
+		itemID string
+		at     time.Time
+		want   *time.Time
+	}{
+		"none held":          {nil, "item", soon, &soon},
+		"put off":            {&soon, "item", later, &later},
+		"brought forward":    {&later, "item", soon, &soon},
+		"the same":           {&soon, "item", soon, &soon},
+		"another connection": {nil, "other", soon, nil},
+	} {
+		link := newTestLink()
+		link.DisconnectsAt = cloneTime(tc.held)
+		want := link.Clone()
+		want.DisconnectsAt = tc.want
+		require.Equal(t, tc.held != tc.want, link.AnnounceDisconnect(tc.itemID, tc.at), name)
+		require.Equal(t, want, link, name)
+	}
+}
+
+func TestBankLink_ClearDisconnect(t *testing.T) {
+	link := newTestLink()
+	before := link.Clone()
+	require.False(t, link.ClearDisconnect("other"))
+	require.Equal(t, before, link)
+	require.True(t, link.ClearDisconnect("item"))
+	before.DisconnectsAt = nil
+	require.Equal(t, before, link)
+	require.False(t, link.ClearDisconnect("item"))
+}
+
 func TestLinkCompletion_Link(t *testing.T) {
 	expires := now.Add(24 * time.Hour)
 	completion := &LinkCompletion{
@@ -282,6 +350,7 @@ func TestLinkCompletion_Link(t *testing.T) {
 	earlier.Version = 7
 	earlier.ItemError = &plaid.ItemError{ErrorCode: plaid.CodeItemLoginRequired}
 	earlier.Unreachable = true
+	earlier.DisconnectsAt = ptr(now.Add(time.Hour))
 	before := earlier.Clone()
 	completion.ConsentExpiresAt = nil
 	completion.Accounts = []SharedAccount{shared("a2", "persistent-a"), shared("b2", "")}
@@ -295,6 +364,7 @@ func TestLinkCompletion_Link(t *testing.T) {
 	require.Equal(t, uint64(8), carried.Version)
 	require.Nil(t, carried.ItemError)
 	require.Nil(t, carried.ConsentExpiresAt)
+	require.Nil(t, carried.DisconnectsAt)
 	require.False(t, carried.Unreachable)
 	require.Equal(t, earlier.Accounts[0].ID, carried.Accounts[0].ID)
 	require.NotEqual(t, earlier.Accounts[1].ID, carried.Accounts[1].ID)
@@ -510,9 +580,9 @@ func TestClone(t *testing.T) {
 	// What is wanted is copied by hand, since a Clone that shared something
 	// would share it with every clone.
 	link := newTestLink()
-	userID, consent, itemError := bytes.Clone(link.UserID.Value), *link.ConsentExpiresAt, *link.ItemError
+	userID, consent, disconnect, itemError := bytes.Clone(link.UserID.Value), *link.ConsentExpiresAt, *link.DisconnectsAt, *link.ItemError
 	want := *link
-	want.ConsentExpiresAt, want.ItemError = &consent, &itemError
+	want.ConsentExpiresAt, want.DisconnectsAt, want.ItemError = &consent, &disconnect, &itemError
 	want.Accounts = nil
 	for _, a := range link.Accounts {
 		account := *a
@@ -524,11 +594,11 @@ func TestClone(t *testing.T) {
 	c.Accounts[0].Name = "scribbled"
 	c.Accounts[1] = nil
 	c.ItemError.ErrorCode = "scribbled"
-	*c.ConsentExpiresAt = time.Time{}
+	*c.ConsentExpiresAt, *c.DisconnectsAt = time.Time{}, time.Time{}
 	require.Equal(t, &want, link)
 	require.Equal(t, userID, link.UserID.Value)
 	// What is absent stays so.
-	link.Accounts, link.ItemError, link.ConsentExpiresAt = nil, nil, nil
+	link.Accounts, link.ItemError, link.ConsentExpiresAt, link.DisconnectsAt = nil, nil, nil, nil
 	require.Equal(t, link, link.Clone())
 
 	user := model.MustGenerateUserID()

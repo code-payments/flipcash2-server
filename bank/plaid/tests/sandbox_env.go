@@ -34,16 +34,19 @@ type sandboxSuite struct {
 	sandbox *plaid.Sandbox
 
 	items *sandboxItems
+	// receiver gets the webhooks Plaid sends, nil when it cannot reach the
+	// tests.
+	receiver *sandboxWebhooks
 }
 
-func newSandboxSuite(t *testing.T, deps serverDeps, cfg plaid.Config) *sandboxSuite {
+func newSandboxSuite(t *testing.T, deps serverDeps, cfg plaid.Config, webhooks SandboxWebhookConfig) *sandboxSuite {
 	t.Helper()
 	require.Equal(t, plaid.SandboxBaseURL, cfg.BaseURL)
 	direct, err := plaid.NewClient(zap.NewNop(), cfg)
 	require.NoError(t, err)
 	sandbox, err := plaid.NewSandbox(direct)
 	require.NoError(t, err)
-	return &sandboxSuite{deps: deps, cfg: cfg, direct: direct, sandbox: sandbox, items: &sandboxItems{}}
+	return &sandboxSuite{deps: deps, cfg: cfg, direct: direct, sandbox: sandbox, items: &sandboxItems{}, receiver: newSandboxWebhooks(t, webhooks)}
 }
 
 // sandboxEnv is a server whose Plaid is the Sandbox.
@@ -55,6 +58,10 @@ type sandboxEnv struct {
 	// secrets are the tokens this env's Items and answers had, none of which
 	// may be in its logs.
 	secrets *sandboxSecrets
+
+	// inbox is where Plaid sends the webhooks of the Items the env creates, nil
+	// for nowhere (see newWebhookEnv).
+	inbox *sandboxInbox
 }
 
 func (s *sandboxSuite) newEnv(t *testing.T) *sandboxEnv {
@@ -242,15 +249,21 @@ func retrying[T any](ctx context.Context, call func(ctx context.Context) (T, err
 // whatever became of it.
 func (e *sandboxEnv) create(institutionID string, users ...plaid.SandboxUser) *sandboxItem {
 	e.t.Helper()
-	var user plaid.SandboxUser
+	var (
+		user    plaid.SandboxUser
+		webhook string
+	)
 	if len(users) > 0 {
 		user = users[0]
+	}
+	if e.inbox != nil {
+		webhook = e.inbox.url
 	}
 	publicToken, err := retrying(e.ctx, func(ctx context.Context) (string, error) {
 		if err := e.items.waitToCreate(ctx); err != nil {
 			return "", err
 		}
-		return e.sandbox.CreatePublicTokenAs(ctx, institutionID, user)
+		return e.sandbox.CreatePublicTokenAs(ctx, institutionID, user, webhook)
 	})
 	require.NoError(e.t, err, "creating an Item at %s", institutionID)
 

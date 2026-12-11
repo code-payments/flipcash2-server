@@ -8,8 +8,8 @@ import (
 	"github.com/code-payments/flipcash2-server/plaid"
 )
 
-// renewWindow is how long before the user's consent ends they are asked to
-// renew the link.
+// renewWindow is how long before the link is expected to stop working (see
+// relinkBy) the user is asked to renew it.
 const renewWindow = 14 * 24 * time.Hour
 
 // nextAction is what the user does about a link as of now. It is worked out
@@ -17,8 +17,9 @@ const renewWindow = 14 * 24 * time.Hour
 //
 // What is wrong with the connection comes before what is wrong with the
 // accounts, since the user fixes it first: a link with no accounts is
-// CHOOSE_ACCOUNT only when nothing else is, a consent that has ended
-// included. RENEW comes last, since such a link still works.
+// CHOOSE_ACCOUNT only when nothing else is, a consent that has ended or a
+// disconnect whose time has come included. RENEW comes last, since such a link
+// still works.
 func nextAction(l *BankLink, now time.Time) bankplaidpb.BankLink_NextAction {
 	if l.Unreachable {
 		return bankplaidpb.BankLink_TRY_LATER
@@ -51,6 +52,11 @@ func nextAction(l *BankLink, now time.Time) bankplaidpb.BankLink_NextAction {
 }
 
 // relinkBy is when the link is expected to stop working, nil when that is not
-// known: when the user's consent ends. A disconnect Plaid announces will count
-// too once there is a webhook to learn of one from.
-func (l *BankLink) relinkBy() *time.Time { return l.ConsentExpiresAt }
+// known: when the user's consent ends, or when Plaid has announced it will
+// disconnect the link, whichever is sooner.
+func (l *BankLink) relinkBy() *time.Time {
+	if l.ConsentExpiresAt == nil || l.DisconnectsAt != nil && l.DisconnectsAt.Before(*l.ConsentExpiresAt) {
+		return l.DisconnectsAt
+	}
+	return l.ConsentExpiresAt
+}

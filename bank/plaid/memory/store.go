@@ -246,7 +246,20 @@ func (m *memory) RecordRead(_ context.Context, userID *commonpb.UserId, id bankp
 	if err := read.Validate(); err != nil {
 		return nil, err
 	}
+	return m.changeLink(userID, id, read.Apply)
+}
 
+func (m *memory) RecordDisconnect(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, error) {
+	return m.changeLink(userID, id, func(l *bankplaid.BankLink) bool { return l.AnnounceDisconnect(itemID, at) })
+}
+
+func (m *memory) ClearDisconnect(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, error) {
+	return m.changeLink(userID, id, func(l *bankplaid.BankLink) bool { return l.ClearDisconnect(itemID) })
+}
+
+// changeLink runs change on a link, which reports whether it changed it, and
+// returns the link as it then stands.
+func (m *memory) changeLink(userID *commonpb.UserId, id bankplaid.LinkID, change func(*bankplaid.BankLink) bool) (*bankplaid.BankLink, error) {
 	m.Lock()
 	defer m.Unlock()
 
@@ -254,7 +267,7 @@ func (m *memory) RecordRead(_ context.Context, userID *commonpb.UserId, id bankp
 	if link == nil {
 		return nil, bankplaid.ErrLinkNotFound
 	}
-	if read.Apply(link) {
+	if change(link) {
 		link.Version++
 	}
 	return link.Clone(), nil

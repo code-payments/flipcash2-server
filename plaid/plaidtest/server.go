@@ -12,8 +12,12 @@
 // token Link returns from an update. FailNext, FailNextOn and FailNextStatus
 // make a request fail before it does anything; LoseNextAnswer lets it take
 // effect and drops the answer. LinkTokenRequests and ProcessorTokens show
-// what was asked for. It is deterministic: IDs, tokens and request IDs come from counters,
-// time from an injectable clock.
+// what was asked for. It is deterministic: IDs, tokens and request IDs come
+// from counters, time from an injectable clock.
+//
+// It sends no webhook by itself, whatever happens to an Item, so that a test
+// decides which come, when, and how often. NewWebhook makes one, signed as
+// Plaid signs, for the test to send, or one spoiled by a WebhookFault.
 //
 // What follows Plaid's docs:
 //
@@ -35,6 +39,10 @@
 //   - /processor/token/create for an account not on the Item is
 //     INVALID_ACCOUNT_ID; /institutions/get_by_id for an unknown
 //     institution is INVALID_INSTITUTION.
+//   - A webhook carries a Plaid-Verification header, an ES256 JWT with the time
+//     and the SHA-256 of the body. /webhook_verification_key/get gives the key
+//     for its key ID, with expired_at set once Plaid stopped using it, and is
+//     INVALID_WEBHOOK_VERIFICATION_KEY_ID for a key ID Plaid never used.
 //   - persistent_account_id is sent only for accounts that have one. By
 //     default it is made from the bank and the mask, so linking a bank again
 //     finds the same accounts under new account IDs, as at Sandbox's Chase.
@@ -126,6 +134,7 @@ type Server struct {
 	publicTokens    map[string]*publicToken
 	processorTokens map[string]ProcessorToken
 	linkTokens      []LinkTokenRequest
+	webhookKeys     []*webhookKey // the last signs
 	failures        []failure
 }
 
@@ -186,7 +195,7 @@ type failure struct {
 // Option configures a Server.
 type Option func(*Server)
 
-// WithClock sets the fake's clock, which judges token expiry.
+// WithClock sets the fake's clock, which judges token expiry and signs webhooks.
 func WithClock(now func() time.Time) Option {
 	return func(s *Server) { s.now = now }
 }
@@ -208,6 +217,7 @@ func NewServer(opts ...Option) *Server {
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.RotateWebhookKey()
 	s.httpServer = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s
 }
@@ -682,6 +692,7 @@ var knownErrors = map[string]errorSpec{
 	plaid.CodeInvalidAccountID:                {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
 	plaid.CodeInvalidInstitution:              {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
 	plaid.CodeInvalidAPIKeys:                  {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
+	plaid.CodeInvalidWebhookVerificationKeyID: {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
 	plaid.CodeInvalidProduct:                  {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
 	plaid.CodeInvalidLinkCustomization:        {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},
 	plaid.CodeUnauthorizedEnvironment:         {http.StatusBadRequest, plaid.ErrorTypeInvalidInput, ""},

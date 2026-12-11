@@ -169,6 +169,15 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidInstitution), "unknown institution: %v", err)
 }
 
+// TestSandbox_UnknownWebhookKey checks the answer that has a webhook refused for
+// good. The keys Plaid does have are checked in bank/plaid's Sandbox test, which
+// Plaid sends webhooks to.
+func TestSandbox_UnknownWebhookKey(t *testing.T) {
+	c, _ := sandboxClient(t)
+	_, err := c.GetWebhookVerificationKey(context.Background(), "11111111-1111-4111-8111-111111111111")
+	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidWebhookVerificationKeyID), "%v", err)
+}
+
 // TestSandbox_ProcessorTokens checks that each account on one Item gets a
 // processor token of its own. It needs the processor enabled for the keys'
 // team (see PLAID_PROCESSOR above).

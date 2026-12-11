@@ -162,6 +162,11 @@ type BankLink struct {
 	// Plaid gives no end.
 	ConsentExpiresAt *time.Time
 
+	// DisconnectsAt is when Plaid will disconnect the connection, as a webhook
+	// announced; nil when none did. Unlike the rest, no read tells of it (see
+	// "Plaid's webhooks" in the package comment for what clears it).
+	DisconnectsAt *time.Time
+
 	// Unreachable is set when Plaid has not answered about the link since the
 	// last read that failed to get an answer, so everything else here is from
 	// before that one.
@@ -190,6 +195,7 @@ func (l *BankLink) Clone() *BankLink {
 		c.ItemError = &e
 	}
 	c.ConsentExpiresAt = cloneTime(l.ConsentExpiresAt)
+	c.DisconnectsAt = cloneTime(l.DisconnectsAt)
 	return &c
 }
 

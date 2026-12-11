@@ -82,6 +82,8 @@ func (s *Server) handlers() map[string]func([]byte, string) (any, *errorSpec) {
 		"/item/remove":                s.itemRemove,
 		"/institutions/get_by_id":     s.institutionsGetByID,
 		"/processor/token/create":     s.processorTokenCreate,
+
+		"/webhook_verification_key/get": s.webhookVerificationKeyGet,
 	}
 }
 

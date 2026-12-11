@@ -22,6 +22,8 @@ type API interface {
 	GetInstitution(ctx context.Context, institutionID string) (*Institution, error)
 	// CreateProcessorToken creates a processor token for one account.
 	CreateProcessorToken(ctx context.Context, accessToken, accountID, processor string) (string, error)
+	// GetWebhookVerificationKey reads a key Plaid signs webhooks with.
+	GetWebhookVerificationKey(ctx context.Context, keyID string) (*WebhookVerificationKey, error)
 }
 
 var _ API = (*Client)(nil)

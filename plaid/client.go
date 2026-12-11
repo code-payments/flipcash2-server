@@ -15,10 +15,14 @@
 //   - /item/public_token/exchange, /item/get, /accounts/get, /item/remove;
 //   - /institutions/get_by_id, for a bank's name;
 //   - /processor/token/create, for handing one account to a payment
-//     processor.
+//     processor;
+//   - /webhook_verification_key/get, for the keys Plaid signs webhooks with.
 //
-// Sandbox-only endpoints are on Sandbox, for tests. Webhooks (and their JWT
-// verification) are not handled here yet.
+// The webhooks themselves, which Plaid sends and nobody asks for, are read by
+// ParseWebhook once a WebhookVerifier has found them to be Plaid's
+// (webhook.go). What to do about one is the bank service's.
+//
+// Sandbox-only endpoints are on Sandbox, for tests.
 //
 // API is the interface the bank service consumes; Client implements it, and
 // plaidtest is an in-process fake of Plaid's API that a real Client talks to.
@@ -136,6 +140,8 @@ const (
 	pathItemRemove           = "/item/remove"
 	pathInstitutionsGetByID  = "/institutions/get_by_id"
 	pathProcessorTokenCreate = "/processor/token/create"
+
+	pathWebhookVerificationKeyGet = "/webhook_verification_key/get"
 )
 
 // Config configures a Client.

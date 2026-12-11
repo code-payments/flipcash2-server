@@ -68,6 +68,8 @@ const (
 	CodeInvalidAccountID = "INVALID_ACCOUNT_ID"
 	// The institution ID does not exist.
 	CodeInvalidInstitution = "INVALID_INSTITUTION"
+	// No key Plaid signs webhooks with has the ID, in the environment asked.
+	CodeInvalidWebhookVerificationKeyID = "INVALID_WEBHOOK_VERIFICATION_KEY_ID"
 	// A field of the request is not one Plaid takes.
 	CodeInvalidField = "INVALID_FIELD"
 

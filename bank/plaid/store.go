@@ -248,6 +248,10 @@ func (r *LinkRead) Validate() error {
 // sets Unreachable and nothing else, so an answer that took longer than a later
 // read took to fail is still recorded, and clears it.
 //
+// A read that finds the connection working after the time Plaid announced it
+// would disconnect it ends the announcement: it did not happen, and the link
+// would otherwise ask the user to sign in again for good.
+//
 // It is the one place a read is turned into a link, for every Store. Version
 // is the store's to move.
 func (r *LinkRead) Apply(l *BankLink) bool {
@@ -265,6 +269,9 @@ func (r *LinkRead) Apply(l *BankLink) bool {
 		l.ItemError = &e
 	}
 	l.ConsentExpiresAt = cloneTime(r.ConsentExpiresAt)
+	if l.DisconnectsAt != nil && r.ItemError == nil && r.StartedAt.After(*l.DisconnectsAt) {
+		l.DisconnectsAt = nil
+	}
 	if r.AccountsKnown {
 		l.Accounts = ReconcileAccounts(l.Accounts, r.Accounts, r.StartedAt)
 	}
@@ -394,6 +401,21 @@ type Store interface {
 	//
 	// A link Plaid reports gone is not recorded but removed (see RemoveLink).
 	RecordRead(ctx context.Context, userID *commonpb.UserId, id LinkID, read *LinkRead) (*BankLink, error)
+
+	// RecordDisconnect records that Plaid announced it will disconnect itemID,
+	// the connection one of the user's links runs on, at at, in place of what
+	// it announced before, and returns the link as it then stands. It writes
+	// nothing, and returns the link as stored, when that is recorded already or
+	// the link runs on another connection (see BankLink.AnnounceDisconnect).
+	// ErrLinkNotFound is returned when the user has no such link.
+	RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id LinkID, itemID string, at time.Time) (*BankLink, error)
+
+	// ClearDisconnect forgets that Plaid announced it will disconnect itemID,
+	// and returns the link as it then stands. It writes nothing, and returns
+	// the link as stored, when there is nothing to forget, or the link runs on
+	// another connection by now, whose announcement is its own.
+	// ErrLinkNotFound is returned when the user has no such link.
+	ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id LinkID, itemID string) (*BankLink, error)
 
 	// RemoveLink deletes one of the user's links, its accounts and the
 	// connection it runs on, once that connection is gone at Plaid, and

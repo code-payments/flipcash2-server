@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -61,7 +62,9 @@ type serverEnv struct {
 
 	bank bankplaidpb.BankClient
 	kyc  kyccoinbasepb.KycClient
-	logs *observer.ObservedLogs
+	// webhooks is the server's endpoint for Plaid.
+	webhooks http.Handler
+	logs     *observer.ObservedLogs
 
 	// clock is the server's, and the fake's. It stands still unless advanced.
 	clock *testClock
@@ -149,6 +152,7 @@ func newServerEnvOn(
 	)
 	env.bank = bankplaidpb.NewBankClient(cc)
 	env.kyc = kyccoinbasepb.NewKycClient(cc)
+	env.webhooks = bankServer.WebhookHandler()
 
 	t.Cleanup(deps.teardown)
 	t.Cleanup(func() { requireNoTokensLogged(t, logs) })
@@ -165,16 +169,21 @@ func (e *serverEnv) in(t *testing.T) *serverEnv {
 	return &sub
 }
 
-// testClock is a clock that stands still unless advanced.
+// testClock is a clock that stands still unless advanced, or one that runs on
+// from now when it has started.
 type testClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	started time.Time
 }
 
 func (c *testClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	if c.started.IsZero() {
+		return c.now
+	}
+	return c.now.Add(time.Since(c.started))
 }
 
 func (c *testClock) Advance(d time.Duration) {
@@ -640,6 +649,14 @@ func (s *hookedStore) RecordRead(ctx context.Context, userID *commonpb.UserId, i
 	return hooked(s.hooks, ctx, "RecordRead", func() (*bankplaid.BankLink, error) { return s.Store.RecordRead(ctx, userID, id, read) })
 }
 
+func (s *hookedStore) RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, error) {
+	return hooked(s.hooks, ctx, "RecordDisconnect", func() (*bankplaid.BankLink, error) { return s.Store.RecordDisconnect(ctx, userID, id, itemID, at) })
+}
+
+func (s *hookedStore) ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, error) {
+	return hooked(s.hooks, ctx, "ClearDisconnect", func() (*bankplaid.BankLink, error) { return s.Store.ClearDisconnect(ctx, userID, id, itemID) })
+}
+
 func (s *hookedStore) RemoveLink(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (bool, error) {
 	return hooked(s.hooks, ctx, "RemoveLink", func() (bool, error) { return s.Store.RemoveLink(ctx, userID, id, itemID) })
 }
@@ -685,6 +702,10 @@ func (a *hookedAPI) RemoveItem(ctx context.Context, accessToken string) error {
 
 func (a *hookedAPI) GetInstitution(ctx context.Context, institutionID string) (*plaid.Institution, error) {
 	return hooked(a.hooks, ctx, "GetInstitution", func() (*plaid.Institution, error) { return a.API.GetInstitution(ctx, institutionID) })
+}
+
+func (a *hookedAPI) GetWebhookVerificationKey(ctx context.Context, keyID string) (*plaid.WebhookVerificationKey, error) {
+	return hooked(a.hooks, ctx, "GetWebhookVerificationKey", func() (*plaid.WebhookVerificationKey, error) { return a.API.GetWebhookVerificationKey(ctx, keyID) })
 }
 
 type hookedCipher struct {

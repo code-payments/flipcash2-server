@@ -54,6 +54,15 @@ func TestNextAction(t *testing.T) {
 		"consent ended":         {BankLink{Accounts: some, ConsentExpiresAt: in(-time.Hour)}, bankplaidpb.BankLink_RECONNECT},
 		"consent centuries out": {BankLink{Accounts: some, ConsentExpiresAt: ptr(time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC))}, bankplaidpb.BankLink_NONE},
 
+		// An announced disconnect is as the end of a consent, and the sooner of
+		// the two counts.
+		"disconnect far off":               {BankLink{Accounts: some, DisconnectsAt: in(renewWindow + 1)}, bankplaidpb.BankLink_NONE},
+		"disconnect in 7d":                 {BankLink{Accounts: some, DisconnectsAt: in(disconnectNotice)}, bankplaidpb.BankLink_RENEW},
+		"disconnect now":                   {BankLink{Accounts: some, DisconnectsAt: in(0)}, bankplaidpb.BankLink_RECONNECT},
+		"disconnect before consent":        {BankLink{Accounts: some, DisconnectsAt: in(time.Hour), ConsentExpiresAt: in(renewWindow + 1)}, bankplaidpb.BankLink_RENEW},
+		"disconnect after consent":         {BankLink{Accounts: some, DisconnectsAt: in(time.Hour), ConsentExpiresAt: in(-1)}, bankplaidpb.BankLink_RECONNECT},
+		"disconnect passed before consent": {BankLink{Accounts: some, DisconnectsAt: in(-1), ConsentExpiresAt: in(time.Hour)}, bankplaidpb.BankLink_RECONNECT},
+
 		// What comes before what.
 		"unreachable over all":            {BankLink{Unreachable: true, ItemError: itemError(plaid.CodeItemNotSupported), ConsentExpiresAt: in(-1)}, bankplaidpb.BankLink_TRY_LATER},
 		"bank down over no accounts":      {BankLink{ItemError: bankError(plaid.CodeInstitutionDown)}, bankplaidpb.BankLink_TRY_LATER},
@@ -67,6 +76,20 @@ func TestNextAction(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tc.want.String(), nextAction(&tc.link, now).String())
 		})
+	}
+}
+
+func TestRelinkBy(t *testing.T) {
+	sooner, later := now.Add(time.Hour), now.Add(2*time.Hour)
+	for _, tc := range []struct{ consent, disconnect, want *time.Time }{
+		{nil, nil, nil},
+		{&sooner, nil, &sooner},
+		{nil, &sooner, &sooner},
+		{&sooner, &later, &sooner},
+		{&later, &sooner, &sooner},
+		{&sooner, &sooner, &sooner},
+	} {
+		require.Equal(t, tc.want, (&BankLink{ConsentExpiresAt: tc.consent, DisconnectsAt: tc.disconnect}).relinkBy())
 	}
 }
 

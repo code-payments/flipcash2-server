@@ -38,8 +38,9 @@ import (
 //	                        the key of the connection it runs on),
 //	                        institution_name (S), linked_at, accounts (L of M,
 //	                        in the link's order), item_error (M, absent for
-//	                        none), consent_expires_at (S, absent for none),
-//	                        unreachable (BOOL), read_at, and version (N), from 1.
+//	                        none), consent_expires_at and disconnects_at (S,
+//	                        absent for none), unreachable (BOOL), read_at, and
+//	                        version (N), from 1.
 //	                        A link is found by its ID by reading all of the
 //	                        user's, at most MaxBankLinks, so it has no index.
 //	  attempt#<key hex>     one CompleteBankLink: created_at, item_id (S, absent
@@ -55,9 +56,9 @@ import (
 //	             absent when it did not say and until it is linked), and the
 //	             index attributes below.
 //
-// consent_expires_at is RFC 3339 text because it is not a time of ours but
-// whatever date the bank gives, and one far enough out to mean "never" does
-// not fit in epoch nanos.
+// consent_expires_at and disconnects_at are RFC 3339 text because they are not
+// times of ours but whatever date the bank or Plaid gives, and one far enough
+// out to mean "never" does not fit in epoch nanos.
 //
 // An unanswered attempt never has expires_at: it is the record that something
 // is left to finish, so only answering it lets it be forgotten.
@@ -70,9 +71,10 @@ import (
 // far below what a partition can.
 //
 // A write that changes one record is a conditional write of that item: a read
-// of a link recorded (RecordRead) and a connection deleted (DeleteConnection).
-// The rest change records that must agree, across the two tables, and each is
-// one TransactWriteItems:
+// of a link recorded (RecordRead), a disconnect announced for one recorded or
+// cleared (RecordDisconnect, ClearDisconnect), and a connection deleted
+// (DeleteConnection). The rest change records that must agree, across the two
+// tables, and each is one TransactWriteItems:
 //
 //	ClaimConnection  the connection and the attempt, each put only if there is
 //	                 none, and #meta, with one more recent link. A connection
@@ -98,11 +100,12 @@ import (
 //
 // What to write is decided in Go from a read, on the same model helpers the
 // memory store uses (AtLimit, LinkCompletion.Link, LinkRead.Apply,
-// AddRecentLink), and the write is conditioned on what was read. A link's
-// version starts again at 1 when the bank is linked anew after a removal, so a
-// link is conditioned on its ID too. #meta is conditioned on its version, which
-// every link added or removed moves. The deletion of a connection needs no
-// read first, since its condition is all there is to decide.
+// BankLink.AnnounceDisconnect, BankLink.ClearDisconnect, AddRecentLink), and
+// the write is conditioned on what was read. A link's version starts again at 1
+// when the bank is linked anew after a removal, so a link is conditioned on its
+// ID too. #meta is conditioned on its version, which every link added or
+// removed moves. The deletion of a connection needs no read first, since its
+// condition is all there is to decide.
 //
 // A write is lost when a condition fails, or when DynamoDB cancels it for
 // overlapping another transaction (TransactionConflict), which the SDK does
@@ -145,6 +148,7 @@ const (
 	attrAccounts         = "accounts"           // L of M, see the account keys
 	attrItemError        = "item_error"         // M, see the item error keys
 	attrConsentExpiresAt = "consent_expires_at" // S, RFC 3339
+	attrDisconnectsAt    = "disconnects_at"     // S, RFC 3339
 	attrUnreachable      = "unreachable"        // BOOL
 	attrReadAt           = "read_at"            // N, nanos
 
@@ -534,14 +538,32 @@ func (s *store) RecordRead(ctx context.Context, userID *commonpb.UserId, id bank
 	if err := read.Validate(); err != nil {
 		return nil, err
 	}
+	return s.changeLink(ctx, "record bank link read", userID, id, read.Apply)
+}
 
-	return untilDecided(ctx, "record bank link read", func() (*bankplaid.BankLink, error) {
+func (s *store) RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, error) {
+	return s.changeLink(ctx, "record bank link disconnect", userID, id, func(l *bankplaid.BankLink) bool {
+		return l.AnnounceDisconnect(itemID, at)
+	})
+}
+
+func (s *store) ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, error) {
+	return s.changeLink(ctx, "clear bank link disconnect", userID, id, func(l *bankplaid.BankLink) bool {
+		return l.ClearDisconnect(itemID)
+	})
+}
+
+// changeLink runs change on a link, which reports whether it changed it, and
+// writes the link if so, over the version read. It returns the link as it then
+// stands. what names the write in an error.
+func (s *store) changeLink(ctx context.Context, what string, userID *commonpb.UserId, id bankplaid.LinkID, change func(*bankplaid.BankLink) bool) (*bankplaid.BankLink, error) {
+	return untilDecided(ctx, what, func() (*bankplaid.BankLink, error) {
 		link, err := s.GetLink(ctx, userID, id)
 		if err != nil {
 			return nil, err
 		}
 		readVersion := link.Version
-		if !read.Apply(link) {
+		if !change(link) {
 			return link, nil
 		}
 		link.Version++
@@ -1103,16 +1125,19 @@ func linkItem(l *bankplaid.BankLink) (map[string]types.AttributeValue, error) {
 			attrErrorCodeReason: avS(l.ItemError.ErrorCodeReason),
 		}}
 	}
-	if l.ConsentExpiresAt != nil {
+	for attr, date := range map[string]*time.Time{attrConsentExpiresAt: l.ConsentExpiresAt, attrDisconnectsAt: l.DisconnectsAt} {
+		if date == nil {
+			continue
+		}
 		// The offset is kept as given, on the way back too: in the last year
 		// there is, taking a time to UTC can leave one that has no text form.
 		// MarshalText refuses such a time rather than store a link that cannot
 		// be read.
-		text, err := l.ConsentExpiresAt.MarshalText()
+		text, err := date.MarshalText()
 		if err != nil {
-			return nil, fmt.Errorf("%w: consent expiry: %w", bankplaid.ErrInvalidRecord, err)
+			return nil, fmt.Errorf("%w: %s: %w", bankplaid.ErrInvalidRecord, attr, err)
 		}
-		item[attrConsentExpiresAt] = avS(string(text))
+		item[attr] = avS(string(text))
 	}
 	return item, nil
 }
@@ -1155,13 +1180,8 @@ func linkFromItem(item map[string]types.AttributeValue) (*bankplaid.BankLink, er
 		}
 		d.adopt(e)
 	}
-	if d.has(attrConsentExpiresAt) {
-		var at time.Time
-		if err := at.UnmarshalText([]byte(d.str(attrConsentExpiresAt))); err != nil {
-			d.fail("%s: %w", attrConsentExpiresAt, err)
-		}
-		l.ConsentExpiresAt = &at
-	}
+	l.ConsentExpiresAt = d.date(attrConsentExpiresAt)
+	l.DisconnectsAt = d.date(attrDisconnectsAt)
 	if d.err != nil {
 		return nil, fmt.Errorf("stored bank link: %w", d.err)
 	}
@@ -1290,6 +1310,18 @@ func (d *decoder) list(attr string) []types.AttributeValue {
 func (d *decoder) int(attr string) int64 { return d.number(attr, d.item[attr]) }
 
 func (d *decoder) time(attr string) time.Time { return d.nanos(attr, d.item[attr]) }
+
+// date reads a date kept as text, nil when there is none.
+func (d *decoder) date(attr string) *time.Time {
+	if !d.has(attr) {
+		return nil
+	}
+	var at time.Time
+	if err := at.UnmarshalText([]byte(d.str(attr))); err != nil {
+		d.fail("%s: %w", attr, err)
+	}
+	return &at
+}
 
 // number and nanos read a value that is attr's, or one of a list that is.
 func (d *decoder) number(attr string, av types.AttributeValue) int64 {

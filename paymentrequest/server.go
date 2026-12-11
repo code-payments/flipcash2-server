@@ -73,10 +73,10 @@ const (
 //     (Access.SpeakerStanding), and the standing also says whether the chat
 //     takes the request's text in plaintext (a public group) or encrypted
 //     under the chat's scheme (a keyed private group's chat key, or a DM's
-//     pairwise key). For now public groups are refused outright (see
-//     CreatePaymentRequest), a transitional gate. In a DM, the standing
-//     admits its two members alone, and no one in a DM with the team
-//     account, so a request is never made there.
+//     pairwise key). For now a public group takes a collection alone: a
+//     split there is refused (see CreatePaymentRequest), a transitional
+//     gate. In a DM, the standing admits its two members alone, and no one
+//     in a DM with the team account, so a request is never made there.
 //   - Seeing a request, alone or in its chat's listing, or its Payers
 //     (GetPayers), is reading the chat in full (Access.CanListen): its
 //     members, and a non-member of a public group who satisfies its listener
@@ -124,9 +124,10 @@ type Server struct {
 
 	now func() time.Time
 
-	// allowPublicGroups lifts the refusal of public groups on creation (see
-	// CreatePaymentRequest). Only tests set it (see WithPublicGroupRequests).
-	allowPublicGroups bool
+	// allowPublicGroupSplits lifts the refusal of splits in public groups on
+	// creation (see CreatePaymentRequest). Only tests set it (see
+	// WithPublicGroupSplits).
+	allowPublicGroupSplits bool
 
 	paymentrequestpb.UnimplementedPaymentRequestServer
 }
@@ -143,13 +144,14 @@ func WithClock(now func() time.Time) ServerOption {
 	}
 }
 
-// WithPublicGroupRequests lifts the transitional refusal of requests in public
-// groups (see CreatePaymentRequest), so the plaintext path stays built and
-// tested while it is closed. It is for tests only: no production server sets
-// it, and opening public groups is deleting the check, not setting this.
-func WithPublicGroupRequests() ServerOption {
+// WithPublicGroupSplits lifts the transitional refusal of splits in public
+// groups (see CreatePaymentRequest), so a split's plaintext path stays built
+// and tested while it is closed. A collection in a public group is taken
+// without it. It is for tests only: no production server sets it, and opening
+// public groups to splits is deleting the check, not setting this.
+func WithPublicGroupSplits() ServerOption {
 	return func(s *Server) {
-		s.allowPublicGroups = true
+		s.allowPublicGroupSplits = true
 	}
 }
 
@@ -221,7 +223,7 @@ func NewServer(
 // first, the store and chat reads next, and moderation, a call out, last:
 // the chat must be the kind's, a group's ID for the group_chat kind and a
 // DM's for the dm kind, told by its length (CHAT_NOT_SUPPORTED); the caller
-// must be able to speak in it (DENIED); it must not be a public group
+// must be able to speak in it (DENIED); a split must not be in a public group
 // (CHAT_NOT_SUPPORTED, transitional, see below); the text, when set, must be
 // in the form the chat takes, plaintext in a public group and encrypted under
 // the chat's own scheme in a private group or a DM (ENCRYPTION_NOT_ALLOWED,
@@ -250,10 +252,10 @@ func NewServer(
 // moderated: plaintext text in a DM is ENCRYPTION_REQUIRED before moderation
 // is reached.
 //
-// The proto supports public groups; they are refused for now, a transitional
-// gate removed by deleting this check (see WithPublicGroupRequests). The
-// plaintext path below is built and tested so lifting it changes nothing
-// else.
+// The proto supports both types in public groups. A collection is taken
+// there; a split is refused for now, a transitional gate removed by deleting
+// this check (see WithPublicGroupSplits). A split's plaintext path below is
+// built and tested, as a collection's is, so lifting it changes nothing else.
 //
 // The RPC is retry-safe. The request's ID is derived from the caller and the
 // request's idempotency key (see MustDeriveID), so a retry names the same
@@ -364,9 +366,11 @@ func (s *Server) CreatePaymentRequest(ctx context.Context, req *paymentrequestpb
 		return &paymentrequestpb.CreatePaymentRequestResponse{Result: paymentrequestpb.CreatePaymentRequestResponse_DENIED}, nil
 	}
 
-	// Public groups are refused for now, whoever asks (see above). Only a
-	// public group takes plaintext alone.
-	if speaker.Encryption == chat.EncryptionNone && !s.allowPublicGroups {
+	// A public group takes a collection alone for now, whoever asks (see
+	// above): a split there is refused, and a collection goes on to the
+	// checks below. Only a public group takes plaintext alone. The check
+	// admits a collection rather than refusing a split, so it fails closed.
+	if speaker.Encryption == chat.EncryptionNone && collection == nil && !s.allowPublicGroupSplits {
 		return &paymentrequestpb.CreatePaymentRequestResponse{Result: paymentrequestpb.CreatePaymentRequestResponse_CHAT_NOT_SUPPORTED}, nil
 	}
 

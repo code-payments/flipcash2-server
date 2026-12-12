@@ -138,6 +138,12 @@
 //   - Deleting the Coinbase customer when a Flipcash account is deleted.
 //   - The bank payout itself, which builds on a verified user.
 //
+// # Other packages
+//
+// What else only a verified user may do asks StatusReader, which reads the
+// same state with none of the detail: linking a bank account does (package
+// bank/plaid).
+//
 // # Wiring
 //
 // The parent application creates the table (dynamodb.CreateTables), builds a

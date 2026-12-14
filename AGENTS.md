@@ -36,7 +36,7 @@ Register the stores' pool with `pg.SetupGlobalPgxPool` or [ExecuteTxWithinCtx](d
 
 ## Schemas and migrations
 
-Define DynamoDB LSIs at table creation. Omit sparse index keys from unrelated items. `CreateTables` leaves existing tables unchanged. Coordinate separate provisioning of new GSIs and wait for ACTIVE before shipping readers. Preserve required strong reads. Never rely on eventually consistent indexes for authorization or uniqueness.
+Define DynamoDB LSIs at table creation. Omit sparse index keys from unrelated items. Check how each domain's `CreateTables` handles existing tables. Coordinate separate GSI provisioning where needed. Wait for ACTIVE before shipping readers. Preserve required strong reads. Never rely on eventually consistent indexes for authorization or uniqueness.
 
 Use Prisma for the [Postgres schema](database/prisma/schema.prisma) and migrations. Never run `make generate`, `make deploy` or the shared `make db`. Generating the unused Go client can break builds and reintroduce Prisma during tidy.
 

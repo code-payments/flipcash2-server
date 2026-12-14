@@ -10,7 +10,11 @@ If a task assignment explicitly specifies its own procedure (which checks to run
 
 Never read or expose real secrets, credentials, credential files or private keys. Never modify production or shared infrastructure, operate on production data, initiate real financial transactions or disturb another session's resources. Dependency downloads, synthetic credentials, locally generated test identities and isolated tests are fine within these limits.
 
-Use the Go version in [go.mod](go.mod). Never commit machine-local development replacements or workspace overrides. Start Docker and run these checks in order from the repository root.
+Use the Go version in [go.mod](go.mod). Never commit machine-local development replacements or workspace overrides.
+
+Before integration tests or manual Prisma use, verify that `go.mod` and `go.sum` have no staged or unstaged changes. Integration adds the Prisma CLI to both files, which can mask dependency problems. Never commit the CLI.
+
+Start Docker and run these checks in order from the repository root.
 
 ```sh
 go build ./...
@@ -18,11 +22,11 @@ go mod tidy -diff
 make test-integration
 ```
 
-`make test` runs ordinary tests. [CI](.github/workflows/test.yml) runs `make test-integration`, which adds Postgres and DynamoDB Local tests. Containers expire after 120 seconds.
+`make test` runs ordinary tests. [CI](.github/workflows/test.yml) runs `make test-integration`, which adds Docker store tests. The harnesses schedule both Postgres and DynamoDB Local test containers to expire after 120 seconds. Go's integration test timeout is five minutes per package.
 
-Build and check modules first. Integration adds the Prisma CLI to `go.mod` and `go.sum`, which can mask dependency problems. For manual Prisma use, run the same pinned `go get` command from the root [Makefile](Makefile) under `test-integration`. Never commit the CLI.
+For manual Prisma use, run the same pinned `go get` command from the root [Makefile](Makefile) under `test-integration`.
 
-Start both operations with no staged or unstaged module changes. Afterward, even on failure or interruption, restore only tooling edits. Use `git restore --source=HEAD -- :/go.mod :/go.sum` only after verifying it preserves all other work.
+After either operation, even on failure or interruption, restore only tooling edits. Use `git restore --source=HEAD -- :/go.mod :/go.sum` only after verifying it preserves all other work.
 
 External tests require explicit authorization and the same safeguards. The `claude` tag calls Anthropic and may need untracked fixtures. `androidIntegration` uses Google credentials. For `cdpsandbox`, send only synthetic data and documented magic values to Coinbase Sandbox and delete every customer created, even on failure.
 
@@ -50,7 +54,7 @@ Review and commit SQL with the schema. Preserve published migrations. Timestamp 
 
 ## Correctness and concurrency
 
-Preserve protobuf widths (32-byte account public keys, 16-byte UUID user IDs) and each store's encodings. Enforce [chat ID widths](chat/model.go) by type. Derive 32-byte DM IDs from type and canonical participants. For client-created groups, polls and payment requests, preserve separate hash domains and deterministic 16-byte IDs derived from creator and 16-byte idempotency key.
+Preserve protobuf widths (32-byte account public keys, 16-byte UUID user IDs) and each store's encodings. Follow each domain's contracts and tests to preserve identifier widths, deterministic derivation, canonical participant ordering, hash domain separation and idempotency guarantees.
 
 Enforce uniqueness at creation. Resolve authorized retries from stored state. Reject cross-sender message replays and retain deduplication records through all supported retry windows. Update index keys atomically with authoritative records. For versioned changes such as roster and viewer state, increment by exactly one per change, never on no-ops or replays. Only the winning write publishes. Refetch on version gaps.
 

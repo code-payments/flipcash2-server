@@ -32,11 +32,17 @@ External tests (`claude`, `androidIntegration`, `cdpsandbox`) require explicit a
 
 Keep memory, persistent and cache implementations consistent. Preserve sentinel errors, keys, enum values and distinctions between absent and zero values. Extend shared `tests/` conformance suites across backends and retain backend-specific contention and failure tests.
 
-Register the stores' pool with `pg.SetupGlobalPgxPool` or [ExecuteTxWithinCtx](database/postgres/tx.go) silently runs without a transaction. Never nest it. Pass the callback context throughout and verify every read and write joins the transaction at sufficient isolation. Direct pool queries bypass it. Return errors to trigger rollback, propagate commit failures and test rollback on Postgres.
+### Postgres transactions
+
+Register the stores' pool with `pg.SetupGlobalPgxPool`. Without a global pool, [ExecuteTxWithinCtx](database/postgres/tx.go) silently runs the callback outside a transaction. Never nest it. Pass the callback context throughout and verify every read and write joins the transaction at sufficient isolation. Direct pool queries bypass it. Return errors to trigger rollback, propagate commit failures and test rollback on Postgres.
+
+### DynamoDB consistency
+
+Preserve required strong reads. Never rely on eventually consistent indexes for authorization or uniqueness.
 
 ## Schemas and migrations
 
-Define DynamoDB LSIs at table creation. Omit sparse index keys from unrelated items. Check how each domain's `CreateTables` handles existing tables. Coordinate separate GSI provisioning where needed. Wait for ACTIVE before shipping readers. Preserve required strong reads. Never rely on eventually consistent indexes for authorization or uniqueness.
+Define DynamoDB LSIs at table creation. Omit sparse index keys from unrelated items. Check how each domain's `CreateTables` handles existing tables. Coordinate separate GSI provisioning where needed. Wait for ACTIVE before shipping readers.
 
 Use Prisma for the [Postgres schema](database/prisma/schema.prisma) and migrations. Never run `make generate`, `make deploy` or the shared `make db`. Generating the unused Go client can break builds and reintroduce Prisma during tidy.
 
@@ -64,25 +70,25 @@ Generate cryptographically random payment credentials and store them securely. D
 
 ## Authentication, authorization and privacy
 
-Preserve protobuf contracts, validation interceptors, stream order and authentication requirements. Verify signatures against the exact required payload and signer, including optional authentication when present. Check resource permissions separately.
+Preserve protobuf contracts, validation, authentication and stream semantics. Verify signatures against the required payload and signer, including optional authentication when present. Enforce resource permissions separately.
 
-Share [chat.Access](chat/access.go) across services. Only `Reads()` may briefly cache positive group membership for content reads. Require fresh membership elsewhere. Bound rule admissions separately. Never broaden authorization caching without explicit justification.
+Centralize chat authorization through [chat.Access](chat/access.go). Allow brief caching of positive group membership only for content reads. Require fresh membership elsewhere. Never broaden authorization caching without explicit justification.
 
 Let chat determine encryption. Keep ciphertext opaque except in [team-created private groups](flipcashteam/group.go), which the server can read. Redact after media hydration and fail closed across responses and streams.
 
-Use the same `teamUserID` throughout. Preserve the team's write-only role and payment restrictions. Keep its signing key separate from the derivation secret that unlocks every team-created group. Changing the derivation or secret breaks existing groups.
+Preserve the team's write-only role and payment restrictions. Keep its signing key separate from the group derivation secret. Maintain [cryptographic compatibility](flipcashteam/crypto.go) for existing groups. Never expose secret material.
 
-Never persist or log raw secrets, bearer tokens or [KYC submissions](kyc/coinbase/server.go). Disable KYC request logging. Keep submissions out of errors. Log only safe identifiers and provider status, type and correlation ID. Exclude invalid submissions, IPs and provider free text. Separate KYC and app signing keys. Sign only exact [allowlist](thirdparty/coinbase.go) matches.
+Never persist or log raw secrets, bearer tokens or identity submissions. Follow the [KYC specification](kyc/coinbase/server.go) for validation, logging and credential separation. Disable KYC request logging and keep submissions out of errors. Sign Coinbase requests for apps only on exact [allowlist](thirdparty/coinbase.go) matches.
 
-At the [edge](edge/doc.go), strip internal RPC keys, replace `x-forwarded-for` with the resolved address and sanitize new trusted headers. Never log bodies, header values or client addresses there.
+At the [edge proxy](edge/doc.go), sanitize all headers trusted by backends. Never log bodies, header values or client addresses there.
 
-## OCP and asynchronous processing
+Preserve registration, antispam and moderation safeguards. Verify [moderation attestations](moderation/validator.go) against the intended content and its use. Keep legacy exceptions narrowly scoped.
 
-Preserve IAP registration and antispam gates. Validate [moderation attestations](moderation/validator.go) against the expected signer, content hash, age and server-selected kind. Allow missing kinds only in legacy mode.
+## Asynchronous processing and events
 
-Expect concurrent, out-of-order, at-least-once delivery. [Reload authoritative intents](task/chat.go), deduplicate effects durably and resume partial work in order. Record completed payments before announcing them, even if eligibility changes. Propagate failures, including malformed input.
+Design tasks for concurrent, out-of-order, at-least-once execution. Deduplicate effects durably, preserve the order of dependent effects and resume partial work safely. Propagate failures for retry, including malformed input.
 
-Publish only to authorized audiences. Keep private updates off shared topics. Delivery is best effort. Reconcile missed notifications from authoritative state.
+Publish events only to authorized audiences. Delivery is best effort. Support reconciliation from authoritative state.
 
 ## Conventions
 

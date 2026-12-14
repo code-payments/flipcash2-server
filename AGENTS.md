@@ -10,7 +10,7 @@ If a task assignment explicitly specifies its own procedure (which checks to run
 
 Never read or expose real secrets, credentials, credential files or private keys. Never modify production or shared infrastructure, operate on production data, initiate real financial transactions or disturb another session's resources. Dependency downloads, synthetic credentials, locally generated test identities and isolated tests are fine within these limits.
 
-Use the Go version in [go.mod](go.mod). Never commit machine-local development replacements or workspace overrides. Run these in order from the root.
+Use the Go version in [go.mod](go.mod). Never commit machine-local development replacements or workspace overrides. Start Docker and run these checks in order from the repository root.
 
 ```sh
 go build ./...
@@ -18,11 +18,13 @@ go mod tidy -diff
 make test-integration
 ```
 
-`make test` runs the ordinary suite. [CI](.github/workflows/test.yml) runs `make test-integration`, which includes it and adds Docker store tests. Postgres and DynamoDB Local containers expire after 120 seconds. [Postgres tests](database/prisma/test/util.go) apply migrations to their own containers.
+`make test` runs ordinary tests. [CI](.github/workflows/test.yml) runs `make test-integration`, which adds Postgres and DynamoDB Local tests. Containers expire after 120 seconds.
 
-The [integration target](Makefile) first runs `go get github.com/steebchen/prisma-client-go@v0.47.0`, which can mask module problems. For integration or manual Prisma use, start with no staged or unstaged module changes. Afterward, even on interruption, verify only tooling changes remain before running `git restore --source=HEAD -- :/go.mod :/go.sum`. Preserve unrelated edits. Never commit the CLI.
+Build and check modules first. Integration adds the Prisma CLI to `go.mod` and `go.sum`, which can mask dependency problems. For manual Prisma use, run the same pinned `go get` command from the root [Makefile](Makefile) under `test-integration`. Never commit the CLI.
 
-External test tags require explicit authorization and the same safeguards. `claude` calls Anthropic and sometimes needs untracked moderation fixtures. `androidIntegration` uses Google credentials. `cdpsandbox` calls Coinbase Sandbox. Use only synthetic data and documented magic values there and delete every customer created, even on failure.
+Start both operations with no staged or unstaged module changes. Afterward, even on failure or interruption, restore only tooling edits. Use `git restore --source=HEAD -- :/go.mod :/go.sum` only after verifying it preserves all other work.
+
+External tests require explicit authorization and the same safeguards. The `claude` tag calls Anthropic and may need untracked fixtures. `androidIntegration` uses Google credentials. For `cdpsandbox`, send only synthetic data and documented magic values to Coinbase Sandbox and delete every customer created, even on failure.
 
 ## Stores and transactions
 
@@ -34,54 +36,51 @@ Enforce uniqueness and monotonic updates with constraints and conditional writes
 
 ## Schemas and migrations
 
-For DynamoDB, update the domain's [table definitions](chat/dynamodb/table.go). Omit sparse index key attributes from unrelated items. Define LSIs at table creation. `CreateTables` won't add GSIs to existing tables. Coordinate separate provisioning and wait for ACTIVE before shipping readers.
+In DynamoDB [table definitions](chat/dynamodb/table.go), define LSIs at creation. Omit sparse index keys from unrelated items. `CreateTables` won't add GSIs to existing tables. Coordinate separate provisioning and wait for ACTIVE before shipping readers.
 
-Use Prisma for the [Postgres schema](database/prisma/schema.prisma) and migrations. Never run `make generate`, `make deploy` or the shared `make db`. Go still builds the unused, ignored client in `database/prisma/db/`. Generating it can break builds and reintroduce Prisma during tidy.
+Use Prisma for the [Postgres schema](database/prisma/schema.prisma) and migrations. Never run `make generate`, `make deploy` or the shared `make db`. Generating the unused, ignored Go client can break builds and reintroduce Prisma during tidy.
 
-In `database/`, point `DATABASE_URL` in an isolated `.env` only at your disposable local Postgres instance with a unique container name and loopback port. Wait for TCP readiness. Use the temporary CLI above. Run `make format` and set `name` to a descriptive snake_case name. Clear inherited URLs to prevent overrides.
+In `database/`, set `DATABASE_URL` in an isolated `.env` to point only at your disposable local Postgres container with a unique name and loopback port. Wait for TCP readiness. Set `name` to a descriptive snake_case name and clear the inherited URL. Even create-only uses a shadow database and applies pending migrations.
 
 ```sh
 env -u DATABASE_URL go run github.com/steebchen/prisma-client-go migrate dev --create-only --skip-generate --name "${name:?}"
 ```
 
-Prisma uses a shadow database and applies pending migrations before generating SQL. Review and commit SQL with the schema. Preserve published migrations. Timestamp new ones after upstream migrations, preserving order and hand edits. After reordering or editing applied migrations, verify a fresh database yields an empty check migration. Discard that migration and clean up your own resources.
+Review and commit SQL with the schema. Preserve published migrations. Timestamp new migrations after upstream ones, retaining order and hand edits. After reordering or editing applied migrations, verify a fresh database yields an empty check migration. Discard it and clean up your resources.
 
 ## Correctness and concurrency
 
-- Preserve raw 32-byte public keys and 16-byte UUID user IDs. Enforce [chat ID widths](chat/model.go) by type. Derive 32-byte DM IDs from type and canonical participants. For client requests, derive 16-byte group, poll and payment request IDs from creator and 16-byte idempotency key. Preserve hash namespaces and encodings. Enforce uniqueness at creation and return the stored result on retry.
-- Increment roster and viewer state versions by exactly one per change, never on no-ops or replays. Only the winning write publishes the change. Apply consecutive updates and refetch on gaps.
-- Accept [votes](poll/model.go) only before closing, bound vote writes and leave room for clock skew before a strongly consistent tally. Deduplicate by chat and client message ID for at least 30 days and through `poll.SendRetryWindow`. Reject cross-sender replays.
-- Commit private [archive state](chat/archive.go) and feed folder keys together, independent of roster version. Only explicit unarchive restores the inbox during membership. Departure clears the archive. Suppress pushes and badge increments. Keep DM delivery and user topics unchanged. Follow archived group topics per stream only during `FollowArchive` and its linger. Reconcile archives alongside memberships.
+Preserve protobuf widths (32-byte account public keys, 16-byte UUID user IDs) and each store's encodings. Enforce [chat ID widths](chat/model.go) by type. Derive 32-byte DM IDs from type and canonical participants. For client-created groups, polls and payment requests, preserve separate hash domains and deterministic 16-byte IDs derived from creator and 16-byte idempotency key.
+
+Enforce uniqueness at creation. Resolve authorized retries from stored state. Reject cross-sender message replays and retain deduplication records through all supported retry windows. Update index keys atomically with authoritative records. For versioned changes such as roster and viewer state, increment by exactly one per change, never on no-ops or replays. Only the winning write publishes. Refetch on version gaps.
 
 ## Payments
 
-Read direct payment destinations only through [intent.GetDirectPayment](intent/chat.go). Before money moves, validate intent shape, payer, recipient owners, chat, currency and amounts against authoritative records. Group payments require speaker standing and distinct recipients among other members. Preserve integer quarks, mint precision, currency-specific bounds, rounding and tolerances. Use `send.MinimumTransferValue` for minor units. Payment requests require positive whole minor units.
+Read direct payment destinations only through [intent.GetDirectPayment](intent/chat.go). Before money moves, validate intent shape, payer, destination owners, chat, eligibility, currency and amounts against authoritative records. Check each validator's contract and [tests](intent/integration_test.go) for exceptions. Use integer quarks and preserve mint precision, currency-specific bounds, rounding and tolerances.
 
-Opening an ordinary DM by payment requires the recipient's fee or the currency preset minimum if unset. [StartChat](chat/create.go) accepts fresh shared private group proof instead of payment. Proof never discounts a payment. Neither path checks blocks or repeats the opening gate for existing DMs. Only the recorded opening payment can offer a return, even under races and retries.
-
-Store random 32-byte payment and return intent credentials to prevent preemption. For open requests, [GetPaymentIntentId](paymentrequest/server.go) requires full read access and an eligible unpaid payer. Draw split IDs at creation and collection IDs on first issuance to a non-creator member. Reveal a [return ID](messaging/payment_return.go) only to the original receiver. Keep unused credentials out of logs, ordinary reads, events and pushes. Verify stored ID, parties, eligibility and full amount within tolerance. OCP's transactional intent uniqueness prevents double payment.
+For requested payments and returns, generate cryptographically random 32-byte intent IDs. Persist them and disclose unused IDs only to authorized payers. Keep unused IDs out of logs, messages, events and pushes. Validate against the stored ID and parties. Enforce intent uniqueness atomically with the transfer to prevent concurrent double payment.
 
 ## Authentication, authorization and privacy
 
-Preserve the `flipcash2-protobuf-api` and `ocp-protobuf-api` contracts, validation interceptors, wire compatibility, results and stream ordering. Verify Ed25519 signatures over the exact serialized enclosing message with `auth` unset, restoring it afterward. Authenticate `StreamEvents` on the first message's `Params`. Verify optional auth whenever supplied. [Account authorization](account/authorizer.go) resolves identity. Check resource permissions separately.
+Preserve `flipcash2-protobuf-api` and `ocp-protobuf-api` contracts, validation interceptors, wire compatibility and stream order. Verify Ed25519 signatures over the exact enclosing message serialized with `auth` unset, then restore it. Verify optional auth when present. Authenticate `StreamEvents` on the first message's `Params`. [Account authorization](account/authorizer.go) resolves identity. Check resource permissions separately.
 
-Share [chat.Access](chat/access.go) across services. Reserve `Reads()` for content reads. Only positive group membership is remembered, briefly. Hits never extend that window. Invalidate locally on removal. Other servers and racing reads may lag. Use fresh membership for writes, speech, credential issuance, viewer membership reports, roster proofs and preview streams. Bound positive listener and speaker rule admissions separately. Members retain reading rights and membership if they stop satisfying rules. Read applicable bans and silences consistently on each check. Silenced members can still delete their own messages. The [store cache](chat/cache/store.go) holds immutable facts and a send-activity lower bound. Never cache group membership there.
+Share [chat.Access](chat/access.go) across services. Never cache group membership in the store. Reserve `Reads()` for content reads. It briefly caches positive group membership. Invalidate locally on removal and expect bounded lag elsewhere. Hits must never extend the window. Bound positive rule admissions separately. Require fresh membership checks for writes, speech, credential issuance, viewer membership reports, roster proofs and preview streams.
 
-Let chat determine encryption. User messages require ciphertext in DMs and keyed private groups, plaintext in public groups. Gate private speech on key availability. Keep ciphertext opaque. Server messages and payment metadata can be plaintext. Redact after media hydration and fail closed on errors across responses, nested messages and [streams](redact/event.go).
+Let chat determine encryption. Require encrypted user messages in DMs and keyed private groups, plaintext in public groups. Require a key for private group speech. Keep ciphertext opaque. Server messages and payment metadata may be plaintext. Redact after media hydration and fail closed across responses, nested messages and [streams](redact/event.go).
 
-Pass the same `teamUserID` explicitly throughout. Forbid client messages to team DMs, proof openings with the team, team payments and team split debts. Exclude the team from event delivery, pushes, pointer and inbox writes. [Team-created private groups](flipcashteam/group.go) are server-readable. Members can speak from creation. The team encrypts posts. Nobody else joins. Departure permanently ends delivery. Bind the team's signing key to its first account key and wrap for the user's first key. Keep the [group derivation](flipcashteam/crypto.go) and secret stable for existing groups. That secret unlocks every such group. Separate it from the signing key. Never log either.
+Pass the same `teamUserID` throughout. Forbid client messages to team DMs, proof openings with the team, team payments and team split debts. Exclude the team from event delivery, pushes, pointer and inbox writes. [Team-created private groups](flipcashteam/group.go) are server-readable. Bind signing to the team's first account key. Protect the separate [derivation secret](flipcashteam/crypto.go) that unlocks every such group. Preserve the derivation and secret for existing groups. Never log the signing key or derivation secret.
 
-Never store or log [invite tokens](chat/invite.go). Log only invite IDs. Verify the envelope signature against the creator, chat and invite. At the [edge](edge/doc.go), strip internal RPC keys and sanitize every new trusted header. Replace `x-forwarded-for` with the resolved address. Never log bodies, header values or client addresses there.
+Never store or log [invite tokens](chat/invite.go). Verify envelope signatures against creator, chat and invite. At the [edge](edge/doc.go), strip internal RPC keys, replace `x-forwarded-for` with the resolved address and sanitize new trusted headers. Never log bodies, header values or client addresses there.
 
-Keep [KYC submissions](kyc/coinbase/server.go) out of storage, logs and errors. Disable request logging interceptors there. Log only safe identifiers and Coinbase status, type and correlation ID. Never log invalid submissions, IPs or provider free text. Preserve conservative age checks to prevent permanent blocks, verified phone and configured email checks, and trusted requester IP validation. Use separate CDP keys for KYC and app JWTs. `thirdparty.GetJwt` signs only [allowlisted requests](thirdparty/coinbase.go) matching method and concatenated host and path exactly, without normalization.
+Keep [KYC submissions](kyc/coinbase/server.go) out of storage, logs and errors. Disable request logging interceptors. Log only safe identifiers and Coinbase status, type and correlation ID. Exclude invalid submissions, IPs and provider free text. Preserve conservative age checks to prevent permanent blocks, verified contact requirements and trusted requester IP validation. Use separate CDP keys for KYC and app JWTs. Sign only exact [allowlist](thirdparty/coinbase.go) matches.
 
 ## OCP and asynchronous processing
 
 Preserve IAP registration and antispam gates. Verify [moderation attestations](moderation/validator.go) against the expected signer, content hash, age and server-selected kind. Accept missing kinds only under the legacy compatibility flag.
 
-Handle concurrent, at-least-once OCP tasks. [Reload intents](task/chat.go), deduplicate effects durably and use the task UUID as cash message client ID. Record requested payments (even after closure or expiry) or mark returns before posting their cash messages. Retry incomplete work even when recording becomes a no-op. Return failures including malformed input.
+Expect concurrent, out-of-order, at-least-once OCP task delivery. [Reload authoritative intents](task/chat.go) and deduplicate effects durably. Record requested payments or mark returns before posting their cash messages, even if eligibility has since changed. Resume partial work on retry using the task UUID as client message ID. Propagate failures, including malformed input.
 
-Publish DM updates per eligible user and shared group updates once per chat. Assemble group feeds on read and page push recipients. Delivery is best effort. Only the winning transition publishes terminal [blob updates](blob/event.go), solely to the owner. Reconcile with `GetBlobs`. Blob workers need event forwarding and CloudFront signing with S3.
+Publish DM updates per eligible user, shared group updates once per chat and blob updates only to their owner. Page group pushes. Delivery is best effort. Reconcile missed events from durable state.
 
 ## Conventions
 
@@ -91,4 +90,4 @@ Propagate contexts, deadlines and cancellation. Bound detached post-commit work.
 
 Use `type(scope): summary` for every commit subject and PR title. Choose `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `ci` or `build`. The optional scope names the area. Start the imperative summary lowercase. Mark breaking changes with `!` after the type or scope.
 
-Squash merges use the commit subject for one commit and the PR title for several. Summarize the whole change. GitHub appends `(#N)`.
+PRs are squash-merged to `main`.

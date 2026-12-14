@@ -38,10 +38,10 @@ For DynamoDB, update the domain's [table definitions](chat/dynamodb/table.go). O
 
 Use Prisma for the [Postgres schema](database/prisma/schema.prisma) and migrations. Never run `make generate`, `make deploy` or the shared `make db`. Go still builds the unused, ignored client in `database/prisma/db/`. Generating it can break builds and reintroduce Prisma during tidy.
 
-In `database/`, use an isolated `.env` pointing `DATABASE_URL` only at your disposable Postgres instance with a unique container name and loopback port. Wait for TCP readiness. Temporarily install the CLI as above. Run `make format` and set `name` to a descriptive snake_case migration name.
+In `database/`, point `DATABASE_URL` in an isolated `.env` only at your disposable local Postgres instance with a unique container name and loopback port. Wait for TCP readiness. Use the temporary CLI above. Run `make format` and set `name` to a descriptive snake_case name. Clear inherited URLs to prevent overrides.
 
 ```sh
-go run github.com/steebchen/prisma-client-go migrate dev --create-only --skip-generate --name "${name:?}"
+env -u DATABASE_URL go run github.com/steebchen/prisma-client-go migrate dev --create-only --skip-generate --name "${name:?}"
 ```
 
 Prisma uses a shadow database and applies pending migrations before generating SQL. Review and commit SQL with the schema. Preserve published migrations. Timestamp new ones after upstream migrations, preserving order and hand edits. After reordering or editing applied migrations, verify a fresh database yields an empty check migration. Discard that migration and clean up your own resources.

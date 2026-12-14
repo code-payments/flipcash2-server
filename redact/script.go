@@ -54,8 +54,9 @@ func (s *script) spaced() bool {
 // wall of text still renders as one: each doubling costs a viewer one more
 // bit. The first bucket equals minUpperLetters, which is what lets an
 // all-caps message of that size render without a space (see renderWords).
-// The cap matches the messaging proto's 4096-character limit on text, so a
-// placeholder is never longer than a real message could be.
+// The cap matches maxTextRunes, the messaging proto's limit on text, and the
+// line breaks are reserved out of it (see shape.fit), so a placeholder is
+// never longer than a real message could be.
 var textBuckets = []int{4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096}
 
 // emojiBuckets are finer because a client renders one, two or a handful of

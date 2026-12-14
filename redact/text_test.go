@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -459,6 +460,70 @@ func TestText_UndisplayedLineIsBlank(t *testing.T) {
 	assert.Equal(t, 1, s.blanks)
 }
 
+// fieldLimits are the limits of every field a placeholder fills.
+var fieldLimits = []int{maxTextRunes, maxTitleRunes, maxDescriptionRunes}
+
+// Every field's limit leaves room for the most line breaks a shape can have
+// and a unit on every line, so fit never takes a line's last unit.
+func TestText_LimitsLeaveRoom(t *testing.T) {
+	maxLines := lineBuckets[len(lineBuckets)-1]
+	maxBreaks := maxLines - 1 + blankBuckets[len(blankBuckets)-1]
+	for _, limit := range fieldLimits {
+		assert.GreaterOrEqual(t, limit-maxBreaks, maxLines, limit)
+	}
+	assert.Equal(t, maxTextRunes, textBuckets[len(textBuckets)-1], "the last text bucket is the message limit")
+}
+
+// A placeholder at its field's last bucket gives up a unit per line break,
+// so it fits the field with its lines and blank lines intact; a shape that
+// already fits is unchanged.
+func TestText_FitsField(t *testing.T) {
+	for _, tc := range []struct {
+		text                string
+		limit               int
+		units, lines, blank int
+	}{
+		{strings.Repeat("a", 1750) + "\n" + strings.Repeat("a", 1750), maxTextRunes, 4095, 2, 0},
+		{strings.Repeat("a", 2000) + "\n\n\n" + strings.Repeat("a", 1500), maxTextRunes, 4096 - 1 - 2, 2, 2},
+		{strings.Repeat("a\n", 40), maxTextRunes, 40, 32, 0},
+		{strings.Repeat("abcdefghi\n", 400), maxTextRunes, 4096 - 31, 32, 0},
+		{strings.Repeat("a", 128) + "\n" + strings.Repeat("a", 127), maxTitleRunes, 255, 2, 0},
+		{strings.Repeat("a", 300) + "\n\n" + strings.Repeat("a", 200), maxDescriptionRunes, 512 - 1 - 1, 2, 1},
+		{strings.Repeat("a", 4096), maxTextRunes, 4096, 1, 0},
+		{strings.Repeat("a", 100) + "\n" + strings.Repeat("a", 100), maxTitleRunes, 255, 2, 0},
+		{strings.Repeat("a", 100) + "\n" + strings.Repeat("a", 100), maxTextRunes, 256, 2, 0},
+	} {
+		s := shapeWithin(tc.text, tc.limit)
+		assert.Equal(t, tc.units, s.units)
+		assert.Equal(t, tc.lines, s.lines)
+		assert.Equal(t, tc.blank, s.blanks)
+		out := fitText(seed, tc.text, tc.limit)
+		assert.Equal(t, tc.units+tc.lines-1+tc.blank, utf8.RuneCountInString(out))
+		assert.Len(t, strings.Split(out, "\n"), tc.lines+tc.blank)
+		assert.Equal(t, s, shapeWithin(out, tc.limit), "a placeholder's shape is its own")
+	}
+
+	// Fitting changes nothing for a shape the limit already holds.
+	for _, f := range fixtures {
+		for _, limit := range fieldLimits {
+			assert.Equal(t, shapeWithin(f.text, 1<<20), shapeWithin(f.text, limit), f.name)
+		}
+	}
+}
+
+// A required field whose text displays nothing gets the stand-in's
+// placeholder: the ordinary one of a short word, never "" and never the
+// original.
+func TestRequiredText_StandIn(t *testing.T) {
+	for _, text := range []string{"", " ", "\n", " \n\t\n ", "\u200d", "\u200f\u200b", "\u0301"} {
+		for _, limit := range fieldLimits {
+			assert.Equal(t, Text(seed, standIn), requiredText(seed, text, limit))
+		}
+	}
+	assert.Equal(t, Text(seed, "ok"), requiredText(seed, " ", maxTextRunes), "indistinguishable from a short word")
+	assert.Equal(t, Text(seed, "on my way"), requiredText(seed, "on my way", maxTextRunes))
+}
+
 func FuzzText(f *testing.F) {
 	for _, fx := range fixtures {
 		f.Add(fx.text)
@@ -470,9 +535,28 @@ func FuzzText(f *testing.F) {
 	f.Add("😂 😂 😂")
 	f.Add("\u200f😂😂")
 	f.Add("می\u200cخواهم")
+	f.Add(" ")
+	f.Add("\u200b\u0301")
+	f.Add(strings.Repeat("a", 1750) + "\n" + strings.Repeat("a", 1750))
+	f.Add(strings.Repeat("a", 128) + "\n" + strings.Repeat("a", 127))
+	f.Add(strings.Repeat("a", 300) + "\n\n" + strings.Repeat("a", 200))
 	f.Fuzz(func(t *testing.T, text string) {
 		out := Text(seed, text)
 		assert.Equal(t, out, Text(seed, text), "deterministic")
+		assert.LessOrEqual(t, utf8.RuneCountInString(out), maxTextRunes)
+
+		// Within each field's limit, a placeholder fits, is its own
+		// placeholder, and a required field's is never empty.
+		for _, limit := range fieldLimits {
+			fitted := fitText(seed, text, limit)
+			assert.True(t, utf8.ValidString(fitted))
+			assert.LessOrEqual(t, utf8.RuneCountInString(fitted), limit)
+			assert.Equal(t, fitted, fitText(seed, fitted, limit), "idempotent within %d", limit)
+			required := requiredText(seed, text, limit)
+			assert.NotEmpty(t, required)
+			assert.LessOrEqual(t, utf8.RuneCountInString(required), limit)
+			assert.Equal(t, required, requiredText(seed, required, limit), "required idempotent within %d", limit)
+		}
 
 		s := shapeOf(text)
 		if s.units == 0 {

@@ -20,13 +20,16 @@ import (
 // original, so every field is an allowlist decision and a field added to the
 // proto later is dropped until one is made for it. Per kind:
 //
-//   - Text: the text becomes Text(seed, text). Its link previews keep their
-//     count and order, so the card is rendered blurred where it was, and
-//     each becomes a placeholder like the content around it: the title and
-//     description are redacted like text, the image like media (below),
-//     and the URL becomes redactedURL, a fixed link that passes the same
-//     validation as any preview's and resolves to nothing, so the viewer
-//     sees that a link was previewed but not which.
+//   - Text: the text becomes Text(seed, text), or the stand-in placeholder
+//     when the text displays nothing (see requiredText). Its link previews
+//     keep their count and order, so the card is rendered blurred where it
+//     was, and each becomes a placeholder like the content around it: the
+//     title and description are redacted like text, the title with the
+//     stand-in and a description that displays nothing left empty, the
+//     image like media (below), and the URL becomes redactedURL, a fixed
+//     link that passes the same validation as any preview's and resolves
+//     to nothing, so the viewer sees that a link was previewed but not
+//     which.
 //   - Reply: the replied-to message ID, a per-chat sequence number, is
 //     kept so the client can quote the message it points at — the quoted
 //     message is redacted on its own. The body is redacted like a message.
@@ -62,6 +65,10 @@ import (
 //     what the poll asks, or the request asks for, is its own service's to
 //     show, behind its own gate. A variant this function does not know is
 //     ErrUnsupportedContent.
+//
+// Every text is rendered within its field's limit (see fitText), so a
+// placeholder of valid content is valid content: a read that redacts never
+// fails validation where the full read would not.
 //
 // A nil content, or one of a kind this function does not know, is
 // ErrUnsupportedContent: nothing unknown is passed through, and the caller
@@ -132,8 +139,36 @@ func content(seed []byte, c *messagingpb.Content) (*messagingpb.Content, error) 
 	}
 }
 
+// The limits, in runes, of the text fields a placeholder fills, as the
+// messaging proto bounds them. Each placeholder is rendered within its
+// field's limit, line breaks included (see shape.fit).
+const (
+	maxTextRunes        = 4096 // TextContent.text
+	maxTitleRunes       = 256  // LinkPreview.title
+	maxDescriptionRunes = 512  // LinkPreview.description
+)
+
+// standIn is the text a required field's placeholder is drawn for when the
+// original displays nothing (whitespace, format characters, stray combining
+// marks). Text renders "" for such text, which a field the proto requires to
+// be nonempty cannot carry, so the placeholder is the ordinary one of a short
+// word instead: synthetic filler from the same seed, the same for every text
+// that displays nothing, and indistinguishable from the placeholder of any
+// one short lowercase word. Nothing of the original is in it.
+const standIn = "a"
+
+// requiredText is the placeholder for a field the proto requires to be
+// nonempty, of at most limit runes: the text's own placeholder, or the
+// stand-in's when the text displays nothing.
+func requiredText(seed []byte, text string, limit int) string {
+	if out := fitText(seed, text, limit); out != "" {
+		return out
+	}
+	return fitText(seed, standIn, limit)
+}
+
 func textContent(seed []byte, t *messagingpb.TextContent) *messagingpb.TextContent {
-	out := &messagingpb.TextContent{Text: Text(seed, t.GetText())}
+	out := &messagingpb.TextContent{Text: requiredText(seed, t.GetText(), maxTextRunes)}
 	for _, p := range t.GetLinkPreviews() {
 		out.LinkPreviews = append(out.LinkPreviews, linkPreview(seed, p))
 	}
@@ -150,10 +185,12 @@ const redactedURL = "https://redacted.invalid/"
 func linkPreview(seed []byte, p *messagingpb.LinkPreview) *messagingpb.LinkPreview {
 	out := &messagingpb.LinkPreview{
 		Url:   redactedURL,
-		Title: Text(seed, p.GetTitle()),
+		Title: requiredText(seed, p.GetTitle(), maxTitleRunes),
 	}
+	// The description is optional: one that displays nothing is left
+	// empty, as one the sender never set is.
 	if p.GetDescription() != "" {
-		out.Description = Text(seed, p.GetDescription())
+		out.Description = fitText(seed, p.GetDescription(), maxDescriptionRunes)
 	}
 	if p.GetImage() != nil {
 		out.Image = mediaItem(p.GetImage())

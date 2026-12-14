@@ -69,8 +69,16 @@ const domain = "flipcash.redact.text.v1"
 //
 // Text that displays nothing (whitespace, format characters, stray
 // combining marks) yields "".
+//
+// The placeholder is at most maxTextRunes runes, its line breaks included:
+// the messaging proto's limit on a message's text (see shape.fit).
 func Text(seed []byte, text string) string {
-	s := shapeOf(text)
+	return fitText(seed, text, maxTextRunes)
+}
+
+// fitText is Text for a field of at most limit runes.
+func fitText(seed []byte, text string, limit int) string {
+	s := shapeWithin(text, limit)
 	if s.units == 0 {
 		return ""
 	}
@@ -84,7 +92,9 @@ type shape struct {
 	// units is the bucketed length in displayed characters: runes less the
 	// modifiers that attach to a neighbour (see modifier). Spaces count,
 	// since they take room in the bubble, except in an emoji-only message,
-	// whose length is its emoji count.
+	// whose length is its emoji count. At a field's last bucket it gives up
+	// a unit for each line break, so the placeholder fits the field (see
+	// fit).
 	units int
 	// lines is the bucketed non-blank line count (see lineBuckets), never
 	// more than units so every line has something on it.
@@ -122,7 +132,17 @@ type shape struct {
 	solid bool
 }
 
+// shapeOf is the shape of text as a message's text, of at most maxTextRunes
+// runes (see shapeWithin).
 func shapeOf(text string) shape {
+	return shapeWithin(text, maxTextRunes)
+}
+
+// shapeWithin is the shape of text for a field of at most limit runes: every
+// field of the shape is resolved, then fit reserves the line breaks within
+// the limit, and only then are the emoji, the solid bit and the casing
+// settled, against the units that will be rendered.
+func shapeWithin(text string, limit int) shape {
 	var (
 		units   int
 		lines   int
@@ -170,6 +190,7 @@ func shapeOf(text string) shape {
 	if blanks > 0 {
 		out.blanks = bucket(blanks, blankBuckets)
 	}
+	out.fit(limit)
 	if s.hued {
 		out.hues = resample(hues, out.units)
 	}
@@ -209,6 +230,26 @@ func shapeOf(text string) shape {
 		}
 	}
 	return out
+}
+
+// fit keeps the placeholder within limit runes. A placeholder is one rune
+// per unit, plus a line feed between each pair of lines and one per blank
+// line, and the length bucket alone may already reach the field's limit (the
+// last text bucket is the message limit), so the line breaks are reserved
+// out of the units: a placeholder at its field's last bucket gives up one
+// unit per break. A shape that already fits is unchanged.
+//
+// The units stay a function of the shape, since the limit is the field's and
+// not the message's, and the fitted count is a fixed point: a placeholder's
+// own units bucket to at least the fitted count, which fits back to it, with
+// the same lines and blanks. So redacting a placeholder reproduces it. Every
+// limit is far above the most breaks a shape can have (the caps of
+// lineBuckets and blankBuckets), so every line keeps its units.
+func (s *shape) fit(limit int) {
+	breaks := s.lines - 1 + s.blanks
+	if s.units+breaks > limit {
+		s.units = limit - breaks
+	}
 }
 
 // countUnits approximates the grapheme count of one line as its displayed

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/code-payments/flipcash2-server/cluster/internalrpc"
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const forwardedForHeader = "X-Forwarded-For"
@@ -43,9 +44,9 @@ type endpoint struct {
 	proxy   http.Handler
 }
 
-func newEndpoint(log *zap.Logger, config EndpointConfig, tlsBase *tls.Config, buffers *copyBuffers) *endpoint {
+func newEndpoint(log *zap.Logger, metrics ocp_metrics.Provider, config EndpointConfig, tlsBase *tls.Config, buffers *copyBuffers) *endpoint {
 	log = log.With(zap.String("endpoint", config.Name))
-	return newEndpointOver(log, config, newPool(log, config.MaxStreamsPerConnection, newConnDialer(config, tlsBase).dial), buffers)
+	return newEndpointOver(log, config, newEndpointPool(log, metrics, config, newConnDialer(config, tlsBase).dial), buffers)
 }
 
 func newEndpointOver(log *zap.Logger, config EndpointConfig, backend backend, buffers *copyBuffers) *endpoint {

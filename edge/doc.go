@@ -68,9 +68,13 @@
 //
 //   - All four kinds of call work, with their metadata, trailers, status and
 //     status details as they were sent, but for a few names listed at the
-//     end. That includes grpc-timeout, which the backend enforces, and
-//     user-agent, which backends read the app's version from. An answer is
-//     passed on as it comes.
+//     end. That includes user-agent, which backends read the app's version
+//     from. An answer is passed on as it comes.
+//   - Acquiring a connection takes at most five seconds from receipt,
+//     including queueing. An earlier request deadline or valid grpc-timeout
+//     wins (DEADLINE_EXCEEDED). The edge limit gives UNAVAILABLE and never
+//     limits a stream. The backend gets the remaining grpc-timeout rounded
+//     up to fit eight digits. Malformed values pass through unchanged.
 //   - A call the app gives up on is cancelled at the backend.
 //   - Backends get exactly one x-forwarded-for value, the resolved address.
 //     What the app sent as one never reaches them.
@@ -91,6 +95,37 @@
 //   - Nothing of a body is logged, nor any header's value, nor an app's
 //     address. Bodies can hold social security numbers.
 //
+// # Sizing endpoint pools
+//
+// Each replica admits 2048 calls per endpoint including up to 512 FIFO
+// waiters by default. At most 32 connections are open or opening, with
+// up to four simultaneous dials. Calls wait only for opening capacity.
+// A freed slot goes to the oldest waiter. Excess demand gets
+// RESOURCE_EXHAUSTED, including when all sockets are full and no more
+// can open. Existing streams, local health and other pools keep running.
+//
+// These are starting values without production measurements. Four opens
+// at 128 streams cover a burst of 512 (including a 500-stream reconnect).
+// Spare sockets allow lower peer limits and turnover. More dials reduce
+// cold-start latency but increase handshake load. Longer queues absorb
+// bursts at the cost of memory and time spent waiting. At 2048 calls,
+// 64 KiB windows allow 128 MiB per direction before buffers, headers and
+// transport overhead. Sum memory and socket limits across endpoints,
+// leave room for inbound connections and other descriptors, and multiply
+// by replicas when sizing backend capacity. See Config for overrides.
+//
+// A peer that ignores Go's reset PINGs can leave places charged against
+// the stream limit until the connection closes. Long streams can delay
+// idle retirement, so allow headroom for these places. The pool rechecks
+// apparently full connections with spare local slots every 250 ms without
+// sending frames. It never overrides the transport's in-flight count.
+//
+// After a failed open, new demand without an available slot or ongoing
+// dial gets UNAVAILABLE. The first such call after cooldown starts one
+// shared probe. Overlapping failures start one 100 ms cooldown. It doubles
+// with each failed probe, with ±20% jitter and a hard 2 s cap. A usable
+// open resets it. Pools never probe without demand or replay an RPC.
+//
 // # Metrics
 //
 // Each finished call counts in Edge/Calls/<endpoint>/<code> and is timed in
@@ -102,11 +137,25 @@
 // unreadable address also count in Edge/UnreadableClientAddress. The edge's
 // own health check isn't counted.
 //
+// Each serving replica sends five samples per configured endpoint per
+// second, including zeros. Edge/Active/<endpoint> includes Edge/Waiting,
+// the queue length. Edge/OldestWait is the age of its head (zero if empty).
+// Edge/Open counts established sockets and Edge/Dialing counts opens in
+// progress. Each has the same endpoint suffix. Use averages or maxima,
+// not sums over time. Subsecond bursts can fall between samples.
+//
+// Edge/DialFailures/<endpoint> counts failed opens, Edge/Rejected/<endpoint>
+// counts overload refusals. Every attempt contributes one duration to
+// Edge/Acquisition/<endpoint>/<outcome> through reservation or failure,
+// excluding backend service time. Outcomes are OK, Canceled,
+// DeadlineExceeded, ResourceExhausted and Unavailable. Durations use the
+// provider's units (whole milliseconds in New Relic).
+//
 // # What it leaves out
 //
 //   - Retries. A call caught by a closing connection fails with UNAVAILABLE,
 //     and the app decides.
-//   - State. Nothing is kept between calls but the connections, so any
+//   - Shared state. Connections and recovery state are local, so any
 //     instance takes any call and the edge grows by adding instances.
 //   - Reading messages. A later check may need the first one.
 //   - Service discovery and balancing. An endpoint is one address, and the

@@ -7,7 +7,7 @@ import (
 
 var (
 	// ErrInvalidEmail is returned if the email address is invalid
-	ErrInvalidEmail = errors.New("phone number is invalid")
+	ErrInvalidEmail = errors.New("email address is invalid")
 
 	// ErrRateLimited indicates that the call was rate limited
 	ErrRateLimited = errors.New("rate limited")

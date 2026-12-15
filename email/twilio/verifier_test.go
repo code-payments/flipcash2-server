@@ -197,6 +197,13 @@ func TestSendCode(t *testing.T) {
 	require.Equal(t, "VE456", sid)
 }
 
+func TestSendCodeInvalidEmailMessage(t *testing.T) {
+	sid, err := testVerifier(t).SendCode(t.Context(), "invalid", clientData)
+	require.Empty(t, sid)
+	require.Same(t, email.ErrInvalidEmail, err)
+	require.EqualError(t, err, "email address is invalid")
+}
+
 func TestIsValidEmailAddress(t *testing.T) {
 	v := testVerifier(t)
 	valid, err := v.IsValidEmailAddress(t.Context(), recipient)

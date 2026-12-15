@@ -114,6 +114,12 @@
 // leave room for inbound connections and other descriptors, and multiply
 // by replicas when sizing backend capacity. See Config for overrides.
 //
+// After a failed open, new demand without an available slot or ongoing
+// dial gets UNAVAILABLE. The first such call after cooldown starts one
+// shared probe. Delay starts at 100 ms, doubles with each failure and
+// has ±20% jitter with a hard 2 s cap. A usable open resets it. Pools
+// never probe without demand and never replay an RPC.
+//
 // # Metrics
 //
 // Each finished call counts in Edge/Calls/<endpoint>/<code> and is timed in
@@ -129,7 +135,7 @@
 //
 //   - Retries. A call caught by a closing connection fails with UNAVAILABLE,
 //     and the app decides.
-//   - State. Nothing is kept between calls but the connections, so any
+//   - Shared state. Connections and recovery state are local, so any
 //     instance takes any call and the edge grows by adding instances.
 //   - Reading messages. A later check may need the first one.
 //   - Service discovery and balancing. An endpoint is one address, and the

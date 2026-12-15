@@ -5,7 +5,9 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -26,14 +28,15 @@ const (
 	connIdleTimeout = 30 * time.Second
 
 	// dialWarnInterval is how often, at most, a pool logs that it can't open
-	// a connection: while an endpoint is down, nearly every call tries.
+	// a connection during an outage.
 	dialWarnInterval = 10 * time.Second
 )
 
 var (
-	errOverloaded = errors.New("endpoint capacity exhausted")
-	errPoolClosed = errors.New("connection pool is closed")
-	errNoStreams  = errors.New("the peer takes no calls on a new connection")
+	errCoolingDown = errors.New("endpoint connection attempts paused")
+	errOverloaded  = errors.New("endpoint capacity exhausted")
+	errPoolClosed  = errors.New("connection pool is closed")
+	errNoStreams   = errors.New("the peer takes no calls on a new connection")
 )
 
 // backend carries calls to one endpoint. It is all the rest of the edge knows
@@ -103,6 +106,8 @@ type pool struct {
 	// only decides how many connections a burst of calls opens at once.
 	placesPerConn int
 
+	backoff    time.Duration // nonzero until a usable connection opens
+	retryAt    time.Time
 	dialWarned time.Time // when a failed dial was last logged
 }
 
@@ -228,6 +233,10 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		p.mu.Unlock()
 		return conn, nil
 	}
+	if p.dialing == 0 && time.Now().Before(p.retryAt) {
+		p.mu.Unlock()
+		return nil, errCoolingDown
+	}
 	if p.waiting.Len() >= p.limits.MaxWaiters || (p.dialing == 0 && len(p.conns) >= p.limits.MaxConnections) {
 		p.mu.Unlock()
 		return nil, errOverloaded
@@ -347,10 +356,21 @@ func (p *pool) answerOldest(conn *poolConn, err error) {
 	close(w.ready)
 }
 
-// dialForWaiting opens connections until enough are on their way for every
-// waiting call. Requires mu.
+func jitteredDelay(base time.Duration) time.Duration {
+	spread := base / 5
+	return min(2*time.Second, base-spread+rand.N(2*spread+1))
+}
+
+// dialForWaiting starts enough opens for outstanding demand, within the
+// endpoint limits. Requires mu.
 func (p *pool) dialForWaiting() {
-	for !p.closed && p.dialing < p.limits.MaxConcurrentDials &&
+	// During recovery, demand after retryAt starts one shared probe.
+	// No timer or background retries are needed.
+	limit := p.limits.MaxConcurrentDials
+	if p.backoff != 0 {
+		limit = 1
+	}
+	for !p.closed && p.dialing < limit &&
 		len(p.conns)+p.dialing < p.limits.MaxConnections && p.waiting.Len() > p.dialing*p.placesPerConn {
 		p.dialing++
 		p.workers.Go(p.open)
@@ -371,33 +391,47 @@ func (p *pool) open() {
 	defer cancel()
 	cc, err := p.dial(ctx)
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.dialing--
+	places := 0
 	if err == nil {
-		if places := min(p.maxStreams, cc.Available()); p.closed {
-			err = errPoolClosed
-		} else if places == 0 {
-			err = errNoStreams
-		} else {
-			p.placesPerConn = places
-		}
-		if err != nil {
-			go cc.Close()
-		}
+		places = min(p.maxStreams, cc.Available())
 	}
-	if err != nil {
-		if !p.closed && time.Since(p.dialWarned) >= dialWarnInterval {
-			p.dialWarned = time.Now()
-			p.log.Warn("Failed to open a connection to an endpoint", zap.Error(err))
-		}
-		// The calls that the connections still being opened have no room for.
-		for p.waiting.Len() > p.dialing*p.placesPerConn {
-			p.answerOldest(nil, err)
+	if err == nil && places == 0 {
+		cc.Close()
+		err = errNoStreams
+	}
+	p.mu.Lock()
+	p.dialing--
+	if p.closed {
+		p.mu.Unlock()
+		if cc != nil {
+			cc.Close()
 		}
 		return
 	}
-
+	if err != nil {
+		p.backoff = min(2*time.Second, max(100*time.Millisecond, 2*p.backoff))
+		now := time.Now()
+		p.retryAt = now.Add(jitteredDelay(p.backoff))
+		warn := now.Sub(p.dialWarned) >= dialWarnInterval
+		if warn {
+			p.dialWarned = now
+		}
+		// Fail demand that the remaining opens cannot cover. A subsequent
+		// caller can probe once the cooldown expires.
+		failure := fmt.Errorf("opening endpoint connection: %w", err)
+		for p.waiting.Len() > p.dialing*p.placesPerConn {
+			p.answerOldest(nil, failure)
+		}
+		p.mu.Unlock()
+		if warn {
+			p.log.Warn("Failed to open a connection to an endpoint", zap.Error(err))
+		}
+		return
+	}
+	defer p.mu.Unlock()
+	p.backoff = 0
+	p.retryAt = time.Time{}
+	p.placesPerConn = places
 	p.sequence++
 	conn := &poolConn{cc: cc, slot: len(p.conns), index: -1, order: p.sequence}
 	p.watch(conn)

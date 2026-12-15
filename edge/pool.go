@@ -117,11 +117,12 @@ type pool struct {
 }
 
 type poolConn struct {
-	cc    *http.ClientConn
-	slot  int // in conns, -1 once removed
-	index int // in ready, -1 when unavailable
-	order uint64
-	stop  chan struct{}
+	cc      *http.ClientConn
+	slot    int // in conns, -1 once removed
+	index   int // in ready, -1 when unavailable
+	order   uint64
+	stop    chan struct{}
+	recheck *time.Timer // owned by the state worker, scheduled under mu
 
 	// calls is how many calls hold the connection, from reserve to done.
 	calls     int

@@ -3,6 +3,7 @@ package edge
 import (
 	"container/heap"
 	"net/http"
+	"time"
 )
 
 // eligible is a min-heap by opening order. Full connections cost nothing
@@ -37,8 +38,22 @@ func (p *pool) refresh(c *poolConn) {
 	if available && c.index < 0 {
 		heap.Push(&p.ready, c)
 	}
-	if !available && c.index >= 0 {
+	if !available {
+		p.unavailable(c)
+	}
+}
+
+// A reset can briefly count twice in Go (stream plus pending reset).
+// The state hook may never see that increase, so returning to the old
+// count need not trigger it. When Go alone reports a full connection,
+// recheck locally until the counts settle or the connection retires.
+// This sends no frames and adds no search to acquisition or release.
+func (p *pool) unavailable(c *poolConn) {
+	if c.index >= 0 {
 		heap.Remove(&p.ready, c.index)
+	}
+	if c.calls < p.maxStreams {
+		c.recheck.Reset(250 * time.Millisecond)
 	}
 }
 
@@ -49,7 +64,7 @@ func (p *pool) lookup() *poolConn {
 			p.refresh(c)
 			return c
 		}
-		heap.Pop(&p.ready)
+		p.unavailable(c)
 	}
 	return nil
 }
@@ -60,6 +75,8 @@ func (p *pool) lookup() *poolConn {
 func (p *pool) watch(c *poolConn) {
 	changed := make(chan struct{}, 1)
 	c.stop = make(chan struct{})
+	c.recheck = time.NewTimer(time.Hour)
+	c.recheck.Stop()
 	c.cc.SetStateHook(func(*http.ClientConn) {
 		select {
 		case changed <- struct{}{}:
@@ -67,21 +84,23 @@ func (p *pool) watch(c *poolConn) {
 		}
 	})
 	p.workers.Go(func() {
+		defer c.recheck.Stop()
 		for {
 			select {
 			case <-c.stop:
 				return
 			case <-changed:
-				p.mu.Lock()
-				if !p.closed && c.slot >= 0 {
-					if c.cc.Err() != nil {
-						p.remove(c)
-					} else {
-						p.serveWaiting(c)
-					}
-				}
-				p.mu.Unlock()
+			case <-c.recheck.C:
 			}
+			p.mu.Lock()
+			if !p.closed && c.slot >= 0 {
+				if c.cc.Err() != nil {
+					p.remove(c)
+				} else {
+					p.serveWaiting(c)
+				}
+			}
+			p.mu.Unlock()
 		}
 	})
 }

@@ -114,6 +114,12 @@
 // leave room for inbound connections and other descriptors, and multiply
 // by replicas when sizing backend capacity. See Config for overrides.
 //
+// A peer that ignores Go's reset PINGs can leave places charged against
+// the stream limit until the connection closes. Long streams can delay
+// idle retirement, so allow headroom for these places. The pool rechecks
+// apparently full connections with spare local slots every 250 ms without
+// sending frames. It never overrides the transport's in-flight count.
+//
 // After a failed open, new demand without an available slot or ongoing
 // dial gets UNAVAILABLE. The first such call after cooldown starts one
 // shared probe. Delay starts at 100 ms, doubles with each failure and

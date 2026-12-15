@@ -99,9 +99,7 @@ func (v *verifier) SendCode(ctx context.Context, phoneNumber string, appHash *st
 		err = checkMaxSendAttemptsError(err, phone.ErrRateLimited)
 		err = checkFraudDetectionError(err, phone.ErrRateLimited)
 		err = checkUseCaseVettingError(err, phone.ErrRateLimited)
-		if twilioError, ok := err.(*client.TwilioRestError); ok && twilioError.Code == geoPermissionsDeniedCode {
-			err = phone.ErrGeoPermissionsDenied
-		}
+		err = checkGeoPermissionsDeniedError(err, phone.ErrGeoPermissionsDenied)
 		tracer.OnError(err)
 		return "", nil, err
 	}
@@ -338,6 +336,18 @@ func checkFraudDetectionError(inError, outError error) error {
 	}
 
 	if twilioError.Code == fraudDetectionCode {
+		return outError
+	}
+	return inError
+}
+
+func checkGeoPermissionsDeniedError(inError, outError error) error {
+	twilioError, ok := inError.(*client.TwilioRestError)
+	if !ok {
+		return inError
+	}
+
+	if twilioError.Code == geoPermissionsDeniedCode {
 		return outError
 	}
 	return inError

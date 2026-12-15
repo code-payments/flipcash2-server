@@ -65,7 +65,7 @@ func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*http.
 	if err != nil {
 		panic(err)
 	}
-	return newEndpointPool(log, configs["test"], dial)
+	return newEndpointPool(log, newTestMetrics(), configs["test"], dial)
 }
 
 func newTestPool(t *testing.T, address string, maxStreams int) *pool {

@@ -798,7 +798,11 @@ func TestEdge_HealthCheck(t *testing.T) {
 	_, err = client.List(testContext(t), &grpc_health_v1.HealthListRequest{})
 	require.Equal(t, codes.Unimplemented, status.Code(err), err)
 	require.Empty(t, backend.received())
-	require.Empty(t, edge.metrics.counts)
+	edge.metrics.mu.Lock()
+	defer edge.metrics.mu.Unlock()
+	for name := range edge.metrics.counts {
+		require.NotContains(t, name, "Edge/Calls/")
+	}
 }
 
 func TestEdge_MetricsNameOnlyKnownCodes(t *testing.T) {
@@ -812,8 +816,22 @@ func TestEdge_MetricsNameOnlyKnownCodes(t *testing.T) {
 		rawCall(t, edge.address, unaryMethod, http.NoBody, func(r *http.Request) { r.Header.Set("x-status", value) })
 		require.Eventually(t, func() bool { return edge.metrics.count("Edge/Calls/backend/"+name) == before+1 }, waitFor, tick, value)
 	}
-	require.Len(t, edge.metrics.counts, 4)
-	require.Len(t, edge.metrics.durations, 4)
+	edge.metrics.mu.Lock()
+	defer edge.metrics.mu.Unlock()
+	for _, prefix := range []string{"Edge/Calls/", "Edge/Duration/"} {
+		names := 0
+		for k := range edge.metrics.counts {
+			if strings.HasPrefix(k, prefix) {
+				names++
+			}
+		}
+		for k := range edge.metrics.durations {
+			if strings.HasPrefix(k, prefix) {
+				names++
+			}
+		}
+		require.Equal(t, 4, names)
+	}
 }
 
 func TestEdge_Checks(t *testing.T) {

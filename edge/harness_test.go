@@ -122,23 +122,27 @@ func (b *testBackend) FullDuplexCall(stream grpc.BidiStreamingServer[testgrpc.St
 type testMetrics struct {
 	ocp_metrics.Provider
 	mu        sync.Mutex
+	last      map[string]uint64
+	ages      map[string]time.Duration
 	counts    map[string]uint64
 	durations map[string]int
 }
 
 func newTestMetrics() *testMetrics {
-	return &testMetrics{Provider: ocp_metrics_noop.NewProvider(), counts: map[string]uint64{}, durations: map[string]int{}}
+	return &testMetrics{last: map[string]uint64{}, ages: map[string]time.Duration{}, Provider: ocp_metrics_noop.NewProvider(), counts: map[string]uint64{}, durations: map[string]int{}}
 }
 
 func (m *testMetrics) RecordCount(name string, n uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.last[name] = n
 	m.counts[name] += n
 }
 
-func (m *testMetrics) RecordDuration(name string, _ time.Duration) {
+func (m *testMetrics) RecordDuration(name string, d time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ages[name] = d
 	m.durations[name]++
 }
 

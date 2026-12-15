@@ -209,7 +209,7 @@ func NewServer(
 	}
 	buffers := newCopyBuffers()
 	for name, config := range endpoints {
-		s.endpoints[name] = newEndpoint(log, config, s.endpointTLS, buffers)
+		s.endpoints[name] = newEndpoint(log, metrics, config, s.endpointTLS, buffers)
 	}
 	s.http = s.newHTTPServer()
 	return s, nil
@@ -281,7 +281,12 @@ func (s *Server) Serve(lis net.Listener) error {
 		s.mu.Unlock()
 		return lis.Close()
 	}
-	s.served = true
+	if !s.served {
+		for _, e := range s.endpoints {
+			e.backend.startReporting()
+		}
+		s.served = true
+	}
 	s.mu.Unlock()
 
 	var err error

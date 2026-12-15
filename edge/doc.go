@@ -131,6 +131,20 @@
 // unreadable address also count in Edge/UnreadableClientAddress. The edge's
 // own health check isn't counted.
 //
+// Each serving replica sends five samples per configured endpoint per
+// second, including zeros. Edge/Active/<endpoint> includes Edge/Waiting,
+// the queue length. Edge/OldestWait is the age of its head (zero if empty).
+// Edge/Open counts established sockets and Edge/Dialing counts opens in
+// progress. Each has the same endpoint suffix. Use averages or maxima,
+// not sums over time. Subsecond bursts can fall between samples.
+//
+// Edge/DialFailures/<endpoint> counts failed opens, Edge/Rejected/<endpoint>
+// counts overload refusals. Every attempt contributes one duration to
+// Edge/Acquisition/<endpoint>/<outcome> through reservation or failure,
+// excluding backend service time. Outcomes are OK, Canceled,
+// DeadlineExceeded, ResourceExhausted and Unavailable. Durations use the
+// provider's units (whole milliseconds in New Relic).
+//
 // # What it leaves out
 //
 //   - Retries. A call caught by a closing connection fails with UNAVAILABLE,

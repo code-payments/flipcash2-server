@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -47,6 +49,7 @@ type backend interface {
 	// in progress until the response's body is closed or its context ends,
 	// which ends it at once, whatever it is waiting for.
 	http.RoundTripper
+	startReporting()
 
 	// Close ends every call still in progress and releases the connections.
 	// Later calls fail.
@@ -81,6 +84,7 @@ type backend interface {
 // to answer one. A connection can therefore lose places, which is safe, but
 // with no calls left it still closes.
 type pool struct {
+	metrics     ocp_metrics.Provider
 	log         *zap.Logger
 	dial        func(context.Context) (*http.ClientConn, error)
 	limits      EndpointConfig
@@ -127,14 +131,16 @@ type poolConn struct {
 // waiter is a call waiting for a connection to be opened. conn or err is set
 // before ready is closed.
 type waiter struct {
+	since time.Time
 	ready chan struct{}
 	conn  *poolConn
 	err   error
 }
 
-func newEndpointPool(log *zap.Logger, limits EndpointConfig, dial func(context.Context) (*http.ClientConn, error)) *pool {
+func newEndpointPool(log *zap.Logger, metrics ocp_metrics.Provider, limits EndpointConfig, dial func(context.Context) (*http.ClientConn, error)) *pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pool{
+		metrics:       metrics,
 		log:           log,
 		dial:          dial,
 		limits:        limits,
@@ -147,25 +153,33 @@ func newEndpointPool(log *zap.Logger, limits EndpointConfig, dial func(context.C
 }
 
 func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
+	start := time.Now()
 	budget := budgetFor(req)
 	conn, err := p.acquire(req.Context(), budget)
 	// Assignment can win the select just as the caller times out or cancels.
 	now := time.Now()
 	if expired := budget.expired(req.Context(), now); expired != nil {
+		err = expired
+	}
+	p.recordAcquisition(now.Sub(start), err)
+	// A provider may take time. Check again immediately before sending.
+	if err == nil {
+		now = time.Now()
+		err = budget.expired(req.Context(), now)
+	}
+	if err != nil {
 		if conn != nil {
 			conn.cc.Release()
 			p.done(conn)
 		}
-		err = expired
-	}
-	if err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}
 		return nil, err
 	}
 	if !budget.client.IsZero() {
-		req = req.Clone(req.Context())
+		req = req.WithContext(req.Context())
+		req.Header = req.Header.Clone()
 		req.Header.Set(timeoutHeader, formatTimeout(budget.client.Sub(now)))
 	}
 	resp, err := conn.cc.RoundTrip(req) // uses up the place reserved
@@ -241,7 +255,7 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		p.mu.Unlock()
 		return nil, errOverloaded
 	}
-	w := &waiter{ready: make(chan struct{})}
+	w := &waiter{since: time.Now(), ready: make(chan struct{})}
 	place := p.waiting.PushBack(w)
 	p.dialForWaiting()
 	p.mu.Unlock()
@@ -423,6 +437,7 @@ func (p *pool) open() {
 			p.answerOldest(nil, failure)
 		}
 		p.mu.Unlock()
+		p.metrics.RecordCount("Edge/DialFailures/"+p.limits.Name, 1)
 		if warn {
 			p.log.Warn("Failed to open a connection to an endpoint", zap.Error(err))
 		}

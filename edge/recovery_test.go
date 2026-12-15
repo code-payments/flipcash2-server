@@ -37,6 +37,38 @@ func TestEdgeDialRecovery(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, want, p.backoff)
 	}
+	t.Run("concurrent failures share a cooldown", func(t *testing.T) {
+		fail := make(chan struct{})
+		p := newPool(testLog(), 128, func(ctx context.Context) (*http.ClientConn, error) {
+			select {
+			case <-fail:
+				return nil, errors.New("refused")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		defer p.Close()
+		results := make(chan error, 500)
+		for range 500 {
+			go func() { _, err := poolRequest(t.Context(), p, "/quick"); results <- err }()
+		}
+		require.Eventually(t, func() bool { _, _, w, d := p.counts(); return w == 500 && d == 4 }, waitFor, tick)
+		start := time.Now()
+		close(fail)
+		for range 500 {
+			require.Error(t, <-results)
+		}
+		p.mu.Lock()
+		base, until := p.backoff, p.retryAt
+		p.retryAt = time.Time{}
+		p.mu.Unlock()
+		require.Equal(t, 100*time.Millisecond, base)
+		require.GreaterOrEqual(t, until.Sub(start), 80*time.Millisecond)
+		require.LessOrEqual(t, time.Until(until), 120*time.Millisecond)
+		_, err := poolRequest(t.Context(), p, "/quick")
+		require.Error(t, err)
+		require.Equal(t, 200*time.Millisecond, p.backoff)
+	})
 	t.Run("one probe and reset", func(t *testing.T) {
 		backend := newHoldServer(t, 128, nil)
 		p := newTestPool(t, backend.Addr().String(), 1)

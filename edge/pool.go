@@ -405,7 +405,8 @@ func (p *pool) dialForWaiting() {
 	for !p.closed && p.dialing < limit &&
 		len(p.conns)+p.retiring+p.dialing < p.limits.MaxConnections && p.waiting.Len() > p.dialing*p.placesPerConn {
 		p.dialing++
-		p.workers.Go(p.open)
+		probe := p.backoff != 0
+		p.workers.Go(func() { p.open(probe) })
 	}
 	// The last opening connection may have advertised fewer places than
 	// expected. Never queue behind established streams.
@@ -418,7 +419,7 @@ func (p *pool) dialForWaiting() {
 
 // open opens one connection and gives it to the waiting calls, or fails the
 // ones it was for.
-func (p *pool) open() {
+func (p *pool) open(probe bool) {
 	ctx, cancel := context.WithTimeout(p.ctx, dialTimeout)
 	defer cancel()
 	cc, err := p.dial(ctx)
@@ -444,9 +445,13 @@ func (p *pool) open() {
 		return
 	}
 	if err != nil {
-		p.backoff = min(2*time.Second, max(100*time.Millisecond, 2*p.backoff))
 		now := time.Now()
-		p.retryAt = now.Add(jitteredDelay(p.backoff))
+		// Overlapping opens observe the same outage. Only the first failure
+		// starts a cooldown. Only a failed recovery probe advances it.
+		if p.backoff == 0 || probe {
+			p.backoff = min(2*time.Second, max(100*time.Millisecond, 2*p.backoff))
+			p.retryAt = now.Add(jitteredDelay(p.backoff))
+		}
 		warn := now.Sub(p.dialWarned) >= dialWarnInterval
 		if warn {
 			p.dialWarned = now

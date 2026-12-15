@@ -122,9 +122,9 @@
 //
 // After a failed open, new demand without an available slot or ongoing
 // dial gets UNAVAILABLE. The first such call after cooldown starts one
-// shared probe. Delay starts at 100 ms, doubles with each failure and
-// has ±20% jitter with a hard 2 s cap. A usable open resets it. Pools
-// never probe without demand and never replay an RPC.
+// shared probe. Overlapping failures start one 100 ms cooldown. It doubles
+// with each failed probe, with ±20% jitter and a hard 2 s cap. A usable
+// open resets it. Pools never probe without demand or replay an RPC.
 //
 // # Metrics
 //

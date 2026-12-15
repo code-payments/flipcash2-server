@@ -15,7 +15,7 @@ import (
 
 const (
 	// dialTimeout bounds opening a connection to an endpoint, TLS and HTTP/2
-	// handshakes included, and so how long a call can wait for one. Endpoints
+	// handshakes included, and separately each call’s entire wait. Endpoints
 	// are in the same network, where it takes milliseconds.
 	dialTimeout = 5 * time.Second
 
@@ -132,12 +132,26 @@ func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*http.
 }
 
 func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
-	conn, err := p.acquire(req.Context())
+	budget := budgetFor(req)
+	conn, err := p.acquire(req.Context(), budget)
+	// Assignment can win the select just as the caller times out or cancels.
+	now := time.Now()
+	if expired := budget.expired(req.Context(), now); expired != nil {
+		if conn != nil {
+			conn.cc.Release()
+			p.done(conn)
+		}
+		err = expired
+	}
 	if err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}
 		return nil, err
+	}
+	if !budget.client.IsZero() {
+		req = req.Clone(req.Context())
+		req.Header.Set(timeoutHeader, formatTimeout(budget.client.Sub(now)))
 	}
 	resp, err := conn.cc.RoundTrip(req) // uses up the place reserved
 	if err != nil {
@@ -186,8 +200,8 @@ func (b *pooledBody) Close() error {
 
 // acquire returns a connection with a place reserved on it for one call,
 // which must then either be sent on it or give the place back (release).
-func (p *pool) acquire(ctx context.Context) (*poolConn, error) {
-	if err := ctx.Err(); err != nil {
+func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn, error) {
+	if err := budget.expired(ctx, time.Now()); err != nil {
 		return nil, err
 	}
 
@@ -208,25 +222,18 @@ func (p *pool) acquire(ctx context.Context) (*poolConn, error) {
 	p.dialForWaiting()
 	p.mu.Unlock()
 
+	timer := time.NewTimer(time.Until(budget.until))
+	defer timer.Stop()
 	select {
 	case <-w.ready:
 		return w.conn, w.err
 	case <-ctx.Done():
+	case <-timer.C:
 	}
-
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	select {
-	case <-w.ready:
-		// Answered just as the call ended.
-		if w.conn != nil {
-			w.conn.cc.Release()
-			p.doneLocked(w.conn)
-		}
-	default:
-		p.waiting.Remove(place)
-	}
-	return nil, ctx.Err()
+	p.waiting.Remove(place) // no-op if already answered
+	p.mu.Unlock()
+	return w.conn, w.err
 }
 
 // reserve takes a place on a connection, if it has one. Both counts are held

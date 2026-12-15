@@ -68,9 +68,13 @@
 //
 //   - All four kinds of call work, with their metadata, trailers, status and
 //     status details as they were sent, but for a few names listed at the
-//     end. That includes grpc-timeout, which the backend enforces, and
-//     user-agent, which backends read the app's version from. An answer is
+//     end. That includes user-agent, which backends read the app's version from. An answer is
 //     passed on as it comes.
+//   - Acquiring a connection takes at most five seconds from receipt,
+//     including queueing. An earlier request deadline or valid grpc-timeout
+//     wins (DEADLINE_EXCEEDED). The edge limit gives UNAVAILABLE and never
+//     limits a stream. The backend gets the remaining grpc-timeout rounded
+//     up to fit eight digits. Malformed values pass through unchanged.
 //   - A call the app gives up on is cancelled at the backend.
 //   - Backends get exactly one x-forwarded-for value, the resolved address.
 //     What the app sent as one never reaches them.

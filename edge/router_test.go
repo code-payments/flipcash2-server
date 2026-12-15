@@ -171,9 +171,11 @@ func TestConfig_EndpointDefaultsAndAddresses(t *testing.T) {
 // field with a missing or misspelled tag at its zero value.
 func TestConfig_MapstructureTags(t *testing.T) {
 	for config, want := range map[any]map[string]string{
-		reflect.TypeFor[Config]():         {"Endpoints": "endpoints", "Routes": "routes"},
-		reflect.TypeFor[EndpointConfig](): {"Name": "name", "Address": "address", "TLS": "tls", "MaxStreamsPerConnection": "max_streams_per_connection"},
-		reflect.TypeFor[RouteConfig]():    {"Match": "match", "Endpoint": "endpoint"},
+		reflect.TypeFor[Config](): {"Endpoints": "endpoints", "Routes": "routes"},
+		reflect.TypeFor[EndpointConfig](): {"Name": "name", "Address": "address", "TLS": "tls", "MaxStreamsPerConnection": "max_streams_per_connection",
+			"MaxActiveCalls": "max_active_calls", "MaxWaiters": "max_waiters",
+			"MaxConnections": "max_connections", "MaxConcurrentDials": "max_concurrent_dials"},
+		reflect.TypeFor[RouteConfig](): {"Match": "match", "Endpoint": "endpoint"},
 	} {
 		got := map[string]string{}
 		for field := range config.(reflect.Type).Fields() {

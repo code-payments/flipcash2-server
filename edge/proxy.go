@@ -45,7 +45,7 @@ type endpoint struct {
 
 func newEndpoint(log *zap.Logger, config EndpointConfig, tlsBase *tls.Config, buffers *copyBuffers) *endpoint {
 	log = log.With(zap.String("endpoint", config.Name))
-	return newEndpointOver(log, config, newPool(log, config.MaxStreamsPerConnection, newConnDialer(config, tlsBase).dial), buffers)
+	return newEndpointOver(log, config, newEndpointPool(log, config, newConnDialer(config, tlsBase).dial), buffers)
 }
 
 func newEndpointOver(log *zap.Logger, config EndpointConfig, backend backend, buffers *copyBuffers) *endpoint {

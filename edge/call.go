@@ -112,6 +112,9 @@ func (c *call) failure(err error) (codes.Code, string) {
 	if c.request.Err() != nil {
 		return codes.Canceled, "the call was cancelled"
 	}
+	if err == errOverloaded {
+		return codes.ResourceExhausted, "the endpoint is busy"
+	}
 	// A wrapped deadline from the shared dial is a backend failure.
 	if err == context.DeadlineExceeded {
 		return codes.DeadlineExceeded, "the call timed out"

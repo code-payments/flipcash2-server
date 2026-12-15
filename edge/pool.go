@@ -31,6 +31,7 @@ const (
 )
 
 var (
+	errOverloaded = errors.New("endpoint capacity exhausted")
 	errPoolClosed = errors.New("connection pool is closed")
 	errNoStreams  = errors.New("the peer takes no calls on a new connection")
 )
@@ -62,7 +63,7 @@ type backend interface {
 //
 // A call goes to the oldest connection with a free place, so that when there
 // are fewer calls the newest connections empty and close. When every
-// connection is full the pool opens as many as the waiting calls need,
+// connection is full the pool opens connections up to the endpoint limits,
 // counting those already being opened, and a call waits for nothing but
 // that: never for another call to end (though it takes the place of one that
 // does), and no longer than its own context. When a connection can't be
@@ -79,6 +80,7 @@ type backend interface {
 type pool struct {
 	log         *zap.Logger
 	dial        func(context.Context) (*http.ClientConn, error)
+	limits      EndpointConfig
 	maxStreams  int
 	idleTimeout time.Duration
 
@@ -92,6 +94,7 @@ type pool struct {
 	conns    []*poolConn
 	ready    eligible
 	sequence uint64
+	assigned int       // reservations and calls until done, including on broken sockets
 	waiting  list.List // of *waiter, oldest first
 	dialing  int       // connections being opened
 
@@ -124,16 +127,17 @@ type waiter struct {
 	err   error
 }
 
-func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*http.ClientConn, error)) *pool {
+func newEndpointPool(log *zap.Logger, limits EndpointConfig, dial func(context.Context) (*http.ClientConn, error)) *pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pool{
 		log:           log,
 		dial:          dial,
-		maxStreams:    maxStreams,
+		limits:        limits,
+		maxStreams:    limits.MaxStreamsPerConnection,
 		idleTimeout:   connIdleTimeout,
 		ctx:           ctx,
 		cancel:        cancel,
-		placesPerConn: maxStreams,
+		placesPerConn: limits.MaxStreamsPerConnection,
 	}
 }
 
@@ -216,9 +220,17 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		p.mu.Unlock()
 		return nil, errPoolClosed
 	}
+	if p.assigned+p.waiting.Len() >= p.limits.MaxActiveCalls {
+		p.mu.Unlock()
+		return nil, errOverloaded
+	}
 	if conn := p.lookup(); conn != nil {
 		p.mu.Unlock()
 		return conn, nil
+	}
+	if p.waiting.Len() >= p.limits.MaxWaiters || (p.dialing == 0 && len(p.conns) >= p.limits.MaxConnections) {
+		p.mu.Unlock()
+		return nil, errOverloaded
 	}
 	w := &waiter{ready: make(chan struct{})}
 	place := p.waiting.PushBack(w)
@@ -249,6 +261,7 @@ func (p *pool) reserve(conn *poolConn) bool {
 	if conn.calls >= p.maxStreams || conn.cc.InFlight() >= p.maxStreams || conn.cc.Reserve() != nil {
 		return false
 	}
+	p.assigned++
 	conn.calls++
 	return true
 }
@@ -261,6 +274,7 @@ func (p *pool) done(conn *poolConn) {
 }
 
 func (p *pool) doneLocked(conn *poolConn) {
+	p.assigned--
 	conn.calls--
 	if p.closed || conn.slot < 0 {
 		return
@@ -336,9 +350,17 @@ func (p *pool) answerOldest(conn *poolConn, err error) {
 // dialForWaiting opens connections until enough are on their way for every
 // waiting call. Requires mu.
 func (p *pool) dialForWaiting() {
-	for !p.closed && p.waiting.Len() > p.dialing*p.placesPerConn {
+	for !p.closed && p.dialing < p.limits.MaxConcurrentDials &&
+		len(p.conns)+p.dialing < p.limits.MaxConnections && p.waiting.Len() > p.dialing*p.placesPerConn {
 		p.dialing++
 		p.workers.Go(p.open)
+	}
+	// The last opening connection may have advertised fewer places than
+	// expected. Never queue behind established streams.
+	if p.dialing == 0 {
+		for p.waiting.Len() > 0 {
+			p.answerOldest(nil, errOverloaded)
+		}
 	}
 }
 

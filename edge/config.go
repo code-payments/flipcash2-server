@@ -27,7 +27,14 @@ const (
 // order and the case of every name survive its loader.
 //
 //	endpoints:
-//	  - {name: flipcash, address: "flipcash.internal.example:443", tls: true}
+//	  - name: flipcash
+//	    address: "flipcash.internal.example:443"
+//	    tls: true
+//	    max_active_calls: 2048
+//	    max_waiters: 512
+//	    max_connections: 32
+//	    max_concurrent_dials: 4
+//	    max_streams_per_connection: 128
 //	  - {name: ocp,      address: "ocp.internal.example:443",      tls: true}
 //	routes:                       # the first match wins
 //	  - {match: '/ocp\..*',      endpoint: ocp}
@@ -64,6 +71,13 @@ type EndpointConfig struct {
 	// that it announces it, so the edge keeps to it unasked. A lower limit
 	// the endpoint does announce is kept to as well.
 	MaxStreamsPerConnection int `mapstructure:"max_streams_per_connection"`
+	// Limits are per endpoint on each replica. Zero selects the documented
+	// default. Smaller outer limits take precedence over larger inner ones.
+	MaxActiveCalls     int `mapstructure:"max_active_calls"`     // including waiters, default 2048
+	MaxWaiters         int `mapstructure:"max_waiters"`          // FIFO acquisition queue, default 512
+	MaxConnections     int `mapstructure:"max_connections"`      // including dials, default 32
+	MaxConcurrentDials int `mapstructure:"max_concurrent_dials"` // default 4
+
 }
 
 // RouteConfig sends the methods a regular expression matches to an endpoint.
@@ -103,6 +117,23 @@ func validateEndpoints(configs []EndpointConfig) (map[string]EndpointConfig, err
 		}
 		if config.MaxStreamsPerConnection < 1 || config.MaxStreamsPerConnection > maxEndpointMaxStreams {
 			return nil, fmt.Errorf("endpoint %q: max_streams_per_connection must be from 1 to %d", config.Name, maxEndpointMaxStreams)
+		}
+		for _, limit := range []struct {
+			name     string
+			value    *int
+			fallback int
+		}{
+			{"max_active_calls", &config.MaxActiveCalls, 2048},
+			{"max_waiters", &config.MaxWaiters, 512},
+			{"max_connections", &config.MaxConnections, 32},
+			{"max_concurrent_dials", &config.MaxConcurrentDials, 4},
+		} {
+			if *limit.value < 0 {
+				return nil, fmt.Errorf("endpoint %q: %s must not be negative", config.Name, limit.name)
+			}
+			if *limit.value == 0 {
+				*limit.value = limit.fallback
+			}
 		}
 		endpoints[config.Name] = config
 	}

@@ -60,6 +60,14 @@ func newHoldServer(t *testing.T, announced int, change func(*wireListener)) *hol
 	return s
 }
 
+func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*http.ClientConn, error)) *pool {
+	configs, err := validateEndpoints([]EndpointConfig{{Name: "test", Address: "localhost:1", MaxStreamsPerConnection: maxStreams}})
+	if err != nil {
+		panic(err)
+	}
+	return newEndpointPool(log, configs["test"], dial)
+}
+
 func newTestPool(t *testing.T, address string, maxStreams int) *pool {
 	dialer := newConnDialer(EndpointConfig{Name: "test", Address: address}, nil)
 	p := newPool(zap.NewNop(), maxStreams, dialer.dial)

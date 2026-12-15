@@ -95,6 +95,25 @@
 //   - Nothing of a body is logged, nor any header's value, nor an app's
 //     address. Bodies can hold social security numbers.
 //
+// # Sizing endpoint pools
+//
+// Each replica admits 2048 calls per endpoint including up to 512 FIFO
+// waiters by default. At most 32 connections are open or opening, with
+// up to four simultaneous dials. Calls wait only for opening capacity.
+// A freed slot goes to the oldest waiter. Excess demand gets
+// RESOURCE_EXHAUSTED, including when all sockets are full and no more
+// can open. Existing streams, local health and other pools keep running.
+//
+// These are starting values without production measurements. Four opens
+// at 128 streams cover a burst of 512 (including a 500-stream reconnect).
+// Spare sockets allow lower peer limits and turnover. More dials reduce
+// cold-start latency but increase handshake load. Longer queues absorb
+// bursts at the cost of memory and time spent waiting. At 2048 calls,
+// 64 KiB windows allow 128 MiB per direction before buffers, headers and
+// transport overhead. Sum memory and socket limits across endpoints,
+// leave room for inbound connections and other descriptors, and multiply
+// by replicas when sizing backend capacity. See Config for overrides.
+//
 // # Metrics
 //
 // Each finished call counts in Edge/Calls/<endpoint>/<code> and is timed in

@@ -109,6 +109,7 @@ func BenchmarkPoolLookup(b *testing.B) {
 					}
 					if got != nil {
 						got.cc.Release()
+						p.assigned--
 						got.calls--
 						p.refresh(got)
 					}

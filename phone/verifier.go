@@ -12,6 +12,9 @@ var (
 	// ErrRateLimited indicates that the call was rate limited
 	ErrRateLimited = errors.New("rate limited")
 
+	// ErrGeoPermissionsDenied indicates that SMS delivery is blocked for the destination region.
+	ErrGeoPermissionsDenied = errors.New("SMS delivery denied by geo permissions")
+
 	// ErrInvalidVerificationCode is returned when the verification does not
 	// match what's expected in a Confirm call
 	ErrInvalidVerificationCode = errors.New("verification code does not match")

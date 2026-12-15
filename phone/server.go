@@ -109,6 +109,8 @@ func (s *Server) SendVerificationCode(ctx context.Context, req *phonepb.SendVeri
 		result = phonepb.SendVerificationCodeResponse_UNSUPPORTED_PHONE_TYPE
 	case ErrRateLimited:
 		result = phonepb.SendVerificationCodeResponse_RATE_LIMITED
+	case ErrGeoPermissionsDenied:
+		result = phonepb.SendVerificationCodeResponse_DENIED
 	default:
 		log.With(zap.Error(err)).Warn("Failure sending verification code")
 		return nil, status.Error(codes.Internal, "failure sending verification code")

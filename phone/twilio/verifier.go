@@ -32,6 +32,8 @@ const (
 	useCaseVettingCode = 60220
 	// https://www.twilio.com/docs/api/errors/60410
 	fraudDetectionCode = 60410
+	// https://www.twilio.com/docs/api/errors/60605
+	geoPermissionsDeniedCode = 60605
 )
 
 var (
@@ -97,6 +99,9 @@ func (v *verifier) SendCode(ctx context.Context, phoneNumber string, appHash *st
 		err = checkMaxSendAttemptsError(err, phone.ErrRateLimited)
 		err = checkFraudDetectionError(err, phone.ErrRateLimited)
 		err = checkUseCaseVettingError(err, phone.ErrRateLimited)
+		if twilioError, ok := err.(*client.TwilioRestError); ok && twilioError.Code == geoPermissionsDeniedCode {
+			err = phone.ErrGeoPermissionsDenied
+		}
 		tracer.OnError(err)
 		return "", nil, err
 	}

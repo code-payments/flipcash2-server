@@ -299,6 +299,17 @@ func TestInvalidPhoneNumber(t *testing.T) {
 	require.Nil(t, metadata)
 }
 
+func TestSendCodeMalformedLookup(t *testing.T) {
+	v := testVerifier(t,
+		lookup(reply{200, `{"carrier":{"type":"mobile"}}`}),
+		sms(reply{201, `{"sid":"VE456","lookup":"unavailable"}`}),
+	)
+	sid, metadata, err := v.SendCode(t.Context(), recipient, nil)
+	require.NoError(t, err)
+	require.Equal(t, "VE456", sid)
+	require.Equal(t, &phone.Metadata{PhoneNumber: recipient}, metadata)
+}
+
 func TestSendCodeMetadata(t *testing.T) {
 	country, network := 310, 7
 	for _, tc := range []struct {

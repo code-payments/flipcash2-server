@@ -367,12 +367,12 @@ func getMetadataFromLookupMap(phoneNumber string, lookup *interface{}) *phone.Me
 		return metadata
 	}
 
-	carrierInfo := (*lookup).(map[string]interface{})[carrierMapKey]
-	if carrierInfo == nil {
+	lookupMap, ok := (*lookup).(map[string]interface{})
+	if !ok {
 		return metadata
 	}
 
-	carrierInfoMap, ok := carrierInfo.(map[string]interface{})
+	carrierInfoMap, ok := lookupMap[carrierMapKey].(map[string]interface{})
 	if !ok {
 		return metadata
 	}

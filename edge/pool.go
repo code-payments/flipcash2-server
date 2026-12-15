@@ -1,12 +1,12 @@
 package edge
 
 import (
+	"container/heap"
 	"container/list"
 	"context"
 	"errors"
 	"io"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -82,16 +82,18 @@ type pool struct {
 	maxStreams  int
 	idleTimeout time.Duration
 
-	// ctx ends every dial when the pool closes, and dials counts them.
-	ctx    context.Context
-	cancel context.CancelFunc
-	dials  sync.WaitGroup
+	// ctx ends every dial when the pool closes. Wait for dials and state hooks.
+	ctx     context.Context
+	cancel  context.CancelFunc
+	workers sync.WaitGroup
 
-	mu      sync.Mutex // guards everything below, and every poolConn
-	closed  bool
-	conns   []*poolConn // oldest first
-	waiting list.List   // of *waiter, oldest first
-	dialing int         // connections being opened
+	mu       sync.Mutex // guards everything below, and every poolConn
+	closed   bool
+	conns    []*poolConn
+	ready    eligible
+	sequence uint64
+	waiting  list.List // of *waiter, oldest first
+	dialing  int       // connections being opened
 
 	// placesPerConn is how many calls the next connection is expected to
 	// take: what the newest one did, or maxStreams before there is one. It
@@ -102,7 +104,11 @@ type pool struct {
 }
 
 type poolConn struct {
-	cc *http.ClientConn
+	cc    *http.ClientConn
+	slot  int // in conns, -1 once removed
+	index int // in ready, -1 when unavailable
+	order uint64
+	stop  chan struct{}
 
 	// calls is how many calls hold the connection, from reserve to done.
 	calls     int
@@ -210,13 +216,10 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		p.mu.Unlock()
 		return nil, errPoolClosed
 	}
-	for _, conn := range p.conns {
-		if p.reserve(conn) {
-			p.mu.Unlock()
-			return conn, nil
-		}
+	if conn := p.lookup(); conn != nil {
+		p.mu.Unlock()
+		return conn, nil
 	}
-	p.conns = slices.DeleteFunc(p.conns, func(conn *poolConn) bool { return conn.cc.Err() != nil })
 	w := &waiter{ready: make(chan struct{})}
 	place := p.waiting.PushBack(w)
 	p.dialForWaiting()
@@ -259,8 +262,8 @@ func (p *pool) done(conn *poolConn) {
 
 func (p *pool) doneLocked(conn *poolConn) {
 	conn.calls--
-	if p.closed {
-		return // Close has closed the connection
+	if p.closed || conn.slot < 0 {
+		return
 	}
 	p.serveWaiting(conn)
 	if conn.calls > 0 {
@@ -288,7 +291,7 @@ func (p *pool) startIdle(conn *poolConn) {
 // the last one ends.
 func (p *pool) closeIdle(conn *poolConn) {
 	p.mu.Lock()
-	if conn.calls > 0 || time.Since(conn.idleSince) < p.idleTimeout {
+	if p.closed || conn.slot < 0 || conn.calls > 0 || time.Since(conn.idleSince) < p.idleTimeout {
 		p.mu.Unlock()
 		return
 	}
@@ -299,9 +302,16 @@ func (p *pool) closeIdle(conn *poolConn) {
 
 // remove forgets a connection. Requires mu.
 func (p *pool) remove(conn *poolConn) {
-	if i := slices.Index(p.conns, conn); i >= 0 {
-		p.conns = slices.Delete(p.conns, i, i+1)
+	if conn.index >= 0 {
+		heap.Remove(&p.ready, conn.index)
 	}
+	last := len(p.conns) - 1
+	p.conns[conn.slot] = p.conns[last]
+	p.conns[conn.slot].slot = conn.slot
+	p.conns[last] = nil
+	p.conns = p.conns[:last]
+	conn.slot = -1
+	close(conn.stop)
 	if conn.idleTimer != nil {
 		conn.idleTimer.Stop()
 	}
@@ -313,6 +323,7 @@ func (p *pool) serveWaiting(conn *poolConn) {
 	for p.waiting.Len() > 0 && p.reserve(conn) {
 		p.answerOldest(conn, nil)
 	}
+	p.refresh(conn)
 }
 
 // answerOldest ends the oldest waiting call's wait. Requires mu.
@@ -327,7 +338,7 @@ func (p *pool) answerOldest(conn *poolConn, err error) {
 func (p *pool) dialForWaiting() {
 	for !p.closed && p.waiting.Len() > p.dialing*p.placesPerConn {
 		p.dialing++
-		p.dials.Go(p.open)
+		p.workers.Go(p.open)
 	}
 }
 
@@ -365,7 +376,9 @@ func (p *pool) open() {
 		return
 	}
 
-	conn := &poolConn{cc: cc}
+	p.sequence++
+	conn := &poolConn{cc: cc, slot: len(p.conns), index: -1, order: p.sequence}
+	p.watch(conn)
 	p.conns = append(p.conns, conn)
 	p.serveWaiting(conn)
 	p.dialForWaiting()
@@ -379,7 +392,9 @@ func (p *pool) Close() {
 	p.closed = true
 	conns := p.conns
 	p.conns = nil
+	p.ready = nil
 	for _, conn := range conns {
+		close(conn.stop)
 		if conn.idleTimer != nil {
 			conn.idleTimer.Stop()
 		}
@@ -390,7 +405,7 @@ func (p *pool) Close() {
 	p.mu.Unlock()
 
 	p.cancel()
-	p.dials.Wait()
+	p.workers.Wait()
 	var closes sync.WaitGroup
 	for _, conn := range conns {
 		closes.Go(func() { conn.cc.Close() })

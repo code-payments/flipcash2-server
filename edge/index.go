@@ -12,8 +12,16 @@ type eligible []*poolConn
 
 func (h eligible) Len() int           { return len(h) }
 func (h eligible) Less(i, j int) bool { return h[i].order < h[j].order }
-func (h eligible) Swap(i, j int)      { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
-func (h *eligible) Push(x any)        { c := x.(*poolConn); c.index = len(*h); *h = append(*h, c) }
+func (h eligible) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *eligible) Push(x any) {
+	c := x.(*poolConn)
+	c.index = len(*h)
+	*h = append(*h, c)
+}
 func (h *eligible) Pop() any {
 	i := len(*h) - 1
 	c := (*h)[i]

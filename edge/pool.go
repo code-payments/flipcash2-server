@@ -19,7 +19,7 @@ import (
 
 const (
 	// dialTimeout bounds opening a connection to an endpoint, TLS and HTTP/2
-	// handshakes included, and separately each call’s entire wait. Endpoints
+	// handshakes included, and separately each call's entire wait. Endpoints
 	// are in the same network, where it takes milliseconds.
 	dialTimeout = 5 * time.Second
 
@@ -104,6 +104,7 @@ type pool struct {
 	assigned int       // reservations and calls until done, including on broken sockets
 	waiting  list.List // of *waiter, oldest first
 	dialing  int       // connections being opened
+	retiring int       // idle sockets being closed outside mu
 
 	// placesPerConn is how many calls the next connection is expected to
 	// take: what the newest one did, or maxStreams before there is one. It
@@ -251,7 +252,7 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		p.mu.Unlock()
 		return nil, errCoolingDown
 	}
-	if p.waiting.Len() >= p.limits.MaxWaiters || (p.dialing == 0 && len(p.conns) >= p.limits.MaxConnections) {
+	if p.waiting.Len() >= p.limits.MaxWaiters || (p.dialing == 0 && len(p.conns)+p.retiring >= p.limits.MaxConnections) {
 		p.mu.Unlock()
 		return nil, errOverloaded
 	}
@@ -271,7 +272,11 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 	p.mu.Lock()
 	p.waiting.Remove(place) // no-op if already answered
 	p.mu.Unlock()
-	return w.conn, w.err
+	if w.conn != nil {
+		w.conn.cc.Release()
+		p.done(w.conn)
+	}
+	return nil, budget.expired(ctx, time.Now())
 }
 
 // reserve takes a place on a connection, if it has one. Both counts are held
@@ -333,8 +338,16 @@ func (p *pool) closeIdle(conn *poolConn) {
 		return
 	}
 	p.remove(conn)
+	// Keep the socket charged until Close has actually returned, and let
+	// shutdown wait for it without holding mu over network I/O.
+	p.retiring++
+	p.workers.Add(1)
 	p.mu.Unlock()
 	conn.cc.Close()
+	p.mu.Lock()
+	p.retiring--
+	p.mu.Unlock()
+	p.workers.Done()
 }
 
 // remove forgets a connection. Requires mu.
@@ -357,10 +370,14 @@ func (p *pool) remove(conn *poolConn) {
 // serveWaiting gives a connection's free places to the calls that have waited
 // longest. Requires mu.
 func (p *pool) serveWaiting(conn *poolConn) {
-	for p.waiting.Len() > 0 && p.reserve(conn) {
-		p.answerOldest(conn, nil)
-	}
 	p.refresh(conn)
+	for p.waiting.Len() > 0 {
+		next := p.lookup()
+		if next == nil {
+			return
+		}
+		p.answerOldest(next, nil)
+	}
 }
 
 // answerOldest ends the oldest waiting call's wait. Requires mu.
@@ -385,7 +402,7 @@ func (p *pool) dialForWaiting() {
 		limit = 1
 	}
 	for !p.closed && p.dialing < limit &&
-		len(p.conns)+p.dialing < p.limits.MaxConnections && p.waiting.Len() > p.dialing*p.placesPerConn {
+		len(p.conns)+p.retiring+p.dialing < p.limits.MaxConnections && p.waiting.Len() > p.dialing*p.placesPerConn {
 		p.dialing++
 		p.workers.Go(p.open)
 	}
@@ -405,15 +422,18 @@ func (p *pool) open() {
 	defer cancel()
 	cc, err := p.dial(ctx)
 
+	p.mu.Lock()
 	places := 0
 	if err == nil {
 		places = min(p.maxStreams, cc.Available())
+		if places == 0 || cc.Err() != nil {
+			p.mu.Unlock()
+			cc.Close()
+			cc = nil
+			err = errNoStreams
+			p.mu.Lock()
+		}
 	}
-	if err == nil && places == 0 {
-		cc.Close()
-		err = errNoStreams
-	}
-	p.mu.Lock()
 	p.dialing--
 	if p.closed {
 		p.mu.Unlock()

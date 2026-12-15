@@ -93,6 +93,27 @@ func TestEdgeDialRecovery(t *testing.T) {
 		next.Body.Close()
 		require.Equal(t, 2, backend.accepted()[0].opened())
 	})
+	t.Run("broken stream is not replayed", func(t *testing.T) {
+		backend := newHoldServer(t, 128, nil)
+		p := newTestPool(t, backend.Addr().String(), 1)
+		p.limits.MaxConnections = 1
+		result := make(chan error, 1)
+		go func() { _, err := poolRequest(t.Context(), p, "/silent"); result <- err }()
+		require.Eventually(t, func() bool { return backend.openStreams() == 1 }, waitFor, tick)
+		backend.accepted()[0].Close()
+		select {
+		case err := <-result:
+			require.Error(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("broken call did not return")
+		}
+		require.Len(t, backend.accepted(), 1)
+		require.Equal(t, 1, backend.accepted()[0].opened())
+		require.Eventually(t, func() bool { n, _, _, _ := p.counts(); return n == 0 }, time.Second, tick)
+		next, err := poolRequest(t.Context(), p, "/quick")
+		require.NoError(t, err)
+		next.Body.Close()
+	})
 	t.Run("shutdown during probe", func(t *testing.T) {
 		p := newPool(testLog(), 1, func(ctx context.Context) (*http.ClientConn, error) { <-ctx.Done(); return nil, ctx.Err() })
 		defer p.Close()

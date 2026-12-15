@@ -68,8 +68,8 @@
 //
 //   - All four kinds of call work, with their metadata, trailers, status and
 //     status details as they were sent, but for a few names listed at the
-//     end. That includes user-agent, which backends read the app's version from. An answer is
-//     passed on as it comes.
+//     end. That includes user-agent, which backends read the app's version
+//     from. An answer is passed on as it comes.
 //   - Acquiring a connection takes at most five seconds from receipt,
 //     including queueing. An earlier request deadline or valid grpc-timeout
 //     wins (DEADLINE_EXCEEDED). The edge limit gives UNAVAILABLE and never

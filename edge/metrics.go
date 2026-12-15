@@ -26,7 +26,7 @@ func (p *pool) sample() {
 	p.mu.Lock()
 	waiting := p.waiting.Len()
 	active := p.assigned + waiting
-	open, dialing := len(p.conns), p.dialing
+	open, dialing := len(p.conns)+p.retiring, p.dialing
 	var age time.Duration
 	if first := p.waiting.Front(); first != nil {
 		age = time.Since(first.Value.(*waiter).since)

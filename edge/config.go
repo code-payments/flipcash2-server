@@ -71,13 +71,13 @@ type EndpointConfig struct {
 	// that it announces it, so the edge keeps to it unasked. A lower limit
 	// the endpoint does announce is kept to as well.
 	MaxStreamsPerConnection int `mapstructure:"max_streams_per_connection"`
+
 	// Limits are per endpoint on each replica. Zero selects the documented
 	// default. Smaller outer limits take precedence over larger inner ones.
 	MaxActiveCalls     int `mapstructure:"max_active_calls"`     // including waiters, default 2048
 	MaxWaiters         int `mapstructure:"max_waiters"`          // FIFO acquisition queue, default 512
 	MaxConnections     int `mapstructure:"max_connections"`      // including dials, default 32
 	MaxConcurrentDials int `mapstructure:"max_concurrent_dials"` // default 4
-
 }
 
 // RouteConfig sends the methods a regular expression matches to an endpoint.

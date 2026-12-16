@@ -18,6 +18,17 @@ import (
 )
 
 const (
+	// At the socket cap the first otherwise admissible miss after two
+	// seconds of GOAWAY grace reclaims one slot. This gives short calls
+	// time to finish without waiting indefinitely for streams. Further
+	// forced closes start at least half a second after the last completes.
+	// With sustained demand and no dial or close outstanding, the wait
+	// to start reclaiming is thus at most two seconds plus the interval
+	// to the next miss. Close latency and normal dial budgets still apply.
+	// A miss never queues behind grace or close, nor gets replayed.
+	drainGrace   = 2 * time.Second
+	drainSpacing = 500 * time.Millisecond
+
 	// dialTimeout bounds opening a connection to an endpoint, TLS and HTTP/2
 	// handshakes included, and separately each call's entire wait. Endpoints
 	// are in the same network, where it takes milliseconds.
@@ -76,7 +87,7 @@ type backend interface {
 // opened, the calls it was for fail. Nothing is ever retried.
 //
 // A connection the peer is closing (it sent GOAWAY), or that broke, takes no
-// new call; those on it finish if they can. A connection that has had no call
+// new call; those on it finish subject to drainGrace under pressure. A connection that has had no call
 // for idleTimeout is closed. That does not depend on every place being free,
 // because Go can hold the place of a call that was cancelled: it resets such
 // a stream and, if nothing has come from the peer since the call was sent,
@@ -86,7 +97,7 @@ type backend interface {
 type pool struct {
 	metrics     ocp_metrics.Provider
 	log         *zap.Logger
-	dial        func(context.Context) (*http.ClientConn, error)
+	dial        func(context.Context) (*endpointConn, error)
 	limits      EndpointConfig
 	maxStreams  int
 	idleTimeout time.Duration
@@ -96,15 +107,17 @@ type pool struct {
 	cancel  context.CancelFunc
 	workers sync.WaitGroup
 
-	mu       sync.Mutex // guards everything below, and every poolConn
-	closed   bool
-	conns    []*poolConn
-	ready    eligible
-	sequence uint64
-	assigned int       // reservations and calls until done, including on broken sockets
-	waiting  list.List // of *waiter, oldest first
-	dialing  int       // connections being opened
-	retiring int       // idle sockets being closed outside mu
+	mu        sync.Mutex // guards everything below, and every poolConn
+	closed    bool
+	conns     []*poolConn
+	ready     eligible
+	sequence  uint64
+	assigned  int       // reservations and calls until done, including on broken sockets
+	waiting   list.List // of *waiter, oldest first
+	dialing   int       // connections being opened
+	retiring  int       // sockets being closed outside mu
+	draining  list.List // busy GOAWAY connections in observation order
+	nextForce time.Time
 
 	// placesPerConn is how many calls the next connection is expected to
 	// take: what the newest one did, or maxStreams before there is one. It
@@ -117,12 +130,15 @@ type pool struct {
 }
 
 type poolConn struct {
-	cc      *http.ClientConn
+	cc      *endpointConn
 	slot    int // in conns, -1 once removed
 	index   int // in ready, -1 when unavailable
 	order   uint64
 	stop    chan struct{}
 	recheck *time.Timer // owned by the state worker, scheduled under mu
+
+	drain      *list.Element
+	forceAfter time.Time
 
 	// calls is how many calls hold the connection, from reserve to done.
 	calls     int
@@ -139,7 +155,7 @@ type waiter struct {
 	err   error
 }
 
-func newEndpointPool(log *zap.Logger, metrics ocp_metrics.Provider, limits EndpointConfig, dial func(context.Context) (*http.ClientConn, error)) *pool {
+func newEndpointPool(log *zap.Logger, metrics ocp_metrics.Provider, limits EndpointConfig, dial func(context.Context) (*endpointConn, error)) *pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pool{
 		metrics:       metrics,
@@ -253,7 +269,20 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		p.mu.Unlock()
 		return nil, errCoolingDown
 	}
-	if p.waiting.Len() >= p.limits.MaxWaiters || (p.dialing == 0 && len(p.conns)+p.retiring >= p.limits.MaxConnections) {
+	if p.waiting.Len() >= p.limits.MaxWaiters {
+		p.mu.Unlock()
+		return nil, errOverloaded
+	}
+	if p.dialing == 0 && len(p.conns)+p.retiring >= p.limits.MaxConnections {
+		// A close in progress will already free a slot. Never interrupt
+		// another stream while that or a replacement dial can help.
+		if front := p.draining.Front(); front != nil && p.retiring == 0 {
+			c := front.Value.(*poolConn)
+			now := time.Now()
+			if !now.Before(c.forceAfter) && !now.Before(p.nextForce) && budget.expired(ctx, now) == nil {
+				p.retire(c, true)
+			}
+		}
 		p.mu.Unlock()
 		return nil, errOverloaded
 	}
@@ -312,8 +341,8 @@ func (p *pool) doneLocked(conn *poolConn) {
 	if conn.calls > 0 {
 		return
 	}
-	if conn.cc.Err() != nil {
-		p.remove(conn)
+	if conn.drain != nil || conn.cc.Err() != nil {
+		p.retire(conn, false)
 		return
 	}
 	p.startIdle(conn)
@@ -338,21 +367,17 @@ func (p *pool) closeIdle(conn *poolConn) {
 		p.mu.Unlock()
 		return
 	}
-	p.remove(conn)
-	// Keep the socket charged until Close has actually returned, and let
-	// shutdown wait for it without holding mu over network I/O.
-	p.retiring++
-	p.workers.Add(1)
+	p.retire(conn, false)
 	p.mu.Unlock()
-	conn.cc.Close()
-	p.mu.Lock()
-	p.retiring--
-	p.mu.Unlock()
-	p.workers.Done()
 }
 
-// remove forgets a connection. Requires mu.
-func (p *pool) remove(conn *poolConn) {
+// retire detaches a socket, keeping it charged until Close returns. Calls
+// still own their assignments until doneLocked, even after removal. Requires mu.
+func (p *pool) retire(conn *poolConn, forced bool) {
+	if conn.drain != nil {
+		p.draining.Remove(conn.drain)
+		conn.drain = nil
+	}
 	if conn.index >= 0 {
 		heap.Remove(&p.ready, conn.index)
 	}
@@ -366,6 +391,16 @@ func (p *pool) remove(conn *poolConn) {
 	if conn.idleTimer != nil {
 		conn.idleTimer.Stop()
 	}
+	p.retiring++
+	p.workers.Go(func() {
+		conn.cc.Close()
+		p.mu.Lock()
+		p.retiring--
+		if forced {
+			p.nextForce = time.Now().Add(drainSpacing)
+		}
+		p.mu.Unlock()
+	})
 }
 
 // serveWaiting gives a connection's free places to the calls that have waited
@@ -490,6 +525,7 @@ func (p *pool) Close() {
 	conns := p.conns
 	p.conns = nil
 	p.ready = nil
+	p.draining.Init()
 	for _, conn := range conns {
 		close(conn.stop)
 		if conn.idleTimer != nil {

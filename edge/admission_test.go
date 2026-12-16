@@ -12,7 +12,7 @@ import (
 
 func TestEdgeEndpointAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	p := newPool(testLog(), 128, func(ctx context.Context) (*http.ClientConn, error) { <-ctx.Done(); return nil, ctx.Err() })
+	p := newPool(testLog(), 128, func(ctx context.Context) (*endpointConn, error) { <-ctx.Done(); return nil, ctx.Err() })
 	defer p.Close()
 	defer cancel()
 	results := make(chan error, 513)
@@ -72,7 +72,7 @@ func TestEdgeEndpointAdmission(t *testing.T) {
 		p.limits.MaxActiveCalls = 3
 		dial := p.dial
 		gate := make(chan struct{})
-		p.dial = func(ctx context.Context) (*http.ClientConn, error) {
+		p.dial = func(ctx context.Context) (*endpointConn, error) {
 			select {
 			case <-gate:
 				return dial(ctx)

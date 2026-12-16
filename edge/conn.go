@@ -100,11 +100,16 @@ func newConnDialer(endpoint EndpointConfig, tlsBase *tls.Config) *connDialer {
 
 type dialedConnKey struct{}
 
+type endpointConn struct {
+	*http.ClientConn
+	goAway <-chan struct{}
+}
+
 // dial opens a connection and waits for the peer's settings, so that the
 // limit it announces on streams is known before the first call is placed:
 // until then Go would allow 100, and calls over a lower limit would wait
 // behind one another.
-func (d *connDialer) dial(ctx context.Context) (*http.ClientConn, error) {
+func (d *connDialer) dial(ctx context.Context) (*endpointConn, error) {
 	conn, err := d.dialer.DialContext(ctx, "tcp", d.address)
 	if err != nil {
 		return nil, err
@@ -122,10 +127,11 @@ func (d *connDialer) dial(ctx context.Context) (*http.ClientConn, error) {
 		conn = tlsConn
 	}
 
-	settings := &settingsConn{Conn: conn, received: make(chan struct{})}
+	goAway := make(chan struct{})
+	settings := &settingsConn{Conn: conn, received: make(chan struct{}), goAway: goAway}
 	cc, err := d.transport.NewClientConn(context.WithValue(ctx, dialedConnKey{}, net.Conn(settings)), "http", d.address)
 	if err != nil {
-		conn.Close()
+		settings.Close()
 		return nil, fmt.Errorf("http/2 handshake: %w", err)
 	}
 	select {
@@ -135,16 +141,17 @@ func (d *connDialer) dial(ctx context.Context) (*http.ClientConn, error) {
 		return nil, fmt.Errorf("http/2 handshake: %w", ctx.Err())
 	}
 	if err := cc.Err(); err != nil {
+		cc.Close()
 		return nil, fmt.Errorf("http/2 handshake: %w", err)
 	}
-	return cc, nil
+	return &endpointConn{cc, goAway}, nil
 }
 
 // settingsConn is the connection Go's HTTP/2 client reads a server's frames
-// from. It is there for two things the client doesn't offer, both about the
-// settings the server announces.
+// from. It signals the first complete GOAWAY even if a full
+// connection's available stream count doesn't change.
 //
-// It says when the first of them are in effect. A server's first frame is its
+// It signals when the first settings take effect. A server's first frame is its
 // settings, and the client reads a connection from one goroutine, a frame at
 // a time, through a buffer it refills only when it needs bytes it doesn't
 // have: so once the first frame has been handed over whole, its next read
@@ -162,17 +169,21 @@ type settingsConn struct {
 	// connection is closed, which the client does to one it can't use.
 	received     chan struct{}
 	receivedOnce sync.Once
+	closeOnce    sync.Once
+	closeErr     error
 
 	// Touched only by Read, which only the client's read loop calls.
-	settled    bool    // received is closed, or about to be
-	frames     int     // handed over whole
-	header     [9]byte // the current frame's
+	goAway     chan struct{} // closed on the first GOAWAY, then cleared
+	settled    bool          // received is closed, or about to be
+	frames     int           // handed over whole
+	header     [9]byte       // the current frame's
 	headerRead int
 	offset     int     // in the current frame's payload
 	setting    [2]byte // the identifier of the setting being read
 }
 
 const (
+	goAwayFrame         = 0x7
 	settingsFrame       = 0x4
 	settingsAck         = 0x1
 	maxFrameSizeSetting = 0x5
@@ -191,7 +202,10 @@ func (c *settingsConn) Read(p []byte) (int, error) {
 
 func (c *settingsConn) Close() error {
 	defer c.receivedOnce.Do(func() { close(c.received) })
-	return c.Conn.Close()
+	// The transport and pool can close concurrently. Both must wait for
+	// the descriptor to be released before the pool can open another.
+	c.closeOnce.Do(func() { c.closeErr = c.Conn.Close() })
+	return c.closeErr
 }
 
 // follow keeps track of the frames in what is about to be handed to the
@@ -214,6 +228,10 @@ func (c *settingsConn) follow(p []byte) {
 		c.offset += len(payload)
 		p = p[len(payload):]
 		if c.offset == length {
+			if c.goAway != nil && c.header[3] == goAwayFrame && length >= 8 && binary.BigEndian.Uint32(c.header[5:])&0x7fffffff == 0 {
+				close(c.goAway)
+				c.goAway = nil
+			}
 			c.frames++
 			c.headerRead, c.offset = 0, 0
 		}

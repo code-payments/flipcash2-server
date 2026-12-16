@@ -67,11 +67,13 @@ func TestPoolIndexedLookup(t *testing.T) {
 			io.Copy(io.Discard, c)
 		}()
 		p := newTestPool(t, lis.Addr().String(), 4)
+		p.limits.MaxConnections = 1
 		first, err := p.acquire(t.Context(), acquisitionBudget{until: time.Now().Add(waitFor)})
 		require.NoError(t, err)
 		defer func() { first.cc.Release(); p.done(first) }()
 		// Increase MAX_CONCURRENT_STREAMS while the only slot is held.
-		_, err = (<-peer).Write([]byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2})
+		socket := <-peer
+		_, err = socket.Write([]byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2})
 		require.NoError(t, err)
 		require.Eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return len(p.ready) == 1 }, waitFor, tick)
 		p.mu.Lock()
@@ -81,6 +83,23 @@ func TestPoolIndexedLookup(t *testing.T) {
 		c.cc.Release()
 		p.done(c)
 		require.Same(t, first, c)
+
+		// Reduce the peer limit back to one. Pressure beyond GOAWAY
+		// grace must leave this connection ready for a later increase.
+		_, err = socket.Write(frame(settingsFrame, 0, 0, 3, 0, 0, 0, 1))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return first.cc.Available() == 0 }, waitFor, tick)
+		require.Never(t, func() bool {
+			got, err := p.acquire(t.Context(), acquisitionBudget{until: time.Now().Add(waitFor)})
+			if got != nil {
+				got.cc.Release()
+				p.done(got)
+			}
+			return err != errOverloaded || first.cc.Err() != nil
+		}, drainGrace+100*time.Millisecond, 25*time.Millisecond)
+		_, err = socket.Write(frame(settingsFrame, 0, 0, 3, 0, 0, 0, 2))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return len(p.ready) == 1 && p.ready[0] == first }, waitFor, tick)
 	})
 
 	for _, n := range []int{1, 32, 512} {

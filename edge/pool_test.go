@@ -60,7 +60,7 @@ func newHoldServer(t *testing.T, announced int, change func(*wireListener)) *hol
 	return s
 }
 
-func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*http.ClientConn, error)) *pool {
+func newPool(log *zap.Logger, maxStreams int, dial func(context.Context) (*endpointConn, error)) *pool {
 	configs, err := validateEndpoints([]EndpointConfig{{Name: "test", Address: "localhost:1", MaxStreamsPerConnection: maxStreams}})
 	if err != nil {
 		panic(err)
@@ -348,7 +348,7 @@ func TestPool_BrokenConnectionGetsNoNewCalls(t *testing.T) {
 func TestPool_FailedDialFailsTheCallsItWasFor(t *testing.T) {
 	fail := make(chan struct{})
 	var dials atomic.Int32
-	p := newPool(zap.NewNop(), 4, func(context.Context) (*http.ClientConn, error) {
+	p := newPool(zap.NewNop(), 4, func(context.Context) (*endpointConn, error) {
 		dials.Add(1)
 		<-fail
 		return nil, errors.New("connection refused")
@@ -405,7 +405,7 @@ func TestPool_DialOutlivesTheCallItWasFor(t *testing.T) {
 	backend := newHoldServer(t, 250, nil)
 	p := newTestPool(t, backend.Addr().String(), 4)
 	dial, proceed := p.dial, make(chan struct{})
-	p.dial = func(ctx context.Context) (*http.ClientConn, error) {
+	p.dial = func(ctx context.Context) (*endpointConn, error) {
 		<-proceed
 		return dial(ctx)
 	}

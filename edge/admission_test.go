@@ -66,7 +66,10 @@ func TestEdgeEndpointAdmission(t *testing.T) {
 	})
 	t.Run("FIFO and caps", func(t *testing.T) {
 		backend := newHoldServer(t, 1, nil)
-		p := newTestPool(t, backend.Addr().String(), 1)
+		// Expect three places, but each peer connection offers only one.
+		p := newTestPool(t, backend.Addr().String(), 3)
+		m := p.metrics.(*testMetrics)
+		p.limits.MaxWaiters = 3
 		p.limits.MaxConcurrentDials = 1
 		p.limits.MaxConnections = 2
 		p.limits.MaxActiveCalls = 3
@@ -92,16 +95,23 @@ func TestEdgeEndpointAdmission(t *testing.T) {
 		}
 		_, err := poolRequest(t.Context(), p, "/quick")
 		require.ErrorIs(t, err, errOverloaded)
+		requireRejections(t, m, "test", 1, 0, 0)
 		gate <- struct{}{}
 		first := <-calls[0]
 		require.NoError(t, first.err)
+		// One assigned plus two waiting still fills Active, with queue space left.
+		_, err = poolRequest(t.Context(), p, "/quick")
+		require.Equal(t, errOverloaded, err)
+		requireRejections(t, m, "test", 2, 0, 0)
 		gate <- struct{}{}
 		second := <-calls[1]
 		require.NoError(t, second.err)
 		require.ErrorIs(t, (<-calls[2]).err, errOverloaded)
+		requireRejections(t, m, "test", 2, 0, 1)
 		require.Len(t, backend.accepted(), 2)
 		_, err = poolRequest(t.Context(), p, "/quick")
 		require.ErrorIs(t, err, errOverloaded)
+		requireRejections(t, m, "test", 2, 0, 2)
 		first.resp.Body.Close()
 		first.resp.Body.Close()
 		second.resp.Body.Close()
@@ -111,4 +121,55 @@ func TestEdgeEndpointAdmission(t *testing.T) {
 		p.mu.Unlock()
 		require.Zero(t, assigned)
 	})
+}
+
+func requireRejections(t *testing.T, m *testMetrics, endpoint string, active, waiting, connections uint64) {
+	t.Helper()
+	key := "Edge/Rejected/" + endpoint
+	require.Equal(t, active, m.count(key+"/ActiveLimit"))
+	require.Equal(t, waiting, m.count(key+"/WaiterLimit"))
+	require.Equal(t, connections, m.count(key+"/ConnectionLimit"))
+	require.Equal(t, active+waiting+connections, m.count(key))
+}
+
+// Expire between the initial budget check and the check after admission.
+type expireAfterAdmission struct {
+	context.Context
+	err    error
+	checks int
+}
+
+func (c *expireAfterAdmission) Err() error {
+	c.checks++
+	if c.checks == 1 {
+		return nil
+	}
+	return c.err
+}
+
+func TestEdgeRejectionPrecedence(t *testing.T) {
+	p := newPool(testLog(), 1, nil)
+	defer p.Close()
+	m := p.metrics.(*testMetrics)
+	p.assigned = p.limits.MaxActiveCalls
+	for _, tc := range []struct {
+		err     error
+		outcome string
+	}{{context.Canceled, "Canceled"}, {context.DeadlineExceeded, "DeadlineExceeded"}} {
+		ctx := &expireAfterAdmission{Context: t.Context(), err: tc.err}
+		_, err := poolRequest(ctx, p, "/quick")
+		require.Equal(t, tc.err, err)
+		require.Equal(t, 1, m.durations["Edge/Acquisition/test/"+tc.outcome])
+		requireRejections(t, m, "test", 0, 0, 0)
+	}
+	ctx := context.WithValue(t.Context(), callKey{}, &call{started: time.Now().Add(-2 * dialTimeout)})
+	_, err := poolRequest(ctx, p, "/quick")
+	require.Equal(t, errAcquisitionTimeout, err)
+	requireRejections(t, m, "test", 0, 0, 0)
+
+	p.assigned = 0
+	p.retryAt = time.Now().Add(time.Minute)
+	_, err = poolRequest(t.Context(), p, "/quick")
+	require.Equal(t, errCoolingDown, err)
+	requireRejections(t, m, "test", 0, 0, 0)
 }

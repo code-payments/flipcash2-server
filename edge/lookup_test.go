@@ -68,7 +68,7 @@ func TestPoolIndexedLookup(t *testing.T) {
 		}()
 		p := newTestPool(t, lis.Addr().String(), 4)
 		p.limits.MaxConnections = 1
-		first, err := p.acquire(t.Context(), acquisitionBudget{until: time.Now().Add(waitFor)})
+		first, _, err := p.acquire(t.Context(), acquisitionBudget{until: time.Now().Add(waitFor)})
 		require.NoError(t, err)
 		defer func() { first.cc.Release(); p.done(first) }()
 		// Increase MAX_CONCURRENT_STREAMS while the only slot is held.
@@ -90,7 +90,7 @@ func TestPoolIndexedLookup(t *testing.T) {
 		require.NoError(t, err)
 		require.Eventually(t, func() bool { return first.cc.Available() == 0 }, waitFor, tick)
 		require.Never(t, func() bool {
-			got, err := p.acquire(t.Context(), acquisitionBudget{until: time.Now().Add(waitFor)})
+			got, _, err := p.acquire(t.Context(), acquisitionBudget{until: time.Now().Add(waitFor)})
 			if got != nil {
 				got.cc.Release()
 				p.done(got)

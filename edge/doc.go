@@ -147,15 +147,28 @@
 // unreadable address also count in Edge/UnreadableClientAddress. The edge's
 // own health check isn't counted.
 //
-// Each serving replica sends five samples per configured endpoint per
+// Each serving replica sends ten samples per configured endpoint per
 // second, including zeros. Edge/Active/<endpoint> includes Edge/Waiting,
 // the queue length. Edge/OldestWait is the age of its head (zero if empty).
 // Edge/Open counts established sockets and Edge/Dialing counts opens in
 // progress. Each has the same endpoint suffix. Use averages or maxima,
 // not sums over time. Subsecond bursts can fall between samples.
 //
-// Edge/DialFailures/<endpoint> counts failed opens, Edge/Rejected/<endpoint>
-// counts overload refusals. Every attempt contributes one duration to
+// Edge/Capacity/<endpoint> samples the limits after defaults. Divide Active
+// and Waiting by their respective /Active and /Waiting limits. Waiting calls
+// already count toward Active. Open plus Dialing uses the /Connections budget,
+// and Dialing alone uses /Dialing. The configured /StreamsPerConnection is
+// a ceiling. A peer can advertise fewer streams.
+//
+// Edge/DialFailures/<endpoint> counts failed opens. Edge/Rejected/<endpoint>
+// counts overload refusals. Each also counts under exactly one suffix in
+// admission order. /ActiveLimit means assigned plus waiting reached the cap,
+// /WaiterLimit means the queue was full, and /ConnectionLimit means no stream
+// was free and no more connections could open, including for queued calls
+// left without a place after the last dial. Sum the three reason counts over
+// the same interval and replicas to match the endpoint total.
+//
+// Every attempt contributes one duration to
 // Edge/Acquisition/<endpoint>/<outcome> through reservation or failure,
 // excluding backend service time. Outcomes are OK, Canceled,
 // DeadlineExceeded, ResourceExhausted and Unavailable. Durations use the

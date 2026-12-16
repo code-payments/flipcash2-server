@@ -173,13 +173,13 @@ func newEndpointPool(log *zap.Logger, metrics ocp_metrics.Provider, limits Endpo
 func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 	budget := budgetFor(req)
-	conn, err := p.acquire(req.Context(), budget)
+	conn, reason, err := p.acquire(req.Context(), budget)
 	// Assignment can win the select just as the caller times out or cancels.
 	now := time.Now()
 	if expired := budget.expired(req.Context(), now); expired != nil {
 		err = expired
 	}
-	p.recordAcquisition(now.Sub(start), err)
+	p.recordAcquisition(now.Sub(start), reason, err)
 	// A provider may take time. Check again immediately before sending.
 	if err == nil {
 		now = time.Now()
@@ -247,31 +247,31 @@ func (b *pooledBody) Close() error {
 
 // acquire returns a connection with a place reserved on it for one call,
 // which must then either be sent on it or give the place back (release).
-func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn, error) {
+func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn, rejectionReason, error) {
 	if err := budget.expired(ctx, time.Now()); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil, errPoolClosed
+		return nil, "", errPoolClosed
 	}
 	if p.assigned+p.waiting.Len() >= p.limits.MaxActiveCalls {
 		p.mu.Unlock()
-		return nil, errOverloaded
+		return nil, activeLimit, errOverloaded
 	}
 	if conn := p.lookup(); conn != nil {
 		p.mu.Unlock()
-		return conn, nil
+		return conn, "", nil
 	}
 	if p.dialing == 0 && time.Now().Before(p.retryAt) {
 		p.mu.Unlock()
-		return nil, errCoolingDown
+		return nil, "", errCoolingDown
 	}
 	if p.waiting.Len() >= p.limits.MaxWaiters {
 		p.mu.Unlock()
-		return nil, errOverloaded
+		return nil, waiterLimit, errOverloaded
 	}
 	if p.dialing == 0 && len(p.conns)+p.retiring >= p.limits.MaxConnections {
 		// A close in progress will already free a slot. Never interrupt
@@ -284,7 +284,7 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 			}
 		}
 		p.mu.Unlock()
-		return nil, errOverloaded
+		return nil, connectionLimit, errOverloaded
 	}
 	w := &waiter{since: time.Now(), ready: make(chan struct{})}
 	place := p.waiting.PushBack(w)
@@ -295,7 +295,11 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 	defer timer.Stop()
 	select {
 	case <-w.ready:
-		return w.conn, w.err
+		// Only dialForWaiting can reject a call already in the queue.
+		if w.err == errOverloaded {
+			return nil, connectionLimit, w.err
+		}
+		return w.conn, "", w.err
 	case <-ctx.Done():
 	case <-timer.C:
 	}
@@ -306,7 +310,7 @@ func (p *pool) acquire(ctx context.Context, budget acquisitionBudget) (*poolConn
 		w.conn.cc.Release()
 		p.done(w.conn)
 	}
-	return nil, budget.expired(ctx, time.Now())
+	return nil, "", budget.expired(ctx, time.Now())
 }
 
 // reserve takes a place on a connection, if it has one. Both counts are held

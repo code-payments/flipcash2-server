@@ -39,9 +39,23 @@ func (p *pool) sample() {
 	p.metrics.RecordDuration("Edge/OldestWait/"+name, age)
 	p.metrics.RecordCount("Edge/Open/"+name, uint64(open))
 	p.metrics.RecordCount("Edge/Dialing/"+name, uint64(dialing))
+	capacity := "Edge/Capacity/" + name + "/"
+	p.metrics.RecordCount(capacity+"Active", uint64(p.limits.MaxActiveCalls))
+	p.metrics.RecordCount(capacity+"Waiting", uint64(p.limits.MaxWaiters))
+	p.metrics.RecordCount(capacity+"Connections", uint64(p.limits.MaxConnections))
+	p.metrics.RecordCount(capacity+"Dialing", uint64(p.limits.MaxConcurrentDials))
+	p.metrics.RecordCount(capacity+"StreamsPerConnection", uint64(p.limits.MaxStreamsPerConnection))
 }
 
-func (p *pool) recordAcquisition(elapsed time.Duration, err error) {
+type rejectionReason string
+
+const (
+	activeLimit     rejectionReason = "ActiveLimit"
+	waiterLimit     rejectionReason = "WaiterLimit"
+	connectionLimit rejectionReason = "ConnectionLimit"
+)
+
+func (p *pool) recordAcquisition(elapsed time.Duration, reason rejectionReason, err error) {
 	outcome := "Unavailable"
 	switch err {
 	case nil:
@@ -52,7 +66,9 @@ func (p *pool) recordAcquisition(elapsed time.Duration, err error) {
 		outcome = "DeadlineExceeded"
 	case errOverloaded:
 		outcome = "ResourceExhausted"
-		p.metrics.RecordCount("Edge/Rejected/"+p.limits.Name, 1)
+		rejected := "Edge/Rejected/" + p.limits.Name
+		p.metrics.RecordCount(rejected, 1)
+		p.metrics.RecordCount(rejected+"/"+string(reason), 1)
 	}
 	p.metrics.RecordDuration("Edge/Acquisition/"+p.limits.Name+"/"+outcome, elapsed)
 }

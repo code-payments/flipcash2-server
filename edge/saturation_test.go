@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,7 +14,10 @@ import (
 func TestEdgeLiveSaturation(t *testing.T) {
 	stalled := newWireListener(t)
 	config := backendConfig(stalled.Addr().String())
-	config.Endpoints[0].MaxWaiters = 1
+	limits := &config.Endpoints[0]
+	limits.MaxActiveCalls, limits.MaxWaiters = 11, 1
+	limits.MaxConnections, limits.MaxConcurrentDials = 7, 2
+	limits.MaxStreamsPerConnection = 19
 	refused := newWireListener(t)
 	refused.Close()
 	config.Endpoints = append(config.Endpoints, EndpointConfig{Name: "offline", Address: refused.Addr().String()})
@@ -35,7 +39,7 @@ func TestEdgeLiveSaturation(t *testing.T) {
 	m.mu.Unlock()
 	require.Eventually(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.ages["Edge/OldestWait/backend"] > age }, 2*time.Second, tick)
 	rawCall(t, e.address, duplexMethod, nil, nil)
-	require.EqualValues(t, 1, m.count("Edge/Rejected/backend"))
+	requireRejections(t, m, "backend", 0, 1, 0)
 	resp := rawCall(t, e.address, "/offline.Service/Arbitrary", nil, nil)
 	require.Equal(t, "14", resp.Header.Get(statusHeader))
 	require.Eventually(t, func() bool { return m.count("Edge/DialFailures/offline") == 1 }, time.Second, tick)
@@ -58,11 +62,25 @@ func TestEdgeLiveSaturation(t *testing.T) {
 	}, 2*time.Second, tick)
 	require.NoError(t, e.Shutdown(testContext(t)))
 	m.mu.Lock()
+	counts := maps.Clone(m.counts)
 	samples := m.durations["Edge/OldestWait/backend"]
 	m.mu.Unlock()
+	requireRejections(t, m, "backend", 0, 1, 0)
+	requireRejections(t, m, "offline", 0, 0, 0)
 	time.Sleep(1100 * time.Millisecond)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	require.Equal(t, counts, m.counts)
+	for endpoint, want := range map[string][]uint64{
+		"backend": {11, 1, 7, 2, 19},
+		"offline": {2048, 512, 32, 4, 128},
+	} {
+		for i, suffix := range []string{"Active", "Waiting", "Connections", "Dialing", "StreamsPerConnection"} {
+			key := "Edge/Capacity/" + endpoint + "/" + suffix
+			require.Equal(t, want[i], m.last[key], key)
+			require.Equal(t, uint64(m.durations["Edge/OldestWait/"+endpoint])*want[i], counts[key], key)
+		}
+	}
 	require.Equal(t, samples, m.durations["Edge/OldestWait/backend"])
 	for _, suffix := range []string{"backend/OK", "backend/ResourceExhausted", "backend/Canceled", "backend/DeadlineExceeded", "offline/Unavailable"} {
 		require.Equal(t, 1, m.durations["Edge/Acquisition/"+suffix], suffix)

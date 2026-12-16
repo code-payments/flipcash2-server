@@ -100,9 +100,10 @@
 // Each replica admits 2048 calls per endpoint including up to 512 FIFO
 // waiters by default. At most 32 connections are open, opening or closing, with
 // up to four simultaneous dials. Calls wait only for opening capacity.
-// A freed slot goes to the oldest waiter. Excess demand gets
-// RESOURCE_EXHAUSTED when no socket can take a call and no more can
-// open. Local health and other pools keep running.
+// A freed slot goes to the oldest waiter. Calls that would exceed the
+// active-call or waiter limit get RESOURCE_EXHAUSTED. The same applies
+// when no socket can take a call and no more can open. Local health and
+// other pools keep running.
 //
 // Existing streams keep running unless the peer sends GOAWAY and the
 // pool needs a replacement. After two seconds of grace from observing

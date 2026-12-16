@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -113,8 +114,8 @@ type sandboxFireWebhookRequest struct {
 }
 
 // CreatePublicToken creates a Sandbox Item at institutionID for Plaid's
-// default test user (user_good), with products ["auth"], skipping Link, and
-// returns its public token.
+// default test user (user_good), with the products Link would give it there (see
+// the Link policy), skipping Link, and returns its public token.
 func (s *Sandbox) CreatePublicToken(ctx context.Context, institutionID string) (string, error) {
 	return s.CreatePublicTokenAs(ctx, institutionID, SandboxUser{}, "")
 }
@@ -129,13 +130,19 @@ func (s *Sandbox) CreatePublicTokenAs(ctx context.Context, institutionID string,
 	req := sandboxPublicTokenCreateRequest{
 		credentials:     s.c.credentials(),
 		InstitutionID:   institutionID,
-		InitialProducts: linkProducts,
+		InitialProducts: slices.Concat(linkProducts, linkRequiredIfSupportedProducts),
 	}
 	options := sandboxPublicTokenCreateRequestOptions{OverrideUsername: user.Username, OverridePassword: user.Password, Webhook: webhook}
 	if options != (sandboxPublicTokenCreateRequestOptions{}) {
 		req.Options = &options
 	}
-	if err := s.c.do(ctx, pathSandboxPublicTokenCreate, req, &res); err != nil {
+	err := s.c.do(ctx, pathSandboxPublicTokenCreate, req, &res)
+	if IsCode(err, CodeProductsNotSupported) {
+		// The endpoint has no products that are required only if supported.
+		req.InitialProducts = linkProducts
+		err = s.c.do(ctx, pathSandboxPublicTokenCreate, req, &res)
+	}
+	if err != nil {
 		return "", err
 	}
 	if res.PublicToken == "" {

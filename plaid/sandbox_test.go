@@ -40,6 +40,8 @@ const (
 	// sandboxTANInstitutionID is Sandbox's Chase, whose accounts carry
 	// persistent account IDs.
 	sandboxTANInstitutionID = "ins_56"
+	// sandboxNoIdentityInstitutionID is a Sandbox bank without Identity.
+	sandboxNoIdentityInstitutionID = "ins_109510"
 	// sandboxProcessor is Coinbase, as /processor/token/create names it.
 	sandboxProcessor = "coinbase"
 )
@@ -112,6 +114,8 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 	assert.Nil(t, item.Error)
 	// How the accounts were verified is known as soon as they are linked.
 	assert.Equal(t, plaid.AuthMethodInstantAuth, item.AuthMethod)
+	// Coinbase finds what it needs on the Item. Balance is never listed.
+	assert.ElementsMatch(t, []string{plaid.ProductAuth, plaid.ProductIdentity}, item.Products)
 	// So is when it was made, in whole seconds.
 	require.NotNil(t, item.CreatedAt)
 	assert.WithinRange(t, *item.CreatedAt, before.Add(-5*time.Second), time.Now().Add(5*time.Second))
@@ -167,6 +171,20 @@ func TestSandbox_ItemLifecycle(t *testing.T) {
 
 	_, err = c.GetInstitution(ctx, "ins_does_not_exist")
 	assert.True(t, plaid.IsCode(err, plaid.CodeInvalidInstitution), "unknown institution: %v", err)
+}
+
+// TestSandbox_BankWithoutIdentity checks that such a bank can be linked all the
+// same, with Auth alone.
+func TestSandbox_BankWithoutIdentity(t *testing.T) {
+	c, sandbox := sandboxClient(t)
+	ctx := context.Background()
+	_, exchange := sandboxItem(t, c, sandbox, sandboxNoIdentityInstitutionID)
+
+	item, err := c.GetItem(ctx, exchange.AccessToken)
+	require.NoError(t, err)
+	assert.Equal(t, []string{plaid.ProductAuth}, item.Products)
+	assert.Equal(t, plaid.AuthMethodInstantAuth, item.AuthMethod)
+	depositoryAccount(t, c, exchange.AccessToken, plaid.AccountSubtypeChecking)
 }
 
 // TestSandbox_UnknownWebhookKey checks the answer that has a webhook refused for

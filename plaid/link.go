@@ -14,9 +14,16 @@ import (
 // A new link (CreateLinkToken):
 //
 //   - US banks only, in English;
-//   - products ["auth"], with "identity" consented to up front
-//     (additional_consented_products) so it can be added later without
-//     sending the user back through Link;
+//   - products ["auth"], and "identity" wherever the bank supports it
+//     (required_if_supported_products). Flipcash reads nothing of Identity.
+//     Coinbase does, through a processor token, to check that the account is
+//     the user's before it pays them there. A bank without Identity can be
+//     linked still. At one with it, Link fails, and has the user try again,
+//     if they do not share it or Plaid cannot get it: optional_products would
+//     link the bank all the same, and it would be refused only once the user
+//     cashes out. Plaid bills Identity once for each Item, when it is linked.
+//     Coinbase needs Balance too, which has no place here: Plaid refuses it
+//     as a product, and has it for every Item;
 //   - depository checking and savings accounts only (account_filters);
 //   - accounts verified only by Instant Auth, the user signing in to their
 //     bank, which has no switch: it is Link's default flow. Instant Match
@@ -56,11 +63,11 @@ import (
 // offer its own choice, which applies whatever this setting is. The same
 // customization holds the purpose Link tells users their data is for.
 var (
-	linkCountryCodes        = []string{countryUS}
-	linkProducts            = []string{ProductAuth}
-	linkConsentedProducts   = []string{ProductIdentity}
-	linkDepositorySubtypes  = []string{AccountSubtypeChecking, AccountSubtypeSavings}
-	linkRerouteToCredential = "OFF"
+	linkCountryCodes                = []string{countryUS}
+	linkProducts                    = []string{ProductAuth}
+	linkRequiredIfSupportedProducts = []string{ProductIdentity}
+	linkDepositorySubtypes          = []string{AccountSubtypeChecking, AccountSubtypeSavings}
+	linkRerouteToCredential         = "OFF"
 )
 
 const (
@@ -129,7 +136,7 @@ type linkTokenCreateRequest struct {
 	CountryCodes                []string              `json:"country_codes"`
 	User                        linkTokenUser         `json:"user"`
 	Products                    []string              `json:"products,omitempty"`
-	AdditionalConsentedProducts []string              `json:"additional_consented_products,omitempty"`
+	RequiredIfSupportedProducts []string              `json:"required_if_supported_products,omitempty"`
 	Webhook                     string                `json:"webhook,omitempty"`
 	AccessToken                 string                `json:"access_token,omitempty"`
 	RedirectURI                 string                `json:"redirect_uri,omitempty"`
@@ -188,7 +195,7 @@ func (c *Client) CreateLinkToken(ctx context.Context, clientUserID string, platf
 			return nil, err
 		}
 		req.Products = linkProducts
-		req.AdditionalConsentedProducts = linkConsentedProducts
+		req.RequiredIfSupportedProducts = linkRequiredIfSupportedProducts
 		req.Webhook = c.link.Webhook
 		req.Auth = &linkTokenAuthOptions{
 			RerouteToCredentials: linkRerouteToCredential,

@@ -589,7 +589,7 @@ type LinkTokenRequest struct {
 	CountryCodes                []string
 	ClientUserID                string
 	Products                    []string
-	AdditionalConsentedProducts []string
+	RequiredIfSupportedProducts []string
 	Webhook                     string
 	RedirectURI                 string
 	AndroidPackageName          string

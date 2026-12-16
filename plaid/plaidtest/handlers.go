@@ -160,7 +160,7 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 			ClientUserID string `json:"client_user_id"`
 		} `json:"user"`
 		Products                    []string `json:"products"`
-		AdditionalConsentedProducts []string `json:"additional_consented_products"`
+		RequiredIfSupportedProducts []string `json:"required_if_supported_products"`
 		Webhook                     string   `json:"webhook"`
 		AccessToken                 string   `json:"access_token"`
 		RedirectURI                 string   `json:"redirect_uri"`
@@ -191,7 +191,7 @@ func (s *Server) linkTokenCreate(body []byte, requestID string) (any, *errorSpec
 		CountryCodes:                req.CountryCodes,
 		ClientUserID:                req.User.ClientUserID,
 		Products:                    req.Products,
-		AdditionalConsentedProducts: req.AdditionalConsentedProducts,
+		RequiredIfSupportedProducts: req.RequiredIfSupportedProducts,
 		Webhook:                     req.Webhook,
 		RedirectURI:                 req.RedirectURI,
 		AndroidPackageName:          req.AndroidPackageName,
@@ -445,9 +445,9 @@ func (s *Server) itemJSON(it *item) map[string]any {
 		"webhook":                 it.webhook,
 		"auth_method":             nilIfEmpty(it.authMethod),
 		"error":                   itemErr,
-		"available_products":      []string{plaid.ProductIdentity},
-		"billed_products":         []string{plaid.ProductAuth},
-		"products":                []string{plaid.ProductAuth},
+		"available_products":      []string{},
+		"billed_products":         []string{plaid.ProductAuth, plaid.ProductIdentity},
+		"products":                []string{plaid.ProductAuth, plaid.ProductIdentity},
 		"consented_products":      []string{plaid.ProductAuth, plaid.ProductIdentity},
 		"consent_expiration_time": consent,
 		"update_type":             "background",

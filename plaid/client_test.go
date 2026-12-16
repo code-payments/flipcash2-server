@@ -165,16 +165,16 @@ func TestCreateLinkToken_IOS(t *testing.T) {
 	assert.Equal(t, "application/json", req.header.Get("Content-Type"))
 	assert.Equal(t, plaid.DefaultAPIVersion, req.header.Get("Plaid-Version"))
 	assert.Equal(t, jsonOf(t, map[string]any{
-		"client_id":                     testClientID,
-		"secret":                        testSecret,
-		"client_name":                   "Flipcash",
-		"language":                      "en",
-		"country_codes":                 []string{"US"},
-		"user":                          map[string]any{"client_user_id": testUserID},
-		"products":                      []string{"auth"},
-		"additional_consented_products": []string{"identity"},
-		"webhook":                       "https://api.example.com/plaid/webhook",
-		"redirect_uri":                  "https://app.example.com/plaid/oauth",
+		"client_id":                      testClientID,
+		"secret":                         testSecret,
+		"client_name":                    "Flipcash",
+		"language":                       "en",
+		"country_codes":                  []string{"US"},
+		"user":                           map[string]any{"client_user_id": testUserID},
+		"products":                       []string{"auth"},
+		"required_if_supported_products": []string{"identity"},
+		"webhook":                        "https://api.example.com/plaid/webhook",
+		"redirect_uri":                   "https://app.example.com/plaid/oauth",
 		"account_filters": map[string]any{
 			"depository": map[string]any{"account_subtypes": []string{"checking", "savings"}},
 		},
@@ -758,8 +758,17 @@ func TestSandbox_Encoding(t *testing.T) {
 	assert.Equal(t, "public-sandbox-1", token)
 	assert.Equal(t, "/sandbox/public_token/create", r.last(t).path)
 	assert.Equal(t, jsonOf(t, map[string]any{
-		"client_id": testClientID, "secret": testSecret, "institution_id": "ins_109508", "initial_products": []string{"auth"},
+		"client_id": testClientID, "secret": testSecret, "institution_id": "ins_109508", "initial_products": []string{"auth", "identity"},
 	}), r.last(t).body)
+
+	// At a bank without Identity it goes on without, as Link does.
+	before := r.count()
+	r.respond(http.StatusBadRequest, `{"error_type":"ITEM_ERROR","error_code":"PRODUCTS_NOT_SUPPORTED","request_id":"req"}`)
+	_, err = sandbox.CreatePublicToken(ctx, "ins_109510")
+	assert.True(t, plaid.IsCode(err, plaid.CodeProductsNotSupported), "%v", err)
+	assert.Equal(t, 2, r.count()-before)
+	assert.Equal(t, []any{"auth"}, r.last(t).body["initial_products"])
+	r.respond(http.StatusOK, `{"public_token":"public-sandbox-1","request_id":"req"}`)
 
 	user, err := plaid.CustomSandboxUser(
 		plaid.SandboxAccount{Type: plaid.AccountTypeDepository, Subtype: "checking", Currency: "USD", Name: "銀行", OfficialName: "Official", Mask: "1234"},

@@ -65,7 +65,7 @@ func TestFake_LinkFlow(t *testing.T) {
 	require.Len(t, reqs, 1)
 	assert.Equal(t, userID, reqs[0].ClientUserID)
 	assert.Equal(t, []string{"auth"}, reqs[0].Products)
-	assert.Equal(t, []string{"identity"}, reqs[0].AdditionalConsentedProducts)
+	assert.Equal(t, []string{"identity"}, reqs[0].RequiredIfSupportedProducts)
 	assert.Equal(t, []string{"US"}, reqs[0].CountryCodes)
 	assert.Equal(t, "en", reqs[0].Language)
 	assert.Equal(t, []string{"checking", "savings"}, reqs[0].AccountSubtypes)

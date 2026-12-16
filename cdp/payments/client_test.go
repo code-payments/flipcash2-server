@@ -24,13 +24,19 @@ import (
 )
 
 const (
-	testKeyID           = "organizations/test/apiKeys/test"
-	testIdemKey         = "8e03978e-40d5-43e8-bc93-6894a57f9324"
-	testCustomerID      = "customer_0ba20545-0587-44a4-a43e-725937f5f15c"
-	testPaymentMethodID = "paymentMethod_1f6c1d2a-5a0e-4c57-9f0b-2c1f7be1a001"
-	testAccountID       = "account_9c2b7f10-3c1d-4e0b-8a55-0d8f6f1a7b21"
-	testTransferID      = "transfer_4d0a6f3e-77a1-4b1f-9c2e-5b9e3c7d1f42"
-	testIP              = "203.0.113.42"
+	testKeyID            = "organizations/test/apiKeys/test"
+	testIdemKey          = "8e03978e-40d5-43e8-bc93-6894a57f9324"
+	testCustomerID       = "customer_0ba20545-0587-44a4-a43e-725937f5f15c"
+	testPaymentMethodID  = "paymentMethod_1f6c1d2a-5a0e-4c57-9f0b-2c1f7be1a001"
+	testAccountID        = "account_9c2b7f10-3c1d-4e0b-8a55-0d8f6f1a7b21"
+	testDepositAddressID = "depositDestination_5b1d7c2e-8f3a-4d69-b0c4-7e2a9f6d3c18"
+	testTransferID       = "transfer_4d0a6f3e-77a1-4b1f-9c2e-5b9e3c7d1f42"
+	testAccountName      = "Flipcash 7f0c2f4e-6f0b-4a7e-9d54-2b8f1c3e5a60"
+	testIP               = "203.0.113.42"
+
+	// testWallet is the public reference's example of a Solana address.
+	testWallet      = "HpabPRRCFbBKSuJr5PdkVvQc85FyxyTWkFM2obBRSvHT"
+	ethereumAddress = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
 )
 
 var acceptedAt = time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
@@ -96,6 +102,8 @@ func (r *recorder) last(t *testing.T) recorded {
 
 const (
 	minimalPaymentMethod = `{"paymentMethodId":"` + testPaymentMethodID + `","customerId":"` + testCustomerID + `","paymentRail":"ach","active":true,"createdAt":"2026-12-11T18:00:01Z","updatedAt":"2026-12-11T18:00:01Z"}`
+	minimalAccount       = `{"accountId":"` + testAccountID + `","type":"cdp","owner":"` + testCustomerID + `","name":"` + testAccountName + `","createdAt":"2026-12-11T18:00:01Z","updatedAt":"2026-12-11T18:00:01Z"}`
+	minimalAddress       = `{"depositDestinationId":"` + testDepositAddressID + `","accountId":"` + testAccountID + `","type":"crypto","crypto":{"network":"solana","address":"` + testWallet + `"},"status":"active","createdAt":"2026-12-11T18:00:01Z","updatedAt":"2026-12-11T18:00:01Z"}`
 	minimalTransfer      = `{"transferId":"` + testTransferID + `","status":"quoted","source":{},"target":{},"createdAt":"2026-12-11T18:00:01Z","updatedAt":"2026-12-11T18:00:01Z"}`
 )
 
@@ -112,6 +120,26 @@ func paymentMethodInput() *payments.PaymentMethodInput {
 	}
 }
 
+func accountInput() *payments.AccountInput {
+	return &payments.AccountInput{CustomerID: testCustomerID, Name: testAccountName, RequesterIPAddress: testIP}
+}
+
+func depositAddressInput() *payments.DepositAddressInput {
+	return &payments.DepositAddressInput{AccountID: testAccountID, RequesterIPAddress: testIP}
+}
+
+func walletTransferInput() *payments.WalletTransferInput {
+	return &payments.WalletTransferInput{
+		SourceAccountID: testAccountID,
+		SourceAsset:     payments.AssetUSD,
+		WalletAddress:   testWallet,
+		Amount:          "25.50",
+		AmountType:      payments.AmountTypeSource,
+
+		RequesterIPAddress: testIP,
+	}
+}
+
 func withdrawalInput() *payments.WithdrawalInput {
 	return &payments.WithdrawalInput{
 		SourceAccountID: testAccountID,
@@ -124,43 +152,46 @@ func withdrawalInput() *payments.WithdrawalInput {
 	}
 }
 
-func TestCreatePaymentMethod_Body(t *testing.T) {
-	rec := newRecorder(t, always(http.StatusCreated, minimalPaymentMethod))
-	_, err := rec.client(t).CreatePaymentMethod(context.Background(), testIdemKey, paymentMethodInput())
-	require.NoError(t, err)
-	assert.Equal(t,
-		`{"customerId":"`+testCustomerID+`","paymentRail":"ach","linkProvider":"plaid",`+
-			`"plaid":{"type":"processor_token","processorToken":"processor-sandbox-1"},`+
-			`"achAuthorization":{"agreementVersionId":"agreement-7","acceptedAt":"2026-12-11T18:00:00Z","ipAddress":"203.0.113.42","userAgent":"Flipcash/2.0 (iPhone)"}}`,
-		rec.last(t).body)
-}
-
-func TestCreateWithdrawal_Body(t *testing.T) {
+func TestCreateTransfer_Body(t *testing.T) {
+	const (
+		compliance = `"compliance":{"requesterIpAddress":"203.0.113.42"}}`
+		bank       = `"target":{"paymentMethodId":"` + testPaymentMethodID + `","asset":"usd"}`
+		wallet     = `"target":{"address":"` + testWallet + `","network":"solana","asset":"usdc"}`
+	)
+	source := func(asset string) string {
+		return `{"source":{"accountId":"` + testAccountID + `","asset":"` + asset + `"},`
+	}
 	for _, tc := range []struct {
 		name       string
+		toWallet   bool
 		source     payments.Asset
 		amountType payments.AmountType
 		execute    bool
 		want       string
 	}{
-		{
-			name: "usd out of the account", source: payments.AssetUSD, amountType: payments.AmountTypeSource,
-			want: `{"source":{"accountId":"` + testAccountID + `","asset":"usd"},"target":{"paymentMethodId":"` + testPaymentMethodID + `","asset":"usd"},"amount":"25.50","asset":"usd","amountType":"source","execute":false,"compliance":{"requesterIpAddress":"203.0.113.42"}}`,
-		},
-		{
-			name: "usdc out of the account, at once", source: payments.AssetUSDC, amountType: payments.AmountTypeSource, execute: true,
-			want: `{"source":{"accountId":"` + testAccountID + `","asset":"usdc"},"target":{"paymentMethodId":"` + testPaymentMethodID + `","asset":"usd"},"amount":"25.50","asset":"usdc","amountType":"source","execute":true,"compliance":{"requesterIpAddress":"203.0.113.42"}}`,
-		},
-		{
-			name: "usd into the bank, from usdc", source: payments.AssetUSDC, amountType: payments.AmountTypeTarget,
-			want: `{"source":{"accountId":"` + testAccountID + `","asset":"usdc"},"target":{"paymentMethodId":"` + testPaymentMethodID + `","asset":"usd"},"amount":"25.50","asset":"usd","amountType":"target","execute":false,"compliance":{"requesterIpAddress":"203.0.113.42"}}`,
-		},
+		{"usd out of the account", false, payments.AssetUSD, payments.AmountTypeSource, false,
+			source("usd") + bank + `,"amount":"25.50","asset":"usd","amountType":"source","execute":false,` + compliance},
+		{"usdc out of the account, at once", false, payments.AssetUSDC, payments.AmountTypeSource, true,
+			source("usdc") + bank + `,"amount":"25.50","asset":"usdc","amountType":"source","execute":true,` + compliance},
+		{"usd into the bank, from usdc", false, payments.AssetUSDC, payments.AmountTypeTarget, false,
+			source("usdc") + bank + `,"amount":"25.50","asset":"usd","amountType":"target","execute":false,` + compliance},
+		{"usd to a wallet, at once", true, payments.AssetUSD, payments.AmountTypeSource, true,
+			source("usd") + wallet + `,"amount":"25.50","asset":"usd","amountType":"source","execute":true,` + compliance},
+		{"usdc into a wallet, from usd", true, payments.AssetUSD, payments.AmountTypeTarget, false,
+			source("usd") + wallet + `,"amount":"25.50","asset":"usdc","amountType":"target","execute":false,` + compliance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := newRecorder(t, always(http.StatusOK, minimalTransfer))
-			input := withdrawalInput()
-			input.SourceAsset, input.AmountType, input.Execute = tc.source, tc.amountType, tc.execute
-			_, err := rec.client(t).CreateWithdrawal(context.Background(), testIdemKey, input)
+			var err error
+			if tc.toWallet {
+				input := walletTransferInput()
+				input.SourceAsset, input.AmountType, input.Execute = tc.source, tc.amountType, tc.execute
+				_, err = rec.client(t).CreateWalletTransfer(context.Background(), testIdemKey, input)
+			} else {
+				input := withdrawalInput()
+				input.SourceAsset, input.AmountType, input.Execute = tc.source, tc.amountType, tc.execute
+				_, err = rec.client(t).CreateWithdrawal(context.Background(), testIdemKey, input)
+			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, rec.last(t).body)
 		})
@@ -169,7 +200,10 @@ func TestCreateWithdrawal_Body(t *testing.T) {
 
 func TestRequests_HeadersAndSigning(t *testing.T) {
 	ctx := context.Background()
-	const pageToken = "eyJsYXN0X2lkIjogImFiYzEyMyJ9+/=="
+	const (
+		pageToken        = "eyJsYXN0X2lkIjogImFiYzEyMyJ9+/=="
+		bodyOfItsOwnTest = "see TestCreateTransfer_Body"
+	)
 	for _, tc := range []struct {
 		name       string
 		call       func(c *payments.Client) error
@@ -179,8 +213,75 @@ func TestRequests_HeadersAndSigning(t *testing.T) {
 		wantPath   string
 		wantQuery  url.Values
 		wantKey    bool
-		wantBody   bool
+		// wantBody is the body, or bodyOfItsOwnTest.
+		wantBody string
 	}{
+		{
+			name: "create account",
+			call: func(c *payments.Client) error {
+				_, err := c.CreateAccount(ctx, testIdemKey, accountInput())
+				return err
+			},
+			status: http.StatusOK, body: minimalAccount,
+			wantMethod: "POST", wantPath: "/platform/v2/accounts", wantKey: true,
+			wantBody: `{"owner":"` + testCustomerID + `","name":"` + testAccountName + `","compliance":{"requesterIpAddress":"203.0.113.42"}}`,
+		},
+		{
+			name: "get account",
+			call: func(c *payments.Client) error {
+				_, err := c.GetAccount(ctx, testAccountID)
+				return err
+			},
+			status: http.StatusOK, body: minimalAccount,
+			wantMethod: "GET", wantPath: "/platform/v2/accounts/" + testAccountID,
+		},
+		{
+			name: "list accounts",
+			call: func(c *payments.Client) error {
+				_, err := c.ListAccounts(ctx, testCustomerID)
+				return err
+			},
+			status: http.StatusOK, body: `{"accounts":[]}`,
+			wantMethod: "GET", wantPath: "/platform/v2/accounts", wantQuery: url.Values{"owner": {testCustomerID}},
+		},
+		{
+			name: "get balances",
+			call: func(c *payments.Client) error {
+				_, err := c.GetBalances(ctx, testAccountID)
+				return err
+			},
+			status: http.StatusOK, body: `{"balances":[]}`,
+			wantMethod: "GET", wantPath: "/platform/v2/accounts/" + testAccountID + "/balances",
+		},
+		{
+			name: "create deposit address",
+			call: func(c *payments.Client) error {
+				_, err := c.CreateDepositAddress(ctx, testIdemKey, depositAddressInput())
+				return err
+			},
+			status: http.StatusCreated, body: minimalAddress,
+			wantMethod: "POST", wantPath: "/platform/v2/deposit-destinations", wantKey: true,
+			wantBody: `{"accountId":"` + testAccountID + `","type":"crypto","crypto":{"network":"solana"},"compliance":{"requesterIpAddress":"203.0.113.42"}}`,
+		},
+		{
+			name: "get deposit address",
+			call: func(c *payments.Client) error {
+				_, err := c.GetDepositAddress(ctx, testAccountID, testDepositAddressID)
+				return err
+			},
+			status: http.StatusOK, body: minimalAddress,
+			wantMethod: "GET", wantPath: "/platform/v2/deposit-destinations/" + testDepositAddressID,
+		},
+		{
+			name: "list deposit addresses",
+			call: func(c *payments.Client) error {
+				_, err := c.ListDepositAddresses(ctx, testAccountID)
+				return err
+			},
+			status: http.StatusOK, body: `{"depositDestinations":[]}`,
+			wantMethod: "GET", wantPath: "/platform/v2/deposit-destinations",
+			wantQuery: url.Values{"accountId": {testAccountID}, "type": {"crypto"}, "network": {"solana"}},
+		},
 		{
 			name: "create payment method",
 			call: func(c *payments.Client) error {
@@ -188,16 +289,19 @@ func TestRequests_HeadersAndSigning(t *testing.T) {
 				return err
 			},
 			status: http.StatusCreated, body: minimalPaymentMethod,
-			wantMethod: "POST", wantPath: "/platform/v2/payment-methods", wantKey: true, wantBody: true,
+			wantMethod: "POST", wantPath: "/platform/v2/payment-methods", wantKey: true,
+			wantBody: `{"customerId":"` + testCustomerID + `","paymentRail":"ach","linkProvider":"plaid",` +
+				`"plaid":{"type":"processor_token","processorToken":"processor-sandbox-1"},` +
+				`"achAuthorization":{"agreementVersionId":"agreement-7","acceptedAt":"2026-12-11T18:00:00Z","ipAddress":"203.0.113.42","userAgent":"Flipcash/2.0 (iPhone)"}}`,
 		},
 		{
 			name: "get payment method",
 			call: func(c *payments.Client) error {
-				_, err := c.GetPaymentMethod(ctx, testPaymentMethodID)
+				_, err := c.GetPaymentMethod(ctx, testCustomerID, testPaymentMethodID)
 				return err
 			},
 			status: http.StatusOK, body: minimalPaymentMethod,
-			wantMethod: "GET", wantPath: "/platform/v2/payment-methods/" + testPaymentMethodID,
+			wantMethod: "GET", wantPath: "/platform/v2/payment-methods/" + testPaymentMethodID, wantQuery: url.Values{"customerId": {testCustomerID}},
 		},
 		{
 			name: "list payment methods",
@@ -222,16 +326,17 @@ func TestRequests_HeadersAndSigning(t *testing.T) {
 				return err
 			},
 			status: http.StatusOK, body: minimalTransfer,
-			wantMethod: "POST", wantPath: "/platform/v2/transfers", wantKey: true, wantBody: true,
+			wantMethod: "POST", wantPath: "/platform/v2/transfers", wantKey: true, wantBody: bodyOfItsOwnTest,
 		},
 		{
 			name: "execute transfer",
 			call: func(c *payments.Client) error {
-				_, err := c.ExecuteTransfer(ctx, testIdemKey, testTransferID)
+				_, err := c.ExecuteTransfer(ctx, testIdemKey, testTransferID, testIP)
 				return err
 			},
 			status: http.StatusOK, body: minimalTransfer,
 			wantMethod: "POST", wantPath: "/platform/v2/transfers/" + testTransferID + "/execute", wantKey: true,
+			wantBody: `{"compliance":{"requesterIpAddress":"203.0.113.42"}}`,
 		},
 		{
 			name: "get transfer",
@@ -245,23 +350,34 @@ func TestRequests_HeadersAndSigning(t *testing.T) {
 		{
 			name: "list transfers",
 			call: func(c *payments.Client) error {
-				_, err := c.ListTransfers(ctx, payments.TransferFilter{SourceAccountID: testAccountID})
+				_, err := c.ListTransfers(ctx, payments.TransferFilter{AccountID: testAccountID})
 				return err
 			},
 			status: http.StatusOK, body: `{"transfers":[]}`,
-			wantMethod: "GET", wantPath: "/platform/v2/transfers", wantQuery: url.Values{"sourceAccountId": {testAccountID}},
+			wantMethod: "GET", wantPath: "/platform/v2/transfers", wantQuery: url.Values{"accountId": {testAccountID}},
 		},
 		{
 			name: "list transfers with every filter",
 			call: func(c *payments.Client) error {
 				_, err := c.ListTransfers(ctx, payments.TransferFilter{
-					SourceAccountID: testAccountID, Status: payments.TransferStatusProcessing, PageSize: 7, PageToken: pageToken,
+					AccountID: testAccountID, Status: payments.TransferStatusProcessing, PageSize: 7, PageToken: pageToken,
 				})
 				return err
 			},
 			status: http.StatusOK, body: `{"transfers":[]}`,
 			wantMethod: "GET", wantPath: "/platform/v2/transfers",
-			wantQuery: url.Values{"sourceAccountId": {testAccountID}, "status": {"processing"}, "pageSize": {"7"}, "pageToken": {pageToken}},
+			wantQuery: url.Values{"accountId": {testAccountID}, "status": {"processing"}, "pageSize": {"7"}, "pageToken": {pageToken}},
+		},
+		{
+			name: "list transfers updated since",
+			call: func(c *payments.Client) error {
+				since := time.Date(2026, 12, 11, 13, 0, 1, 999_000_000, time.FixedZone("", -5*60*60))
+				_, err := c.ListTransfersUpdatedSince(ctx, since, 100, pageToken)
+				return err
+			},
+			status: http.StatusOK, body: `{"transfers":[]}`,
+			wantMethod: "GET", wantPath: "/platform/v2/transfers",
+			wantQuery: url.Values{"updatedAfter": {"2026-12-11T18:00:01Z"}, "pageSize": {"100"}, "pageToken": {pageToken}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,12 +396,13 @@ func TestRequests_HeadersAndSigning(t *testing.T) {
 			} else {
 				assert.Empty(t, r.header.Get("X-Idempotency-Key"))
 			}
-			if tc.wantBody {
+			if tc.wantBody != bodyOfItsOwnTest {
+				assert.Equal(t, tc.wantBody, r.body)
+			}
+			if tc.wantBody != "" {
 				assert.Equal(t, "application/json", r.header.Get("Content-Type"))
-				assert.NotEmpty(t, r.body)
 			} else {
 				assert.Empty(t, r.header.Get("Content-Type"))
-				assert.Empty(t, r.body)
 			}
 			// The query string is never part of what is signed.
 			assertSigned(t, r, tc.wantMethod+" "+strings.TrimPrefix(rec.URL, "http://")+tc.wantPath)
@@ -353,21 +470,19 @@ func TestDecoding_PaymentMethods(t *testing.T) {
 			},
 		},
 		{
-			// The public reference's example of one of Flipcash's own kind.
-			name: "another rail, of no customer",
+			name: "another rail",
 			body: `{
-			  "paymentMethodId": "paymentMethod_def45678-1234-5678-9abc-def012345678", "paymentRail": "swift", "active": true,
-			  "createdAt": "2024-01-15T10:30:00Z", "updatedAt": "2024-01-15T10:30:00Z",
-			  "swift": {"asset": "eur", "bankName": "Deutsche Bank", "accountLast4": "5678", "ibanLast4": "5678", "bic": "DEUTDEFF"}
+			  "paymentMethodId": "` + testPaymentMethodID + `", "customerId": "` + testCustomerID + `", "paymentRail": "fedwire", "active": true,
+			  "createdAt": "2026-12-11T18:00:01Z", "updatedAt": "2026-12-11T18:00:01Z",
+			  "fedwire": {"asset": "usd", "bankName": "ALLY BANK", "accountLast4": "1234", "routingNumber": "124003116"}
 			}`,
 			want: payments.PaymentMethod{
-				ID: "paymentMethod_def45678-1234-5678-9abc-def012345678", PaymentRail: "swift", Active: true,
-				CreatedAt: time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC), UpdatedAt: time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC),
+				ID: testPaymentMethodID, CustomerID: testCustomerID, PaymentRail: "fedwire", Active: true, CreatedAt: createdAt, UpdatedAt: createdAt,
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := newRecorder(t, always(http.StatusOK, tc.body)).client(t).GetPaymentMethod(context.Background(), testPaymentMethodID)
+			got, err := newRecorder(t, always(http.StatusOK, tc.body)).client(t).GetPaymentMethod(context.Background(), testCustomerID, testPaymentMethodID)
 			require.NoError(t, err)
 			assert.Equal(t, &tc.want, got)
 		})
@@ -464,6 +579,54 @@ func TestDecoding_Transfers(t *testing.T) {
 		{"estimated quote", estimatedQuoteExample, estimatedQuote},
 		{"completed, with its estimate", estimatedCompletedExample, estimatedCompleted},
 		{
+			name: "quote of what the bank is to receive",
+			body: `{
+			  "transferId": "` + testTransferID + `", "status": "quoted",
+			  "source": {"accountId": "` + testAccountID + `", "asset": "usdc"}, "target": {"paymentMethodId": "` + testPaymentMethodID + `", "asset": "usd"},
+			  "targetAmount": "10", "targetAsset": "usd", "createdAt": "2023-10-08T14:30:00Z", "updatedAt": "2023-10-08T14:30:00Z"
+			}`,
+			want: payments.Transfer{
+				ID: testTransferID, Status: payments.TransferStatusQuoted,
+				Source:       payments.TransferParty{AccountID: testAccountID, Asset: payments.AssetUSDC},
+				Target:       payments.TransferParty{PaymentMethodID: testPaymentMethodID, Asset: payments.AssetUSD},
+				TargetAmount: "10", TargetAsset: payments.AssetUSD, CreatedAt: onchainQuoted.CreatedAt, UpdatedAt: onchainQuoted.CreatedAt,
+			},
+		},
+		{
+			name: "returned withdrawal",
+			body: `{
+			  "transferId": "` + testTransferID + `", "status": "completed",
+			  "source": {"paymentMethodId": "` + testPaymentMethodID + `", "asset": "usd"}, "target": {"accountId": "` + testAccountID + `", "asset": "usd"},
+			  "createdAt": "2023-10-08T14:30:00Z", "updatedAt": "2023-10-08T14:30:00Z",
+			  "details": {"achReturnOf": {"transferId": "transfer_af2937b0-9846-4fe7-bfe9-ccc22d935114", "returnCode": "R23", "returnReason": "Credit Entry Refused by Receiver", "addenda": {}}}
+			}`,
+			want: payments.Transfer{
+				ID: testTransferID, Status: payments.TransferStatusCompleted,
+				Source:    payments.TransferParty{PaymentMethodID: testPaymentMethodID, Asset: payments.AssetUSD},
+				Target:    payments.TransferParty{AccountID: testAccountID, Asset: payments.AssetUSD},
+				CreatedAt: onchainQuoted.CreatedAt, UpdatedAt: onchainQuoted.CreatedAt,
+				Details: payments.TransferDetails{AchReturn: &payments.AchReturn{
+					TransferID: onchainQuoted.ID, Code: "R23", Reason: "Credit Entry Refused by Receiver",
+				}},
+			},
+		},
+		{
+			name: "deposit",
+			body: `{
+			  "transferId": "` + testTransferID + `", "status": "completed",
+			  "source": {"address": "` + testWallet + `", "network": "solana", "asset": "usdc"}, "target": {"accountId": "` + testAccountID + `", "asset": "usdc"},
+			  "createdAt": "2023-10-08T14:30:00Z", "updatedAt": "2023-10-08T14:30:00Z",
+			  "details": {"depositDestination": {"id": "` + testDepositAddressID + `"}, "onchainTransactions": [{"network": "solana", "transactionHash": "5h6x"}], "travelRule": {"status": "completed"}}
+			}`,
+			want: payments.Transfer{
+				ID: testTransferID, Status: payments.TransferStatusCompleted,
+				Source:    payments.TransferParty{Asset: payments.AssetUSDC},
+				Target:    payments.TransferParty{AccountID: testAccountID, Asset: payments.AssetUSDC},
+				CreatedAt: onchainQuoted.CreatedAt, UpdatedAt: onchainQuoted.CreatedAt,
+				Details: payments.TransferDetails{OnchainTransactions: []payments.OnchainTransaction{{Network: "solana", Hash: "5h6x"}}},
+			},
+		},
+		{
 			name: "failed withdrawal, with values and fields added later",
 			body: `{
 			  "transferId": "` + testTransferID + `", "status": "failed",
@@ -493,7 +656,7 @@ func TestDecoding_Transfers(t *testing.T) {
 }
 
 // Every kind of source and target the public reference has, and some it does
-// not, decode without error, and only a withdrawal's are kept.
+// not, decode without error, and only Flipcash's customers' own are kept.
 func TestDecoding_TransferPartiesOfEveryKind(t *testing.T) {
 	for party, want := range map[string]payments.TransferParty{
 		`{"accountId":"` + testAccountID + `","asset":"usdc"}`:                                                                               {AccountID: testAccountID, Asset: payments.AssetUSDC},
@@ -519,7 +682,7 @@ func TestDecoding_TransferPartiesOfEveryKind(t *testing.T) {
 func TestListTransfers_Page(t *testing.T) {
 	onchainQuoted, _, estimatedCompleted := exampleTransfers()
 	rec := newRecorder(t, always(http.StatusOK, `{"transfers":[`+onchainQuotedExample+`,`+estimatedCompletedExample+`],"nextPageToken":"more=="}`))
-	page, err := rec.client(t).ListTransfers(context.Background(), payments.TransferFilter{SourceAccountID: testAccountID})
+	page, err := rec.client(t).ListTransfers(context.Background(), payments.TransferFilter{AccountID: testAccountID})
 	require.NoError(t, err)
 	assert.Equal(t, &payments.TransferPage{
 		Transfers:     []payments.Transfer{onchainQuoted, estimatedCompleted},
@@ -528,7 +691,7 @@ func TestListTransfers_Page(t *testing.T) {
 	assert.Len(t, rec.all(), 1, "one call reads one page")
 
 	rec = newRecorder(t, always(http.StatusOK, `{"transfers":[]}`))
-	page, err = rec.client(t).ListTransfers(context.Background(), payments.TransferFilter{SourceAccountID: testAccountID})
+	page, err = rec.client(t).ListTransfers(context.Background(), payments.TransferFilter{AccountID: testAccountID})
 	require.NoError(t, err)
 	assert.Empty(t, page.Transfers)
 	assert.Empty(t, page.NextPageToken)
@@ -639,6 +802,169 @@ func TestListPaymentMethods_NeverPartial(t *testing.T) {
 	}
 }
 
+// Every list reads null as no items, as Coinbase may write an empty one, and
+// refuses a page without the list, which says nothing of what there is.
+func TestLists_NullAndMissing(t *testing.T) {
+	ctx := context.Background()
+	for items, list := range map[string]func(c *payments.Client) (int, error){
+		"accounts": func(c *payments.Client) (int, error) {
+			l, err := c.ListAccounts(ctx, testCustomerID)
+			return len(l), err
+		},
+		"balances": func(c *payments.Client) (int, error) { l, err := c.GetBalances(ctx, testAccountID); return len(l), err },
+		"depositDestinations": func(c *payments.Client) (int, error) {
+			l, err := c.ListDepositAddresses(ctx, testAccountID)
+			return len(l), err
+		},
+		"paymentMethods": func(c *payments.Client) (int, error) {
+			l, err := c.ListPaymentMethods(ctx, testCustomerID)
+			return len(l), err
+		},
+		"transfers": func(c *payments.Client) (int, error) {
+			page, err := c.ListTransfers(ctx, payments.TransferFilter{AccountID: testAccountID})
+			if err != nil {
+				return 0, err
+			}
+			return len(page.Transfers), nil
+		},
+	} {
+		t.Run(items, func(t *testing.T) {
+			n, err := list(newRecorder(t, always(http.StatusOK, `{"`+items+`":null}`)).client(t))
+			require.NoError(t, err)
+			assert.Zero(t, n)
+
+			for _, body := range []string{`{}`, `null`, `[]`, `{"data":[]}`, `{"` + items + `":{}}`, `{"` + items + `":[{}]}`, `{"` + items + `":[null]}`, `{"` + items + `":[],"nextPageToken":7}`} {
+				_, err = list(newRecorder(t, always(http.StatusOK, body)).client(t))
+				assert.ErrorIs(t, err, cdp.ErrMalformedResponse, body)
+			}
+		})
+	}
+}
+
+func TestListAccounts_RefusesAnotherCustomers(t *testing.T) {
+	for _, owner := range []string{otherCustomerID, "entity_af2937b0-9846-4fe7-bfe9-ccc22d935114", ""} {
+		body := `{"accounts":[` + minimalAccount + `,` + strings.ReplaceAll(minimalAccount, testCustomerID, owner) + `]}`
+		accounts, err := newRecorder(t, always(http.StatusOK, body)).client(t).ListAccounts(context.Background(), testCustomerID)
+		require.ErrorIs(t, err, cdp.ErrMalformedResponse)
+		assert.Nil(t, accounts)
+	}
+}
+
+func TestGetBalances(t *testing.T) {
+	balance := func(symbol, amount string) string {
+		return `{"asset":{"symbol":"` + symbol + `","type":"crypto","name":"An asset","decimals":6},"amount":` + amount + `}`
+	}
+	get := func(t *testing.T, balances ...string) ([]payments.Balance, error) {
+		body := `{"balances":[` + strings.Join(balances, ",") + `]}`
+		return newRecorder(t, always(http.StatusOK, body)).client(t).GetBalances(context.Background(), testAccountID)
+	}
+
+	got, err := get(t,
+		balance("USDC", `{"USDC":{"available":"90.5","total":"100"}}`),
+		balance("usd", `{"usd":{"available":"0","total":"0.00"}}`),
+		balance("BTC", `{"usd":{"available":"252705.4","total":"303246.48"},"btc":{"available":"2.5","total":"3.0"},"eur":{"available":"1","total":"1"}}`),
+		balance("eurc", `{"EURC":{"available":"-1.25","total":"0"}}`),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []payments.Balance{
+		{Asset: payments.AssetUSDC, Available: "90.5", Total: "100"},
+		{Asset: payments.AssetUSD, Available: "0", Total: "0.00"},
+		{Asset: "btc", Available: "2.5", Total: "3.0"},
+		{Asset: "eurc", Available: "-1.25", Total: "0"},
+	}, got)
+
+	good := balance("usd", `{"usd":{"available":"1","total":"1"}}`)
+	for name, bad := range map[string]string{
+		"no symbol":                 balance("", `{"":{"available":"1","total":"1"}}`),
+		"no amounts":                balance("usdc", `{}`),
+		"an amount of another only": balance("usdc", `{"usd":{"available":"1","total":"1"}}`),
+		"no available":              balance("usdc", `{"usdc":{"total":"1"}}`),
+		"no total":                  balance("usdc", `{"usdc":{"available":"1"}}`),
+		"not a decimal":             balance("usdc", `{"usdc":{"available":"1e3","total":"1000"}}`),
+		"a number":                  balance("usdc", `{"usdc":{"available":1,"total":1}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := get(t, good, bad)
+			require.ErrorIs(t, err, cdp.ErrMalformedResponse)
+			assert.Nil(t, got)
+		})
+	}
+}
+
+// A wrong deposit address loses a user's money, so one that is not exactly what
+// was asked for is refused, whichever call returns it.
+func TestDepositAddresses_OnlyTheAccountsOwnOnSolana(t *testing.T) {
+	ctx := context.Background()
+	create := func(body string) ([]payments.DepositAddress, error) {
+		address, err := newRecorder(t, always(http.StatusCreated, body)).client(t).CreateDepositAddress(ctx, testIdemKey, depositAddressInput())
+		if err != nil {
+			return nil, err
+		}
+		return []payments.DepositAddress{*address}, nil
+	}
+	get := func(body string) ([]payments.DepositAddress, error) {
+		address, err := newRecorder(t, always(http.StatusOK, body)).client(t).GetDepositAddress(ctx, testAccountID, testDepositAddressID)
+		if err != nil {
+			return nil, err
+		}
+		return []payments.DepositAddress{*address}, nil
+	}
+	list := func(bodies ...string) ([]payments.DepositAddress, error) {
+		body := `{"depositDestinations":[` + strings.Join(bodies, ",") + `]}`
+		return newRecorder(t, always(http.StatusOK, body)).client(t).ListDepositAddresses(ctx, testAccountID)
+	}
+
+	createdAt := time.Date(2026, 12, 11, 18, 0, 1, 0, time.UTC)
+	want := []payments.DepositAddress{{
+		ID: testDepositAddressID, AccountID: testAccountID, Address: testWallet, Status: payments.DepositAddressStatusActive,
+		CreatedAt: createdAt, UpdatedAt: createdAt,
+	}}
+	for name, call := range map[string]func() ([]payments.DepositAddress, error){
+		"create": func() ([]payments.DepositAddress, error) { return create(minimalAddress) },
+		"get":    func() ([]payments.DepositAddress, error) { return get(minimalAddress) },
+		"list":   func() ([]payments.DepositAddress, error) { return list(minimalAddress) },
+	} {
+		got, err := call()
+		require.NoError(t, err, name)
+		assert.Equal(t, want, got, name)
+	}
+
+	for name, change := range map[string][2]string{
+		"no id":                  {testDepositAddressID, ""},
+		"another account's":      {testAccountID, "account_00000000-0000-4000-8000-000000000009"},
+		"another network":        {`"solana"`, `"base"`},
+		"no network":             {`"network":"solana",`, ``},
+		"an ethereum address":    {testWallet, ethereumAddress},
+		"no address":             {testWallet, ""},
+		"not base58":             {testWallet, "0" + testWallet[1:]},
+		"an address cut short":   {testWallet, testWallet[:len(testWallet)-2]},
+		"a transaction, 64 long": {testWallet, testWallet + testWallet},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := strings.Replace(minimalAddress, change[0], change[1], 1)
+			require.NotEqual(t, minimalAddress, bad)
+			_, err := create(bad)
+			assert.ErrorIs(t, err, cdp.ErrMalformedResponse)
+			_, err = get(bad)
+			assert.ErrorIs(t, err, cdp.ErrMalformedResponse)
+			got, err := list(minimalAddress, bad)
+			assert.ErrorIs(t, err, cdp.ErrMalformedResponse)
+			assert.Nil(t, got)
+		})
+	}
+
+	// With a conversion set, it is refused where one address was asked for, and
+	// left out of a list, which would otherwise never be read again.
+	converting := strings.Replace(minimalAddress, `"status"`, `"target":{"accountId":"`+testAccountID+`","asset":"usd"},"status"`, 1)
+	_, err := create(converting)
+	assert.ErrorIs(t, err, cdp.ErrMalformedResponse)
+	_, err = get(converting)
+	assert.ErrorIs(t, err, cdp.ErrMalformedResponse)
+	got, err := list(converting, minimalAddress)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
 func TestErrors_Mapping(t *testing.T) {
 	ctx := context.Background()
 	createMethod := func(c *payments.Client) error {
@@ -650,7 +976,15 @@ func TestErrors_Mapping(t *testing.T) {
 		return err
 	}
 	execute := func(c *payments.Client) error {
-		_, err := c.ExecuteTransfer(ctx, testIdemKey, testTransferID)
+		_, err := c.ExecuteTransfer(ctx, testIdemKey, testTransferID, testIP)
+		return err
+	}
+	createAccount := func(c *payments.Client) error {
+		_, err := c.CreateAccount(ctx, testIdemKey, accountInput())
+		return err
+	}
+	balances := func(c *payments.Client) error {
+		_, err := c.GetBalances(ctx, testAccountID)
 		return err
 	}
 	get := func(c *payments.Client) error {
@@ -665,7 +999,8 @@ func TestErrors_Mapping(t *testing.T) {
 		errorType cdp.ErrorType
 		client    bool
 		retryable bool
-		// created is MayHaveCreatedPaymentMethod, of creates alone.
+		// created is MayHaveCreatedPaymentMethod, which only a create's error
+		// is really asked.
 		created bool
 	}{
 		{"malformed request", createMethod, 400, cdp.ErrorTypeInvalidRequest, true, false, false},
@@ -677,10 +1012,13 @@ func TestErrors_Mapping(t *testing.T) {
 		{"idempotency key reused", createMethod, 422, cdp.ErrorTypeIdempotency, true, false, false},
 		{"service unavailable", createMethod, 503, cdp.ErrorTypeServiceUnavailable, false, true, true},
 		{"rate limited", createMethod, 429, cdp.ErrorTypeRateLimitExceeded, false, true, false},
-		{"first attempt still running", createMethod, 409, "already_exists", true, false, true},
+		{"processor token used already", createMethod, 409, cdp.ErrorTypeAlreadyExists, true, false, true},
 		{"internal", createMethod, 500, "internal_server_error", false, true, true},
 		{"a proxy's page", createMethod, 502, "", false, true, true},
 		{"a success that is not the documented one", createMethod, 202, "", false, false, true},
+		{"account name taken", createAccount, 409, cdp.ErrorTypeAlreadyExists, true, false, true},
+		{"customer may not hold an account", createAccount, 403, payments.ErrorTypeCustomerNotAuthorized, true, false, false},
+		{"account still being set up", balances, 409, payments.ErrorTypeAccountNotReady, true, false, true},
 		{"customer lost a capability", withdraw, 403, payments.ErrorTypeCustomerNotAuthorized, true, false, false},
 		{"not enough money", withdraw, 400, payments.ErrorTypeInsufficientBalance, true, false, false},
 		{"amount too small", withdraw, 400, payments.ErrorTypeTransferAmountInvalid, true, false, false},
@@ -742,16 +1080,27 @@ func TestErrors_MalformedSuccess(t *testing.T) {
 		body string
 		call func(c *payments.Client) error
 	}{
-		"payment method is not json":   {`{"paymentMethodId":`, func(c *payments.Client) error { _, err := c.GetPaymentMethod(ctx, testPaymentMethodID); return err }},
-		"payment method has no id":     {`{"id":"x"}`, func(c *payments.Client) error { _, err := c.GetPaymentMethod(ctx, testPaymentMethodID); return err }},
-		"transfer is of another shape": {`{"transferId":7}`, func(c *payments.Client) error { _, err := c.GetTransfer(ctx, testTransferID); return err }},
-		"transfer has no id":           {`{}`, func(c *payments.Client) error { _, err := c.GetTransfer(ctx, testTransferID); return err }},
-		"transfers have no list": {`{}`, func(c *payments.Client) error {
-			_, err := c.ListTransfers(ctx, payments.TransferFilter{SourceAccountID: testAccountID})
+		"payment method is not json": {`{"paymentMethodId":`, func(c *payments.Client) error {
+			_, err := c.GetPaymentMethod(ctx, testCustomerID, testPaymentMethodID)
 			return err
 		}},
+		"payment method has no id": {`{"id":"x"}`, func(c *payments.Client) error {
+			_, err := c.GetPaymentMethod(ctx, testCustomerID, testPaymentMethodID)
+			return err
+		}},
+		"payment method is another customer's": {strings.ReplaceAll(minimalPaymentMethod, testCustomerID, otherCustomerID), func(c *payments.Client) error {
+			_, err := c.GetPaymentMethod(ctx, testCustomerID, testPaymentMethodID)
+			return err
+		}},
+		"account has no id": {`{}`, func(c *payments.Client) error { _, err := c.GetAccount(ctx, testAccountID); return err }},
+		"created account is another customer's": {strings.ReplaceAll(minimalAccount, testCustomerID, otherCustomerID), func(c *payments.Client) error {
+			_, err := c.CreateAccount(ctx, testIdemKey, accountInput())
+			return err
+		}},
+		"transfer is of another shape": {`{"transferId":7}`, func(c *payments.Client) error { _, err := c.GetTransfer(ctx, testTransferID); return err }},
+		"transfer has no id":           {`{}`, func(c *payments.Client) error { _, err := c.GetTransfer(ctx, testTransferID); return err }},
 		"a listed transfer has no id": {`{"transfers":[{"status":"quoted"}]}`, func(c *payments.Client) error {
-			_, err := c.ListTransfers(ctx, payments.TransferFilter{SourceAccountID: testAccountID})
+			_, err := c.ListTransfers(ctx, payments.TransferFilter{AccountID: testAccountID})
 			return err
 		}},
 	} {
@@ -784,6 +1133,22 @@ func TestErrors_RefusedBeforeSending(t *testing.T) {
 			return err
 		}
 	}
+	account := func(change func(*payments.AccountInput)) func() error {
+		return func() error {
+			input := accountInput()
+			change(input)
+			_, err := client.CreateAccount(ctx, testIdemKey, input)
+			return err
+		}
+	}
+	toWallet := func(address string) func() error {
+		return func() error {
+			input := walletTransferInput()
+			input.WalletAddress = address
+			_, err := client.CreateWalletTransfer(ctx, testIdemKey, input)
+			return err
+		}
+	}
 	amount := func(amount string) func() error {
 		return withdraw(func(in *payments.WithdrawalInput) { in.Amount = amount })
 	}
@@ -813,8 +1178,39 @@ func TestErrors_RefusedBeforeSending(t *testing.T) {
 		"create method, no user agent":     createMethod(func(in *payments.PaymentMethodInput) { in.AchAuthorization.UserAgent = "" }),
 		"create method, user agent binary": createMethod(func(in *payments.PaymentMethodInput) { in.AchAuthorization.UserAgent = "Flipcash\xff" }),
 
-		"get method, path in id":     func() error { _, err := client.GetPaymentMethod(ctx, "paymentMethod_../../v2/transfers"); return err },
-		"get method, a customer":     func() error { _, err := client.GetPaymentMethod(ctx, testCustomerID); return err },
+		"create account, no key":          func() error { _, err := client.CreateAccount(ctx, "", accountInput()); return err },
+		"create account, nil input":       func() error { _, err := client.CreateAccount(ctx, testIdemKey, nil); return err },
+		"create account, no customer":     account(func(in *payments.AccountInput) { in.CustomerID = "" }),
+		"create account, an entity":       account(func(in *payments.AccountInput) { in.CustomerID = "entity_af2937b0-9846-4fe7-bfe9-ccc22d935114" }),
+		"create account, no name":         account(func(in *payments.AccountInput) { in.Name = "" }),
+		"create account, long name":       account(func(in *payments.AccountInput) { in.Name = strings.Repeat("a", 65) }),
+		"create account, name with a _":   account(func(in *payments.AccountInput) { in.Name = "flipcash_1" }),
+		"create account, name with a \\n": account(func(in *payments.AccountInput) { in.Name = "flipcash\n" }),
+		"create account, no ip":           account(func(in *payments.AccountInput) { in.RequesterIPAddress = "" }),
+		"get account, bad id":             func() error { _, err := client.GetAccount(ctx, testAccountID+"/balances"); return err },
+		"list accounts, no customer":      func() error { _, err := client.ListAccounts(ctx, ""); return err },
+		"list accounts, every customer":   func() error { _, err := client.ListAccounts(ctx, "customer"); return err },
+		"balances, bad id":                func() error { _, err := client.GetBalances(ctx, testCustomerID); return err },
+
+		"create address, no key":    func() error { _, err := client.CreateDepositAddress(ctx, "", depositAddressInput()); return err },
+		"create address, nil input": func() error { _, err := client.CreateDepositAddress(ctx, testIdemKey, nil); return err },
+		"create address, bad account": func() error {
+			_, err := client.CreateDepositAddress(ctx, testIdemKey, &payments.DepositAddressInput{AccountID: testCustomerID, RequesterIPAddress: testIP})
+			return err
+		},
+		"create address, no ip": func() error {
+			_, err := client.CreateDepositAddress(ctx, testIdemKey, &payments.DepositAddressInput{AccountID: testAccountID})
+			return err
+		},
+		"get address, no account":    func() error { _, err := client.GetDepositAddress(ctx, "", testDepositAddressID); return err },
+		"get address, an address":    func() error { _, err := client.GetDepositAddress(ctx, testAccountID, testWallet); return err },
+		"list addresses, no account": func() error { _, err := client.ListDepositAddresses(ctx, ""); return err },
+
+		"get method, path in id": func() error {
+			_, err := client.GetPaymentMethod(ctx, testCustomerID, "paymentMethod_../../v2/transfers")
+			return err
+		},
+		"get method, no customer":    func() error { _, err := client.GetPaymentMethod(ctx, "", testPaymentMethodID); return err },
 		"delete method, no id":       func() error { return client.DeletePaymentMethod(ctx, "") },
 		"list methods, no customer":  func() error { _, err := client.ListPaymentMethods(ctx, ""); return err },
 		"list methods, bad customer": func() error { _, err := client.ListPaymentMethods(ctx, testCustomerID+"&x=1"); return err },
@@ -840,15 +1236,30 @@ func TestErrors_RefusedBeforeSending(t *testing.T) {
 		"withdraw, newline":           amount("1.00\n"),
 		"withdraw, other digits":      amount("١٠٠"),
 
-		"execute, no key": func() error { _, err := client.ExecuteTransfer(ctx, "", testTransferID); return err },
+		// The rest of a wallet transfer is checked by what checks a withdrawal.
+		"to a wallet, no key":              func() error { _, err := client.CreateWalletTransfer(ctx, "", walletTransferInput()); return err },
+		"to a wallet, nil input":           func() error { _, err := client.CreateWalletTransfer(ctx, testIdemKey, nil); return err },
+		"to a wallet, no address":          toWallet(""),
+		"to a wallet, an ethereum address": toWallet(ethereumAddress),
+		"to a wallet, not base58":          toWallet("nonsense"),
+		"to a wallet, 31 bytes":            toWallet(strings.Repeat("1", 31)),
+		"to a wallet, whitespace":          toWallet(testWallet + " "),
+
+		"execute, no key": func() error { _, err := client.ExecuteTransfer(ctx, "", testTransferID, testIP); return err },
 		"execute, bad id": func() error {
-			_, err := client.ExecuteTransfer(ctx, testIdemKey, testTransferID+"/execute")
+			_, err := client.ExecuteTransfer(ctx, testIdemKey, testTransferID+"/execute", testIP)
 			return err
 		},
+		"execute, no ip":         func() error { _, err := client.ExecuteTransfer(ctx, testIdemKey, testTransferID, ""); return err },
 		"get transfer, bad id":   func() error { _, err := client.GetTransfer(ctx, "transfer_"); return err },
 		"list transfers, no one": func() error { _, err := client.ListTransfers(ctx, payments.TransferFilter{}); return err },
 		"list transfers, negative page": func() error {
-			_, err := client.ListTransfers(ctx, payments.TransferFilter{SourceAccountID: testAccountID, PageSize: -1})
+			_, err := client.ListTransfers(ctx, payments.TransferFilter{AccountID: testAccountID, PageSize: -1})
+			return err
+		},
+		"list transfers since no time": func() error { _, err := client.ListTransfersUpdatedSince(ctx, time.Time{}, 0, ""); return err },
+		"list transfers since, negative page": func() error {
+			_, err := client.ListTransfersUpdatedSince(ctx, acceptedAt, -1, "")
 			return err
 		},
 	} {
@@ -869,15 +1280,16 @@ func TestErrors_RefusedBeforeSending(t *testing.T) {
 }
 
 // TestNoSecretsInErrors makes CreatePaymentMethod fail every way it can, and
-// CreateWithdrawal the ways that are its own, with what was submitted quoted
+// the other calls the ways that are their own, with what was submitted quoted
 // back at them, and checks that none of it reaches an error.
 func TestNoSecretsInErrors(t *testing.T) {
 	const (
 		token     = "processor-sandbox-SECRET-TOKEN"
 		ip        = "198.51.100.77"
 		userAgent = "SECRET-AGENT/1.0"
+		name      = "SECRET NAME"
 	)
-	echo := fmt.Sprintf(`%s from %s in %s`, token, ip, userAgent)
+	echo := fmt.Sprintf(`%s from %s in %s, %s, %s`, token, ip, userAgent, name, testWallet)
 	input := func() *payments.PaymentMethodInput {
 		in := paymentMethodInput()
 		in.ProcessorToken, in.AchAuthorization.IPAddress, in.AchAuthorization.UserAgent = token, ip, userAgent
@@ -888,6 +1300,24 @@ func TestNoSecretsInErrors(t *testing.T) {
 		return err
 	}
 
+	openAccount := func(r *recorder, name, ip string) error {
+		_, err := r.client(t).CreateAccount(context.Background(), testIdemKey, &payments.AccountInput{CustomerID: testCustomerID, Name: name, RequesterIPAddress: ip})
+		return err
+	}
+	address := func(r *recorder) error {
+		_, err := r.client(t).CreateDepositAddress(context.Background(), testIdemKey, &payments.DepositAddressInput{AccountID: testAccountID, RequesterIPAddress: ip})
+		return err
+	}
+	toWallet := func(r *recorder, wallet string) error {
+		in := walletTransferInput()
+		in.WalletAddress, in.RequesterIPAddress = wallet, ip
+		_, err := r.client(t).CreateWalletTransfer(context.Background(), testIdemKey, in)
+		return err
+	}
+	execute := func(r *recorder, ip string) error {
+		_, err := r.client(t).ExecuteTransfer(context.Background(), testIdemKey, testTransferID, ip)
+		return err
+	}
 	withdraw := func(r *recorder, ip string) error {
 		in := withdrawalInput()
 		in.RequesterIPAddress = ip
@@ -904,6 +1334,7 @@ func TestNoSecretsInErrors(t *testing.T) {
 	badToken := input()
 	badToken.ProcessorToken = token + "\xff"
 	answer := func(status int, body string) *recorder { return newRecorder(t, always(status, body)) }
+	refusal := `{"errorType":"invalid_request","errorMessage":"` + echo + `"}`
 
 	for name, err := range map[string]error{
 		"coinbase quotes it":          create(answer(http.StatusBadRequest, `{"errorType":"invalid_request","errorMessage":"plaid.processorToken: `+echo+`","correlationId":"c"}`), input()),
@@ -915,12 +1346,21 @@ func TestNoSecretsInErrors(t *testing.T) {
 		"it will not encode":          create(answer(http.StatusCreated, minimalPaymentMethod), unencodable),
 		"the ip is refused":           create(answer(http.StatusCreated, minimalPaymentMethod), badIP),
 		"the token is refused":        create(answer(http.StatusCreated, minimalPaymentMethod), badToken),
-		"a withdrawal's ip is quoted": withdraw(answer(http.StatusBadRequest, `{"errorType":"invalid_request","errorMessage":"compliance: `+echo+`"}`), ip),
+		"a withdrawal's ip is quoted": withdraw(answer(http.StatusBadRequest, refusal), ip),
 		"a withdrawal's ip refused":   withdraw(answer(http.StatusOK, minimalTransfer), ip+".SECRET"),
+		"an execute's ip is quoted":   execute(answer(http.StatusBadRequest, refusal), ip),
+		"an execute's ip is refused":  execute(answer(http.StatusOK, minimalTransfer), ip+".SECRET"),
+		"an account's name is quoted": openAccount(answer(http.StatusConflict, refusal), name, ip),
+		"an account is another's":     openAccount(answer(http.StatusOK, `{"accountId":"x","owner":"`+echo+`"}`), name, ip),
+		"an account's name refused":   openAccount(answer(http.StatusOK, minimalAccount), name+"!", ip),
+		"a deposit address is quoted": address(answer(http.StatusBadRequest, refusal)),
+		"a deposit address is wrong":  address(answer(http.StatusCreated, strings.Replace(minimalAddress, testWallet, testWallet+"SECRET", 1))),
+		"a wallet is quoted":          toWallet(answer(http.StatusBadRequest, refusal), testWallet),
+		"a wallet is refused":         toWallet(answer(http.StatusOK, minimalTransfer), testWallet+"SECRET"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Error(t, err)
-			for _, secret := range []string{token, ip, userAgent, "SECRET"} {
+			for _, secret := range []string{token, ip, userAgent, name, testWallet, "SECRET"} {
 				assert.NotContains(t, err.Error(), secret)
 			}
 		})

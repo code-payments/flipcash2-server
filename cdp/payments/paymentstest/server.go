@@ -1,14 +1,15 @@
-// Package paymentstest is an in-process fake of Coinbase's Payment Methods
-// and Transfers APIs for tests: an httptest server speaking the same REST API
-// as Coinbase, so tests drive the real payments.Client against it rather than
-// a mock.
+// Package paymentstest is an in-process fake of Coinbase's Accounts, Deposit
+// Destinations, Payment Methods and Transfers APIs for tests: an httptest
+// server speaking the same REST API as Coinbase, so tests drive the real
+// payments.Client against it rather than a mock.
 //
 // A test sets up what lives outside these APIs (RegisterCustomer,
-// RegisterProcessorToken, RegisterAccount), the code under test creates
-// payment methods and transfers, and the test moves them on as Coinbase, the
-// bank or the clock would: Deactivate, Reactivate, Terminate,
-// CompleteTransfer, FailTransfer, ExpireQuote. Nothing moves on its own. The
-// fake is deterministic: IDs come from counters, time from an injectable
+// RegisterProcessorToken), the code under test creates accounts, deposit
+// addresses, payment methods and transfers, and the test moves them on as a
+// depositor, Coinbase, the bank or the clock would: Deposit, SetBalance,
+// Deactivate, Reactivate, Terminate, CompleteTransfer, FailTransfer,
+// ReturnWithdrawal, ExpireQuote, DeleteCustomer. Nothing moves on its own.
+// The fake is deterministic: IDs come from counters, time from an injectable
 // clock.
 //
 // Every request must carry a valid CDP JWT signed by the fake's own key
@@ -18,57 +19,93 @@
 // sent again under its idempotency key gets the first response again, and the
 // key with a different body is a 422 idempotency_error.
 //
-// What follows Coinbase:
+// What follows Coinbase, its Sandbox where that differs from its API
+// reference:
 //
-//   - Listing payment methods with a customer ID gives that customer's,
-//     inactive ones included; without one it gives Flipcash's own
-//     (OwnPaymentMethodID), which are of another rail and name no customer.
-//   - A deleted payment method is gone from reads, deleting it again is a
-//     404, and its processor token makes no other. A terminated one never
-//     works again either.
-//   - A withdrawal's `asset` must be the asset of the end its amountType
-//     names. With source the bank gets the amount less the fees; with target
-//     it gets the amount and the fees are taken on top.
-//   - A quote expires at its expiresAt. It then fails, and executing it is
-//     transfer_quote_expired. A failed transfer is final.
-//   - Transfers are listed newest first, 20 to a page by default.
+//   - An account, a deposit address, a transfer and the execution of one all
+//     need the user's IP address, and are 400 invalid_request without it.
+//   - An account's name is unique among all accounts: one that is taken is 409
+//     already_exists. An unknown customer is 400, and one without the custody
+//     capabilities (SetCustodyCapabilities) 403 customer_not_authorized.
+//   - An account has no balances until it has held something, and lists every
+//     asset from then on, zeros included, with the symbols in upper case.
+//   - Once its customer is deleted, an account can be read, and no transfer
+//     out of it works.
+//   - Each idempotency key makes another deposit address, and all of them
+//     work. A deposit is a completed transfer from outside.
+//   - Listing accounts, transfers or payment methods without the filter that
+//     makes the list one customer's gives everyone's, or for payment methods
+//     Flipcash's own (OwnPaymentMethodID), which are of another rail and name
+//     no customer. Listing the payment methods of an unknown customer is a
+//     404, and listing their accounts gives none.
+//   - An unknown account is 404 not_found when it is read, and 400
+//     invalid_request when a deposit address or a transfer is made for it.
+//   - A processor token makes one payment method for a customer. While that
+//     exists the token is 409 already_exists, and once it was deleted 503
+//     service_unavailable, every time. Another customer may use it too.
+//   - A refused account, transfer or execute is remembered under its
+//     idempotency key, a 500 too. A refused payment method is not, and the
+//     same request is judged afresh.
+//   - A payment method read with another customer's ID is a 404. A deleted one
+//     is still read by its ID, inactive and with its link status as it was,
+//     and is in no list. Deleting it again succeeds, and deleting one of
+//     Flipcash's own is a 404.
+//   - A transfer's `asset` must be the asset of the end its amountType names.
+//     With source the target gets the amount less the fees; with target it
+//     gets the amount and the fees are taken on top.
+//   - A transfer is priced for certain, except a withdrawal of USDC from an
+//     account that holds fewer US dollars than it comes to. That has an
+//     estimate in place of the final values until it completes. If its amount
+//     is the target's, executing it is 500 internal_server_error every time,
+//     whether at once or later, and it is left a quote.
+//   - No transfer says what its fees are (SetFees gives them).
+//   - The money must be there for a quote too, which reserves none of it. Too
+//     little of it, too many decimal places, and a payment method that is
+//     inactive, deleted, unknown or not the account's customer's are all 400
+//     invalid_request. The types Coinbase documents for some of those are
+//     never answered.
+//   - A quote lasts 24 hours. Executing it checks the balance again, and not
+//     the payment method, which is paid although it is inactive or deleted by
+//     then. Executing it once more, under any key, answers with the same
+//     transfer.
+//   - A returned withdrawal stays completed, and comes back as a transfer of
+//     its own, in US dollars whatever was withdrawn.
+//   - Transfers are listed last created first, 20 to a page by default.
 //
-// The fake's own choices, where Coinbase's answer is not known:
+// The fake's own choices, where Coinbase's answer is not known, or where a
+// test is better served by another:
 //
-//   - A withdrawal to a payment method that is inactive, deleted, unknown or
-//     another customer's is 400 invalid_request, when it is created and again
-//     when it is executed. Other refusals of a transfer are 400 with the
-//     error type Coinbase lists for them.
-//   - A withdrawal without compliance.requesterIpAddress is 400
-//     invalid_request. Coinbase's guide says to include it, and not what
-//     happens without it.
-//   - A processor token makes a second payment method if it is sent again
-//     under a new idempotency key while the first exists, so that code which
-//     does not check for one after a failed create shows up as a duplicate.
-//     An unregistered token is processor_token_rejected.
-//   - A processor token with outcome TokenMalformed is refused with a message
-//     that quotes it, for tests that such a message goes nowhere.
-//   - Payment methods are listed newest first, paged as transfers are.
-//     Listing those of an unknown customer is a 404, and deleting one of
-//     Flipcash's own a 400.
-//   - A quote lasts 15 minutes, and one that expired has failed with
-//     generic_failure.
-//   - A transfer created to execute at once is answered as processing. At
-//     Coinbase it may be quoted, completed or failed by then.
-//   - USDC and US dollars convert one to one, a converted amount is cut to
-//     whole cents, and every transfer has the fees SetFees set, none until
-//     then. The minimum withdrawal is one dollar. Amounts are written without
+//   - A transfer that is executed is answered as processing, and waits for
+//     CompleteTransfer or FailTransfer. The Sandbox completes it at once.
+//     Production will not always, and code must not count on either.
+//   - A wallet address that is not a Solana one is refused. The Sandbox takes
+//     an Ethereum address for Solana, so the client must never send one.
+//   - An account with no owner is refused, where Coinbase would make it
+//     Flipcash's own. So is a deposit address with a conversion, or on a
+//     network other than Solana.
+//   - A refused deposit address is remembered under its idempotency key too.
+//     Keys are scoped to the method and path and remembered for the fake's
+//     lifetime. Injected failures are not recorded under one.
+//   - A quote that expired has failed with generic_failure, and executing it
+//     is transfer_quote_expired. Executing a transfer that failed otherwise is
+//     400 invalid_request. Other refusals of a transfer are 400 with the type
+//     Coinbase lists for them.
+//   - An unregistered processor token is processor_token_rejected, and one
+//     with outcome TokenMalformed is refused with a message that quotes it,
+//     for tests that such a message goes nowhere. Any agreement version is
+//     accepted.
+//   - Payment methods are listed newest first.
+//   - USDC and US dollars convert one to one, a withdrawn amount is cut to
+//     whole cents, and there is no minimum. Amounts are written without
 //     trailing zeros ("50" for "50.00"), so that code which compares them as
 //     text fails.
-//   - The balance is checked when a withdrawal is created, and checked and
-//     taken when it is executed. A failed transfer puts it back.
-//   - Every registered customer may make every transfer:
-//     customer_not_authorized is never answered.
-//   - Idempotency keys are scoped to the method and path and remembered for
-//     the fake's lifetime. Injected failures are not recorded under one.
+//   - The money leaves the balance when a transfer is executed, and a failed
+//     transfer puts it back.
+//   - Every registered customer may make every transfer.
 package paymentstest
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -76,6 +113,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -89,9 +127,7 @@ import (
 )
 
 const (
-	basePath           = "/platform"
-	paymentMethodsPath = basePath + "/v2/payment-methods"
-	transfersPath      = basePath + "/v2/transfers"
+	basePath = "/platform"
 
 	// KeyID is the fake's CDP API key ID.
 	KeyID = "organizations/fake-org/apiKeys/fake-key"
@@ -101,28 +137,29 @@ const (
 	timestampLayout = "2006-01-02T15:04:05.000Z"
 )
 
-// Server is a fake of both APIs. All methods are safe for concurrent use,
+// Server is a fake of these APIs. All methods are safe for concurrent use,
 // including alongside requests in flight.
 type Server struct {
 	httpServer *httptest.Server
 	now        func() time.Time
 
-	mu        sync.Mutex
-	api       *cdptest.API
+	mu  sync.Mutex
+	api *cdptest.API
+	// customers are the ones that exist, and whether each holds the
+	// capabilities an account needs.
 	customers map[string]bool
 	tokens    map[string]ProcessorToken
-	accounts  map[string]*account
-	// methods and transfers are in the order they were created. A deleted
-	// payment method is taken out.
-	methods        []*paymentMethod
-	transfers      []*transfer
-	nextMethod     int
-	nextAccount    int
-	fees           []fee
-	estimateQuotes bool
-	notEnabled     bool
-	failures       []failure
-	requests       int
+	// The resources are in the order they were created. Deleted payment
+	// methods are kept, as Coinbase keeps them.
+	accounts         []*account
+	depositAddresses []*depositAddress
+	methods          []*paymentMethod
+	transfers        []*transfer
+	// fees is nil until SetFees: transfers then say nothing of fees.
+	fees       []fee
+	notEnabled bool
+	failures   []failure
+	requests   int
 }
 
 // failure is one request answered statusCode, before or after it is applied.
@@ -148,7 +185,6 @@ func NewServer(opts ...Option) *Server {
 		api:       cdptest.NewAPI(KeyID, "paymentstest fake cdp api key"),
 		customers: make(map[string]bool),
 		tokens:    make(map[string]ProcessorToken),
-		accounts:  make(map[string]*account),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -261,59 +297,68 @@ func (s *Server) route(r *http.Request, body []byte) response {
 	if r.Method != http.MethodPost && len(body) > 0 {
 		return s.invalidRequest("This request takes no body.")
 	}
+	path, _ := strings.CutPrefix(r.URL.Path, basePath+"/v2/")
+	parts := strings.Split(path, "/")
+	idPattern, ok := idPatterns[parts[0]]
+	if !ok {
+		return response{Status: http.StatusNotFound, Body: []byte("404 page not found\n")}
+	}
+	var id string
+	if len(parts) > 1 {
+		if id = parts[1]; !idPattern.MatchString(id) {
+			return s.invalidRequest("Invalid ID format.")
+		}
+		parts[1] = "{id}"
+	}
+	endpoint := r.Method + " " + strings.Join(parts, "/")
+
 	query := r.URL.Query()
-	list := r.Method == http.MethodGet && (r.URL.Path == paymentMethodsPath || r.URL.Path == transfersPath)
-	if len(query) > 0 && !list {
+	switch endpoint {
+	case "GET accounts":
+		return s.listAccounts(query)
+	case "GET accounts/{id}/balances":
+		return s.listBalances(id, query)
+	case "GET deposit-destinations":
+		return s.listDepositAddresses(query)
+	case "GET payment-methods":
+		return s.listPaymentMethods(query)
+	case "GET payment-methods/{id}":
+		return s.getPaymentMethod(id, query)
+	case "GET transfers":
+		return s.listTransfers(query)
+	}
+	if len(query) > 0 {
 		return s.invalidRequest("This request takes no query parameters.")
 	}
-
-	if id, ok := strings.CutPrefix(r.URL.Path, paymentMethodsPath+"/"); ok {
-		if !paymentMethodIDPattern.MatchString(id) {
-			return s.invalidRequest("Invalid payment method ID format.")
-		}
-		switch r.Method {
-		case http.MethodGet:
-			return s.getPaymentMethod(id)
-		case http.MethodDelete:
-			return s.deletePaymentMethod(id)
-		}
-		return s.methodNotAllowed()
-	}
-	if rest, ok := strings.CutPrefix(r.URL.Path, transfersPath+"/"); ok {
-		id, action, hasAction := strings.Cut(rest, "/")
-		if !transferIDPattern.MatchString(id) {
-			return s.invalidRequest("Invalid transfer ID format.")
-		}
-		switch {
-		case !hasAction && r.Method == http.MethodGet:
-			return s.getTransfer(id)
-		case action == "execute" && r.Method == http.MethodPost:
-			return s.api.Idempotent(r, body, func() response { return s.executeTransfer(id, body) })
-		}
-		return s.methodNotAllowed()
-	}
-
-	switch {
-	case r.URL.Path == paymentMethodsPath && r.Method == http.MethodPost:
-		return s.api.Idempotent(r, body, func() response { return s.createPaymentMethod(body) })
-	case r.URL.Path == paymentMethodsPath && r.Method == http.MethodGet:
-		return s.listPaymentMethods(query)
-	case r.URL.Path == transfersPath && r.Method == http.MethodPost:
+	switch endpoint {
+	case "POST accounts":
+		return s.api.Idempotent(r, body, func() response { return s.createAccount(body) })
+	case "GET accounts/{id}":
+		return s.getAccount(id)
+	case "POST deposit-destinations":
+		return s.api.Idempotent(r, body, func() response { return s.createDepositAddress(body) })
+	case "GET deposit-destinations/{id}":
+		return s.getDepositAddress(id)
+	case "POST payment-methods":
+		return s.api.IdempotentSuccess(r, body, func() response { return s.createPaymentMethod(body) })
+	case "DELETE payment-methods/{id}":
+		return s.deletePaymentMethod(id)
+	case "POST transfers":
 		return s.api.Idempotent(r, body, func() response { return s.createTransfer(body) })
-	case r.URL.Path == transfersPath && r.Method == http.MethodGet:
-		return s.listTransfers(query)
-	case r.URL.Path == paymentMethodsPath || r.URL.Path == transfersPath:
-		return s.methodNotAllowed()
+	case "GET transfers/{id}":
+		return s.getTransfer(id)
+	case "POST transfers/{id}/execute":
+		return s.api.Idempotent(r, body, func() response { return s.executeTransfer(id, body) })
 	}
-	return response{Status: http.StatusNotFound, Body: []byte("404 page not found\n")}
+	return s.api.Error(http.StatusMethodNotAllowed, "invalid_request", "Method not allowed.")
 }
 
 func (s *Server) invalidRequest(message string) response {
 	return s.api.Error(http.StatusBadRequest, "invalid_request", message)
 }
 
-func (s *Server) methodNotAllowed() response {
-	return s.api.Error(http.StatusMethodNotAllowed, "invalid_request", "Method not allowed.")
+func (s *Server) notFound(what string) response {
+	return s.api.Error(http.StatusNotFound, "not_found", what+" not found.")
 }
 
 func jsonResponse(status int, v any) response {
@@ -324,15 +369,51 @@ func jsonResponse(status int, v any) response {
 	return response{Status: status, Body: body}
 }
 
-// Coinbase's ID patterns, the fake's own copies rather than the client's.
-var (
-	paymentMethodIDPattern = regexp.MustCompile(`^paymentMethod_[a-f0-9\-]{36}$`)
-	transferIDPattern      = regexp.MustCompile(`^transfer_[a-f0-9\-]{36}$`)
-	accountIDPattern       = regexp.MustCompile(`^account_[a-f0-9\-]{36}$`)
-)
+// idPatterns are Coinbase's ID patterns by collection, the fake's own copies
+// rather than the client's.
+var idPatterns = map[string]*regexp.Regexp{
+	"accounts":             regexp.MustCompile(`^account_[a-f0-9\-]{36}$`),
+	"deposit-destinations": regexp.MustCompile(`^depositDestination_[a-f0-9\-]{36}$`),
+	"payment-methods":      regexp.MustCompile(`^paymentMethod_[a-f0-9\-]{36}$`),
+	"transfers":            regexp.MustCompile(`^transfer_[a-f0-9\-]{36}$`),
+}
 
 func numberedID(prefix string, n int) string {
 	return fmt.Sprintf("%s_00000000-0000-4000-8000-%012x", prefix, n)
+}
+
+func stamp(at time.Time) string {
+	return at.UTC().Format(timestampLayout)
+}
+
+// The requests as they arrive on the wire are the fake's own types, not the
+// client's, so that a client encoding mistake fails here rather than being
+// mirrored. Pointers tell absent from empty.
+
+func decodeStrict(body []byte, out any) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	return dec.Decode(out) == nil && !dec.More()
+}
+
+func absent(values ...*string) bool {
+	return slices.ContainsFunc(values, func(v *string) bool { return v == nil || *v == "" })
+}
+
+type wireCompliance struct {
+	RequesterIPAddress *string `json:"requesterIpAddress"`
+}
+
+// problem says what is wrong with a request's compliance, empty when nothing
+// is.
+func (c *wireCompliance) problem() string {
+	if c == nil || absent(c.RequesterIPAddress) {
+		return "compliance.requesterIpAddress is required."
+	}
+	if _, err := netip.ParseAddr(*c.RequesterIPAddress); err != nil {
+		return fmt.Sprintf("compliance.requesterIpAddress: %q is not a valid ip address", *c.RequesterIPAddress)
+	}
+	return ""
 }
 
 // parseList reads a list's query, refusing a parameter that is neither paging

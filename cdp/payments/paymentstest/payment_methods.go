@@ -1,13 +1,10 @@
 package paymentstest
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"time"
 
 	"github.com/code-payments/flipcash2-server/cdp/payments"
@@ -48,6 +45,7 @@ type paymentMethod struct {
 	// customerID is empty on Flipcash's own.
 	customerID string
 	active     bool
+	deleted    bool
 	linkStatus payments.LinkStatus
 	account    ProcessorToken
 	createdAt  time.Time
@@ -57,12 +55,25 @@ type paymentMethod struct {
 	authorization  payments.AchAuthorization
 }
 
-// RegisterCustomer makes a customer exist, under an ID from the Customers
-// API (or its fake).
+// RegisterCustomer makes a customer exist, under an ID from the Customers API
+// (or its fake), with the capabilities an account needs.
 func (s *Server) RegisterCustomer(customerID string) {
+	s.SetCustodyCapabilities(customerID, true)
+}
+
+// SetCustodyCapabilities sets whether a customer holds the capabilities an
+// account needs.
+func (s *Server) SetCustodyCapabilities(customerID string, held bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.customers[customerID] = true
+	s.customers[customerID] = held
+}
+
+// DeleteCustomer deletes a customer, whose accounts stay.
+func (s *Server) DeleteCustomer(customerID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.customers, customerID)
 }
 
 // RegisterProcessorToken makes a processor token exist at Plaid.
@@ -113,15 +124,12 @@ func (s *Server) relink(id string, from, to payments.LinkStatus) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := s.findPaymentMethod(id)
-	if m == nil || m.linkStatus != from {
+	if m == nil || m.deleted || m.linkStatus != from {
 		return false
 	}
 	m.linkStatus = to
 	m.active = to == payments.LinkStatusLinked
 	m.updatedAt = s.now()
-	if to == payments.LinkStatusTerminated {
-		delete(s.tokens, m.processorToken)
-	}
 	return true
 }
 
@@ -133,7 +141,7 @@ type Submission struct {
 	AchAuthorization payments.AchAuthorization
 }
 
-// Submission returns what a payment method that exists was created from.
+// Submission returns what a customer's payment method was created from.
 func (s *Server) Submission(paymentMethodID string) (Submission, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -153,10 +161,6 @@ func (s *Server) findPaymentMethod(id string) *paymentMethod {
 	return nil
 }
 
-// The request as it arrives on the wire. These are the fake's own types, not
-// the client's, so that a client encoding mistake fails here rather than
-// being mirrored. Pointers tell absent from empty.
-
 type wireCreatePaymentMethod struct {
 	CustomerID   *string `json:"customerId"`
 	PaymentRail  *string `json:"paymentRail"`
@@ -171,16 +175,6 @@ type wireCreatePaymentMethod struct {
 		IPAddress          *string `json:"ipAddress"`
 		UserAgent          *string `json:"userAgent"`
 	} `json:"achAuthorization"`
-}
-
-func decodeStrict(body []byte, out any) bool {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	return dec.Decode(out) == nil && !dec.More()
-}
-
-func absent(values ...*string) bool {
-	return slices.ContainsFunc(values, func(v *string) bool { return v == nil || *v == "" })
 }
 
 func (s *Server) createPaymentMethod(body []byte) response {
@@ -204,8 +198,17 @@ func (s *Server) createPaymentMethod(body []byte) response {
 	if s.notEnabled {
 		return s.api.Error(http.StatusForbidden, "link_provider_not_enabled_for_entity", "The link provider is not enabled for this entity.")
 	}
-	if !s.customers[*req.CustomerID] {
-		return s.api.Error(http.StatusNotFound, "not_found", "Customer not found.")
+	if _, ok := s.customers[*req.CustomerID]; !ok {
+		return s.notFound("Customer")
+	}
+	for _, m := range s.methods {
+		if m.customerID != *req.CustomerID || m.processorToken != *req.Plaid.ProcessorToken {
+			continue
+		}
+		if m.deleted {
+			return s.api.Failure(http.StatusServiceUnavailable)
+		}
+		return s.api.Error(http.StatusConflict, "already_exists", "A payment method already exists.")
 	}
 
 	token, ok := s.tokens[*req.Plaid.ProcessorToken]
@@ -223,10 +226,10 @@ func (s *Server) createPaymentMethod(body []byte) response {
 		return s.api.Error(http.StatusUnprocessableEntity, "account_verification_failed", "The account could not be verified.")
 	}
 
-	s.nextMethod++
 	now := s.now()
 	m := &paymentMethod{
-		id:             numberedID("paymentMethod", s.nextMethod),
+		// Flipcash's own is the first, numbered 0.
+		id:             numberedID("paymentMethod", len(s.methods)),
 		customerID:     *req.CustomerID,
 		active:         true,
 		linkStatus:     payments.LinkStatusLinked,
@@ -245,28 +248,27 @@ func (s *Server) createPaymentMethod(body []byte) response {
 	return jsonResponse(http.StatusCreated, m.toWire())
 }
 
-func (s *Server) paymentMethodNotFound() response {
-	return s.api.Error(http.StatusNotFound, "not_found", "Payment method not found.")
-}
-
-func (s *Server) getPaymentMethod(id string) response {
+func (s *Server) getPaymentMethod(id string, query url.Values) response {
+	for name := range query {
+		if name != "customerId" {
+			return s.invalidRequest(fmt.Sprintf("unknown query parameter %q", name))
+		}
+	}
 	m := s.findPaymentMethod(id)
-	if m == nil {
-		return s.paymentMethodNotFound()
+	if m == nil || (query.Has("customerId") && query.Get("customerId") != m.customerID) {
+		return s.notFound("Payment method")
 	}
 	return jsonResponse(http.StatusOK, m.toWire())
 }
 
 func (s *Server) deletePaymentMethod(id string) response {
 	m := s.findPaymentMethod(id)
-	if m == nil {
-		return s.paymentMethodNotFound()
+	if m == nil || m.customerID == "" {
+		return s.notFound("Payment method")
 	}
-	if m.customerID == "" {
-		return s.invalidRequest("Only a customer's payment method can be deleted.")
+	if !m.deleted {
+		m.deleted, m.active, m.updatedAt = true, false, s.now()
 	}
-	s.methods = slices.DeleteFunc(s.methods, func(other *paymentMethod) bool { return other == m })
-	delete(s.tokens, m.processorToken)
 	return response{Status: http.StatusNoContent}
 }
 
@@ -276,12 +278,12 @@ func (s *Server) listPaymentMethods(query url.Values) response {
 		return s.invalidRequest(problem)
 	}
 	customerID := query.Get("customerId")
-	if customerID != "" && !s.customers[customerID] {
-		return s.api.Error(http.StatusNotFound, "not_found", "Customer not found.")
+	if _, ok := s.customers[customerID]; !ok && customerID != "" {
+		return s.notFound("Customer")
 	}
 	var theirs []*paymentMethod
 	for _, m := range s.methods {
-		if m.customerID == customerID {
+		if m.customerID == customerID && !m.deleted {
 			theirs = append(theirs, m)
 		}
 	}
@@ -315,8 +317,8 @@ func (m *paymentMethod) toWire() wirePaymentMethod {
 		PaymentMethodID: m.id,
 		CustomerID:      m.customerID,
 		Active:          m.active,
-		CreatedAt:       m.createdAt.UTC().Format(timestampLayout),
-		UpdatedAt:       m.updatedAt.UTC().Format(timestampLayout),
+		CreatedAt:       stamp(m.createdAt),
+		UpdatedAt:       stamp(m.updatedAt),
 	}
 	if m.customerID == "" {
 		w.PaymentRail = "fedwire"

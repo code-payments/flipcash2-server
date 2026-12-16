@@ -2,8 +2,8 @@
 // shares: the bearer JWT that authenticates one REST request, the API key
 // that signs it, and the REST client (Client) and errors (Error) that the
 // typed clients are built on. customers/ is the Customers API (KYC), and
-// payments/ the payment methods and transfers that pay a user out to their
-// bank.
+// payments/ the accounts, payment methods and transfers that pay a user out to
+// their bank.
 //
 // CDP authenticates each request with a short-lived JWT signed by the
 // caller's Ed25519 API key, bound to that one request by its `uri` claim

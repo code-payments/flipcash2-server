@@ -110,6 +110,17 @@ func (a *API) Failure(statusCode int) Response {
 // stands in front of the response handle produced, which is recorded and
 // which a retry gets.
 func (a *API) Idempotent(r *http.Request, body []byte, handle func() Response) Response {
+	return a.idempotent(r, body, handle, true)
+}
+
+// IdempotentSuccess is Idempotent for a request whose refusals Coinbase does
+// not remember: only a 2xx is recorded, and a request refused is judged
+// afresh when it is sent again.
+func (a *API) IdempotentSuccess(r *http.Request, body []byte, handle func() Response) Response {
+	return a.idempotent(r, body, handle, false)
+}
+
+func (a *API) idempotent(r *http.Request, body []byte, handle func() Response, recordRefusals bool) Response {
 	key := r.Header.Get("X-Idempotency-Key")
 	if key == "" {
 		return handle()
@@ -130,7 +141,9 @@ func (a *API) Idempotent(r *http.Request, body []byte, handle func() Response) R
 		return prior.response
 	}
 	resp := handle()
-	a.idempotency[scope] = recordedResponse{bodyHash: hash, response: resp}
+	if recordRefusals || resp.Status < 300 {
+		a.idempotency[scope] = recordedResponse{bodyHash: hash, response: resp}
+	}
 	return resp
 }
 

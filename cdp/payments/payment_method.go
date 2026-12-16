@@ -2,9 +2,7 @@ package payments
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -12,17 +10,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/code-payments/flipcash2-server/cdp"
-	"github.com/code-payments/flipcash2-server/cdp/customers"
 )
 
-const (
-	paymentMethodsPath = "/v2/payment-methods"
-
-	// maxPaymentMethodPages bounds how many pages ListPaymentMethods follows.
-	// A page is 20 payment methods unless Coinbase changes it, and a user has
-	// a handful.
-	maxPaymentMethodPages = 50
-)
+const paymentMethodsPath = "/v2/payment-methods"
 
 // paymentMethodIDPattern is Coinbase's PaymentMethodId. Checking it keeps a
 // caller's value from ever changing the request's path.
@@ -33,8 +23,7 @@ var paymentMethodIDPattern = regexp.MustCompile(`^paymentMethod_[a-f0-9\-]{36}$`
 type PaymentRail string
 
 const (
-	// PaymentRailAch is the one rail this client creates. Flipcash's own
-	// payment methods use others, such as Fedwire.
+	// PaymentRailAch is the one rail this client creates.
 	PaymentRailAch PaymentRail = "ach"
 )
 
@@ -47,7 +36,8 @@ const (
 
 // LinkStatus is where Coinbase's connection to a bank account stands. A read
 // keeps any status Coinbase returns; PaymentMethod.Active, not this, says
-// whether the payment method can be paid.
+// whether the payment method can be paid: one that was deleted keeps the
+// status it had, "linked" as a rule.
 type LinkStatus string
 
 const (
@@ -73,13 +63,11 @@ const (
 // PaymentMethod is a bank account Coinbase can pay.
 type PaymentMethod struct {
 	ID string `json:"paymentMethodId"`
-	// CustomerID is the customer whose bank account it is. It is empty on
-	// Flipcash's own payment methods, which GetPaymentMethod also finds, so a
-	// caller given an ID checks it.
+	// CustomerID is the customer whose bank account it is.
 	CustomerID  string      `json:"customerId"`
 	PaymentRail PaymentRail `json:"paymentRail"`
 	// Active reports whether it can be paid. Coinbase refuses a withdrawal to
-	// one that is not.
+	// one that is not, and one that was deleted is not.
 	Active    bool      `json:"active"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -141,13 +129,22 @@ type plaidLink struct {
 // payment method that passed, or it refuses with why and creates nothing (see
 // errors.go). A customer Coinbase does not know is cdp.IsNotFound.
 //
+// A processor token makes one payment method for a customer, for good. While
+// that exists, the token sent again under a new key is
+// cdp.ErrorTypeAlreadyExists.
+//
 // idempotencyKey is required, a UUID v4: the same request sent again under
-// the same key gets the first one's answer, which is how to retry a call
-// whose response was lost. cdp.IsRetryable alone is not the rule for this
-// call, though. A failed one may have created the payment method, a 503
-// (cdp.ErrorTypeServiceUnavailable) as much as a lost response, and after a
-// 503 the caller must read the customer's payment methods before it creates
-// one again. MayHaveCreatedPaymentMethod says which errors call for that.
+// the same key gets the payment method the first one made, which is how to
+// retry a call whose response was lost. A refusal is not kept under the key,
+// and the same request is judged afresh.
+//
+// cdp.IsRetryable alone is not the rule for this call, though. A failed one
+// may have created the payment method, a 503
+// (cdp.ErrorTypeServiceUnavailable) as much as a lost response, so after one
+// the caller reads the customer's payment methods before it creates again.
+// MayHaveCreatedPaymentMethod says which errors call for that. Nor does every
+// 503 pass: the token of a payment method that was deleted gets one every
+// time, and needs a new token in its place.
 func (c *Client) CreatePaymentMethod(ctx context.Context, idempotencyKey string, input *PaymentMethodInput) (*PaymentMethod, error) {
 	return trace(ctx, "CreatePaymentMethod", func() (*PaymentMethod, error) {
 		if err := c.rest.ValidateIdempotencyKey(idempotencyKey); err != nil {
@@ -156,7 +153,7 @@ func (c *Client) CreatePaymentMethod(ctx context.Context, idempotencyKey string,
 		if err := c.validatePaymentMethodInput(input); err != nil {
 			return nil, err
 		}
-		return c.paymentMethod(ctx, cdp.Request{
+		return c.paymentMethod(ctx, input.CustomerID, cdp.Request{
 			Method:         http.MethodPost,
 			Path:           paymentMethodsPath,
 			IdempotencyKey: idempotencyKey,
@@ -172,37 +169,56 @@ func (c *Client) CreatePaymentMethod(ctx context.Context, idempotencyKey string,
 	})
 }
 
-// GetPaymentMethod reads a payment method. One that was deleted is
-// cdp.IsNotFound.
-func (c *Client) GetPaymentMethod(ctx context.Context, id string) (*PaymentMethod, error) {
+// GetPaymentMethod reads a customer's payment method. Another customer's, or
+// Flipcash's own, is cdp.IsNotFound: without the customer ID Coinbase would
+// return it.
+//
+// One that was deleted is still found by its ID, with Active false, though it
+// is in no list.
+func (c *Client) GetPaymentMethod(ctx context.Context, customerID, id string) (*PaymentMethod, error) {
 	return trace(ctx, "GetPaymentMethod", func() (*PaymentMethod, error) {
+		if err := c.validateCustomerID(customerID); err != nil {
+			return nil, err
+		}
 		if err := c.validatePaymentMethodID(id); err != nil {
 			return nil, err
 		}
-		return c.paymentMethod(ctx, cdp.Request{
+		return c.paymentMethod(ctx, customerID, cdp.Request{
 			Method:     http.MethodGet,
 			Path:       paymentMethodsPath + "/" + id,
+			Query:      url.Values{"customerId": {customerID}},
 			WantStatus: http.StatusOK,
 		})
 	})
 }
 
-func (c *Client) paymentMethod(ctx context.Context, r cdp.Request) (*PaymentMethod, error) {
+func (c *Client) paymentMethod(ctx context.Context, customerID string, r cdp.Request) (*PaymentMethod, error) {
 	r.Want = "a payment method"
 	var method PaymentMethod
 	if err := c.rest.Do(ctx, r, &method); err != nil {
 		return nil, err
 	}
-	if method.ID == "" {
-		return nil, c.rest.MalformedResponse("payment method has no id")
+	if err := c.checkPaymentMethod(customerID, method); err != nil {
+		return nil, err
 	}
 	return &method, nil
+}
+
+// checkPaymentMethod refuses a payment method of anyone but the customer.
+func (c *Client) checkPaymentMethod(customerID string, method PaymentMethod) error {
+	if method.ID == "" {
+		return c.rest.MalformedResponse("payment method has no id")
+	}
+	if method.CustomerID != customerID {
+		return c.rest.MalformedResponse("payment method is not the customer's")
+	}
+	return nil
 }
 
 // ListPaymentMethods reads all of a customer's payment methods, inactive ones
 // included and deleted ones not. It returns every one or an error, never part
 // of the list, since a caller reads it to learn that a payment method is not
-// there.
+// there. A customer Coinbase does not know is cdp.IsNotFound.
 //
 // The customer ID is required because the same request without one answers
 // with Flipcash's own payment methods. Those must never be taken for a
@@ -210,57 +226,35 @@ func (c *Client) paymentMethod(ctx context.Context, r cdp.Request) (*PaymentMeth
 // refused whole (cdp.ErrMalformedResponse).
 func (c *Client) ListPaymentMethods(ctx context.Context, customerID string) ([]PaymentMethod, error) {
 	return trace(ctx, "ListPaymentMethods", func() ([]PaymentMethod, error) {
-		if !customers.IsCustomerID(customerID) {
-			return nil, c.rest.InvalidArgument("malformed customer id")
+		if err := c.validateCustomerID(customerID); err != nil {
+			return nil, err
 		}
-
-		var methods []PaymentMethod
-		query := url.Values{"customerId": {customerID}}
-		seen := make(map[string]bool)
-		for range maxPaymentMethodPages {
-			// A pointer tells a page with no list from one whose list is empty.
-			var page struct {
-				PaymentMethods *[]PaymentMethod `json:"paymentMethods"`
-				NextPageToken  string           `json:"nextPageToken"`
-			}
-			if err := c.rest.Do(ctx, cdp.Request{
-				Method:     http.MethodGet,
-				Path:       paymentMethodsPath,
-				Query:      query,
-				WantStatus: http.StatusOK,
-				Want:       "a page of payment methods",
-			}, &page); err != nil {
+		methods, err := readAll[PaymentMethod](ctx, c, listRequest{
+			path:  paymentMethodsPath,
+			query: url.Values{"customerId": {customerID}},
+			items: "paymentMethods",
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, method := range methods {
+			if err := c.checkPaymentMethod(customerID, method); err != nil {
 				return nil, err
 			}
-			if page.PaymentMethods == nil {
-				return nil, c.rest.MalformedResponse("page has no list of payment methods")
-			}
-			for _, method := range *page.PaymentMethods {
-				if method.ID == "" {
-					return nil, c.rest.MalformedResponse("payment method has no id")
-				}
-				if method.CustomerID != customerID {
-					return nil, c.rest.MalformedResponse("payment method is not the customer's")
-				}
-				methods = append(methods, method)
-			}
-
-			if page.NextPageToken == "" {
-				return methods, nil
-			}
-			if seen[page.NextPageToken] {
-				return nil, c.rest.MalformedResponse("payment methods page token repeats")
-			}
-			seen[page.NextPageToken] = true
-			query.Set("pageToken", page.NextPageToken)
 		}
-		return nil, c.rest.MalformedResponse(fmt.Sprintf("payment methods do not end after %d pages", maxPaymentMethodPages))
+		return methods, nil
 	})
 }
 
 // DeletePaymentMethod deletes a customer's payment method, for good: the same
-// bank account can be added again only with a new processor token. One already
-// deleted is cdp.IsNotFound, which a caller retrying a delete treats as done.
+// bank account can be added again only with a new processor token. Deleting
+// one already deleted succeeds, so a delete is retried freely. An ID Coinbase
+// does not know, or of one of Flipcash's own, is cdp.IsNotFound.
+//
+// It does not stop a withdrawal quoted before: see CreateWithdrawal.
+//
+// It deletes any customer's, so a caller given an ID checks whose it is first
+// (GetPaymentMethod).
 func (c *Client) DeletePaymentMethod(ctx context.Context, id string) error {
 	_, err := trace(ctx, "DeletePaymentMethod", func() (struct{}, error) {
 		if err := c.validatePaymentMethodID(id); err != nil {
@@ -286,8 +280,8 @@ func (c *Client) validatePaymentMethodInput(input *PaymentMethodInput) error {
 	if input == nil {
 		return c.rest.InvalidArgument("nil payment method input")
 	}
-	if !customers.IsCustomerID(input.CustomerID) {
-		return c.rest.InvalidArgument("malformed customer id")
+	if err := c.validateCustomerID(input.CustomerID); err != nil {
+		return err
 	}
 	authorization := input.AchAuthorization
 	for _, text := range []struct{ name, value string }{
@@ -308,13 +302,4 @@ func (c *Client) validatePaymentMethodInput(input *PaymentMethodInput) error {
 		return c.rest.InvalidArgument("no ach authorization time")
 	}
 	return c.validateIPAddress("ach authorization", authorization.IPAddress)
-}
-
-// validateIPAddress checks a user's IP address, whose names in the error.
-func (c *Client) validateIPAddress(whose, address string) error {
-	// The parser's message quotes the address; leave it out.
-	if ip, err := netip.ParseAddr(address); err != nil || ip.Zone() != "" {
-		return c.rest.InvalidArgument("malformed " + whose + " ip address")
-	}
-	return nil
 }

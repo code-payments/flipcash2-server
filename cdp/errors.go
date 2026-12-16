@@ -19,6 +19,10 @@ const (
 	ErrorTypeInvalidRequest ErrorType = "invalid_request"
 	// ErrorTypeNotFound: no such resource (or it was deleted).
 	ErrorTypeNotFound ErrorType = "not_found"
+	// ErrorTypeAlreadyExists: what the request would create is there already,
+	// or something else has what must be its alone (an account's name). The
+	// caller reads what is there.
+	ErrorTypeAlreadyExists ErrorType = "already_exists"
 	// ErrorTypeRateLimitExceeded: slow down and retry.
 	ErrorTypeRateLimitExceeded ErrorType = "rate_limit_exceeded"
 	// ErrorTypeIdempotency: the idempotency key was used before with a
@@ -27,7 +31,8 @@ const (
 	// ErrorTypeUnauthorized: the bearer JWT was refused.
 	ErrorTypeUnauthorized ErrorType = "unauthorized"
 	// ErrorTypeServiceUnavailable: Coinbase, or something it depends on, is
-	// down for now.
+	// down. Usually that passes, but Coinbase also answers it for some
+	// requests every time, so retries need an end.
 	ErrorTypeServiceUnavailable ErrorType = "service_unavailable"
 )
 

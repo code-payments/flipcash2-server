@@ -32,9 +32,9 @@
 // came from, whose Details.AchReturn names the withdrawal. The money comes
 // back as US dollars, for a withdrawal of USDC too.
 //
-// So a return is found by listing (or from a webhook of Coinbase's, which
-// this package does not read): ListTransfers for one account, and
-// ListTransfersUpdatedSince for every account at once.
+// So a return is found by listing, ListTransfers for one account and
+// ListTransfersUpdatedSince for every account at once, or is told of by a
+// webhook (ParseWebhook), which is sooner and can be missed.
 //
 // # Secrets
 //

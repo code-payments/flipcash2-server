@@ -3,7 +3,7 @@
 // that signs it, and the REST client (Client) and errors (Error) that the
 // typed clients are built on. customers/ is the Customers API (KYC), and
 // payments/ the accounts, payment methods and transfers that pay a user out to
-// their bank.
+// their bank. WebhookVerifier checks the webhooks of all of them.
 //
 // CDP authenticates each request with a short-lived JWT signed by the
 // caller's Ed25519 API key, bound to that one request by its `uri` claim

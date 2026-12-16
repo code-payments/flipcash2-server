@@ -41,7 +41,7 @@ func TestEdgeAcquisitionBudget(t *testing.T) {
 		first, err := poolRequest(t.Context(), p, "/hold")
 		require.NoError(t, err)
 		defer first.Body.Close()
-		p.dial = func(ctx context.Context) (*http.ClientConn, error) { <-ctx.Done(); return nil, ctx.Err() }
+		p.dial = func(ctx context.Context) (*endpointConn, error) { <-ctx.Done(); return nil, ctx.Err() }
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		result := make(chan error, 1)

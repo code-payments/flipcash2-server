@@ -3,7 +3,6 @@ package edge
 import (
 	"context"
 	"errors"
-	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,7 +12,7 @@ import (
 
 func TestEdgeDialRecovery(t *testing.T) {
 	var attempts atomic.Int32
-	p := newPool(testLog(), 128, func(context.Context) (*http.ClientConn, error) { attempts.Add(1); return nil, errors.New("refused") })
+	p := newPool(testLog(), 128, func(context.Context) (*endpointConn, error) { attempts.Add(1); return nil, errors.New("refused") })
 	defer p.Close()
 	for range 20 {
 		_, err := poolRequest(t.Context(), p, "/quick")
@@ -39,7 +38,7 @@ func TestEdgeDialRecovery(t *testing.T) {
 	}
 	t.Run("concurrent failures share a cooldown", func(t *testing.T) {
 		fail := make(chan struct{})
-		p := newPool(testLog(), 128, func(ctx context.Context) (*http.ClientConn, error) {
+		p := newPool(testLog(), 128, func(ctx context.Context) (*endpointConn, error) {
 			select {
 			case <-fail:
 				return nil, errors.New("refused")
@@ -75,7 +74,7 @@ func TestEdgeDialRecovery(t *testing.T) {
 		dial := p.dial
 		gate := make(chan struct{})
 		var attempts atomic.Int32
-		p.dial = func(ctx context.Context) (*http.ClientConn, error) {
+		p.dial = func(ctx context.Context) (*endpointConn, error) {
 			if attempts.Add(1) == 1 {
 				return nil, errors.New("refused")
 			}
@@ -115,7 +114,7 @@ func TestEdgeDialRecovery(t *testing.T) {
 		p := newTestPool(t, backend.Addr().String(), 1)
 		first, err := poolRequest(t.Context(), p, "/hold")
 		require.NoError(t, err)
-		p.dial = func(context.Context) (*http.ClientConn, error) { return nil, errors.New("refused") }
+		p.dial = func(context.Context) (*endpointConn, error) { return nil, errors.New("refused") }
 		_, err = poolRequest(t.Context(), p, "/quick")
 		require.Error(t, err)
 		first.Body.Close()
@@ -147,7 +146,7 @@ func TestEdgeDialRecovery(t *testing.T) {
 		next.Body.Close()
 	})
 	t.Run("shutdown during probe", func(t *testing.T) {
-		p := newPool(testLog(), 1, func(ctx context.Context) (*http.ClientConn, error) { <-ctx.Done(); return nil, ctx.Err() })
+		p := newPool(testLog(), 1, func(ctx context.Context) (*endpointConn, error) { <-ctx.Done(); return nil, ctx.Err() })
 		defer p.Close()
 		p.backoff = time.Second
 		result := make(chan error, 1)

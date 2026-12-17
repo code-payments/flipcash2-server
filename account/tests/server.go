@@ -112,6 +112,33 @@ func testServer(t *testing.T, store account.Store) {
 			require.Equal(t, accountpb.GetUserFlagsResponse_OK, resp.Result)
 			require.True(t, resp.UserFlags.IsRegisteredAccount)
 			require.False(t, resp.UserFlags.IsStaff)
+			require.Empty(t, resp.UserFlags.SupportedOffRampProviders)
+			require.Equal(t, accountpb.UserFlags_UNKNOWN_OFF_RAMP_PROVIDER, resp.UserFlags.PreferredOffRampProvider)
+		})
+
+		t.Run("Staff are offered the Coinbase off ramp", func(t *testing.T) {
+			staffServer := account.NewServer(
+				log,
+				staffStore{store},
+				auth.NewKeyPairAuthenticator(log),
+			)
+			staffCC := testutil.RunGRPCServer(t, log, testutil.WithService(func(s *grpc.Server) {
+				accountpb.RegisterAccountServer(s, staffServer)
+			}))
+			staffClient := accountpb.NewAccountClient(staffCC)
+
+			for _, platform := range []commonpb.Platform{commonpb.Platform_APPLE, commonpb.Platform_GOOGLE} {
+				req := newRequest()
+				req.Platform = platform
+				require.NoError(t, keys[0].Auth(req, &req.Auth))
+
+				resp, err := staffClient.GetUserFlags(ctx, req)
+				require.NoError(t, err)
+				require.Equal(t, accountpb.GetUserFlagsResponse_OK, resp.Result)
+				require.True(t, resp.UserFlags.IsStaff)
+				require.Equal(t, []accountpb.UserFlags_OffRampProvider{accountpb.UserFlags_COINBASE}, resp.UserFlags.SupportedOffRampProviders)
+				require.Equal(t, accountpb.UserFlags_COINBASE, resp.UserFlags.PreferredOffRampProvider)
+			}
 		})
 
 		t.Run("User's public key without its signature", func(t *testing.T) {
@@ -159,4 +186,25 @@ func testServer(t *testing.T, store account.Store) {
 			require.Nil(t, resp.UserFlags)
 		})
 	})
+
+	t.Run("GetUnauthenticatedUserFlags", func(t *testing.T) {
+		resp, err := client.GetUnauthenticatedUserFlags(ctx, &accountpb.GetUnauthenticatedUserFlagsRequest{
+			Platform:    commonpb.Platform_APPLE,
+			CountryCode: &commonpb.CountryCode{Value: "us"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, accountpb.GetUnauthenticatedUserFlagsResponse_OK, resp.Result)
+		require.False(t, resp.UserFlags.IsStaff)
+		require.Empty(t, resp.UserFlags.SupportedOffRampProviders)
+		require.Equal(t, accountpb.UserFlags_UNKNOWN_OFF_RAMP_PROVIDER, resp.UserFlags.PreferredOffRampProvider)
+	})
+}
+
+// staffStore reports every user as staff, which a store cannot be told to.
+type staffStore struct {
+	account.Store
+}
+
+func (staffStore) IsStaff(context.Context, *commonpb.UserId) (bool, error) {
+	return true, nil
 }

@@ -99,6 +99,12 @@ var (
 		accountpb.UserFlags_MANUAL_DEPOSIT,
 	}
 
+	// staffOffRampProviders are offered to staff only, on any platform, while
+	// payouts are being built. Nobody else is offered an off ramp.
+	staffOffRampProviders = []accountpb.UserFlags_OffRampProvider{
+		accountpb.UserFlags_COINBASE,
+	}
+
 	minVersionForPhoneNumberSendByPlatform = map[commonpb.Platform]*ocp_client.Version{
 		commonpb.Platform_APPLE: {Major: 1, Minor: 13, Patch: 0},
 	}
@@ -278,6 +284,15 @@ func (s *Server) GetUserFlags(ctx context.Context, req *accountpb.GetUserFlagsRe
 		preferredOnRampProviderForUser = accountpb.UserFlags_COINBASE_VIRTUAL
 	}
 
+	var preferredOffRampProviderForUser accountpb.UserFlags_OffRampProvider
+	var supportedOffRampProvidersForUser []accountpb.UserFlags_OffRampProvider
+	if isStaff {
+		supportedOffRampProvidersForUser = staffOffRampProviders
+	}
+	if slices.Contains(supportedOffRampProvidersForUser, accountpb.UserFlags_COINBASE) {
+		preferredOffRampProviderForUser = accountpb.UserFlags_COINBASE
+	}
+
 	var minBuildNumber int
 	switch req.Platform {
 	case commonpb.Platform_APPLE:
@@ -300,6 +315,8 @@ func (s *Server) GetUserFlags(ctx context.Context, req *accountpb.GetUserFlagsRe
 			RequiresIapForRegistration:       requireIapOnAccountCreation,
 			SupportedOnRampProviders:         supportedOnRampProvidersForUser,
 			PreferredOnRampProvider:          preferredOnRampProviderForUser,
+			SupportedOffRampProviders:        supportedOffRampProvidersForUser,
+			PreferredOffRampProvider:         preferredOffRampProviderForUser,
 			MinBuildNumber:                   uint32(minBuildNumber),
 			BillExchangeDataTimeout:          durationpb.New(defaultBillExchangeDataTimeout),
 			NewCurrencyPurchaseAmount:        DefaultNewCurrencyPurchaseAmount,

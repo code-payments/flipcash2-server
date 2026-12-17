@@ -103,12 +103,14 @@ func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store
 
 		{"ListFreshness", testSandbox_ListFreshness},
 		{"GetLink", testSandbox_GetLink},
+		{"ReadLink", testSandbox_ReadLink},
 		{"LoginRequired", testSandbox_LoginRequired},
 		{"GoneAtPlaid", testSandbox_GoneAtPlaid},
 		{"Consent", testSandbox_Consent},
 		{"ReadLimit", testSandbox_ReadLimit},
 
 		{"ProcessorToken", testSandbox_ProcessorToken},
+		{"LinkChanged", testSandbox_LinkChanged},
 
 		{"Remove", testSandbox_Remove},
 		{"RemoveReadLimited", testSandbox_RemoveReadLimited},
@@ -994,6 +996,56 @@ func testSandbox_GetLink(t *testing.T, s *sandboxSuite) {
 	require.Equal(t, read, e.count("GetAccounts"))
 }
 
+// testSandbox_ReadLink checks that Links.ReadLink reads a link from Plaid
+// however fresh it is, and records what Plaid says: the link as it is, and
+// then that the bank asks the user to sign in again.
+func testSandbox_ReadLink(t *testing.T, s *sandboxSuite) {
+	e := s.newEnv(t)
+	u := e.newUser()
+	bank := e.link(u, sandboxBank)
+	read := e.count("GetAccounts")
+	readLink := func() *bankplaid.BankLink {
+		t.Helper()
+		link, err := e.readLink(u, bank.link.Id)
+		require.NoError(t, err)
+		read++
+		require.Equal(t, read, e.count("GetAccounts"), "read from Plaid, fresh or not")
+		requireLinkEqual(t, e.storedLink(u), link)
+		return link
+	}
+
+	// Just linked, so fresh, and read all the same.
+	link := readLink()
+	require.Nil(t, link.ItemError)
+	require.False(t, link.Unreachable)
+	requireTime(t, e.clock.Now(), link.ReadAt)
+	requireProtoEqual(t, bank.link, e.mustListOne(u))
+	e.requireAsAtPlaid(bank.item, e.mustListOne(u))
+
+	// What Plaid says is recorded, and shown without another read.
+	e.resetLogin(bank.item)
+	link = readLink()
+	require.NotNil(t, link.ItemError)
+	require.Equal(t, plaid.CodeItemLoginRequired, link.ItemError.ErrorCode)
+	requireProtoEqual(t, withAction(bank.link, bankplaidpb.BankLink_RECONNECT), e.mustListOne(u))
+	require.Equal(t, read, e.count("GetAccounts"))
+
+	// No such link, or not the user's: not found, and Plaid is not asked.
+	unknown := bankplaid.NewLinkID()
+	for _, tc := range []struct {
+		user testUser
+		id   *bankplaidpb.BankLinkId
+	}{
+		{u, &bankplaidpb.BankLinkId{Value: unknown[:]}},
+		{e.newUser(), bank.link.Id},
+	} {
+		link, err := e.readLink(tc.user, tc.id)
+		require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
+		require.Nil(t, link)
+	}
+	require.Equal(t, read, e.count("GetAccounts"))
+}
+
 func testSandbox_LoginRequired(t *testing.T, s *sandboxSuite) {
 	e := s.newEnv(t)
 	u := e.newUser()
@@ -1028,7 +1080,7 @@ func testSandbox_LoginRequired(t *testing.T, s *sandboxSuite) {
 }
 
 // testSandbox_GoneAtPlaid checks that a link whose Item was removed at Plaid is
-// removed by whichever RPC finds out, and by no other.
+// removed by whichever RPC, or Links.ReadLink, finds out, and by no other.
 func testSandbox_GoneAtPlaid(t *testing.T, s *sandboxSuite) {
 	for name, find := range map[string]func(e *sandboxEnv, u testUser, id *bankplaidpb.BankLinkId){
 		"ListBankLinks": func(e *sandboxEnv, u testUser, _ *bankplaidpb.BankLinkId) {
@@ -1052,6 +1104,11 @@ func testSandbox_GoneAtPlaid(t *testing.T, s *sandboxSuite) {
 			require.Nil(e.t, resp.BankLink)
 		},
 		"RemoveBankLink": func(e *sandboxEnv, u testUser, id *bankplaidpb.BankLinkId) { e.mustRemove(u, id) },
+		"ReadLink": func(e *sandboxEnv, u testUser, id *bankplaidpb.BankLinkId) {
+			link, err := e.readLink(u, id)
+			require.ErrorIs(e.t, err, bankplaid.ErrLinkNotFound)
+			require.Nil(e.t, link)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1204,6 +1261,59 @@ func testSandbox_ProcessorToken(t *testing.T, s *sandboxSuite) {
 	_, err = e.processorToken(u, bank.link.Accounts[0].Id)
 	require.ErrorIs(t, err, bankplaid.ErrAccountNotFound)
 	require.Empty(t, e.mustList(u))
+}
+
+// testSandbox_LinkChanged checks that a LinkObserver is told once of each
+// change what Plaid says makes to a link, and of nothing else: the bank linked,
+// then asking the user to sign in again, then gone at Plaid, and another bank
+// linked and removed by the user.
+func testSandbox_LinkChanged(t *testing.T, s *sandboxSuite) {
+	e := s.newEnv(t)
+	told := e.observe()
+	u := e.newUser()
+
+	bank := e.link(u, sandboxBank)
+	told.requireOnce(t, u, bank.link.Id)
+
+	// Reads that find nothing new, forced or once it is no longer fresh.
+	_, err := e.readLink(u, bank.link.Id)
+	require.NoError(t, err)
+	e.clock.Advance(time.Minute)
+	requireProtoEqual(t, bank.link, e.mustListOne(u))
+	told.requireNone(t)
+
+	// The bank asks the user to sign in again: told once, by the read that
+	// found it.
+	e.resetLogin(bank.item)
+	link, err := e.readLink(u, bank.link.Id)
+	require.NoError(t, err)
+	require.NotNil(t, link.ItemError)
+	told.requireOnce(t, u, bank.link.Id)
+	_, err = e.readLink(u, bank.link.Id)
+	require.NoError(t, err)
+	told.requireNone(t)
+
+	// A processor token Plaid refuses for the problem already recorded
+	// changes nothing.
+	_, err = e.processorToken(u, bank.link.Accounts[0].Id)
+	require.ErrorIs(t, err, bankplaid.ErrLinkNeedsAction)
+	told.requireNone(t)
+
+	// Gone at Plaid: removed, and told once.
+	e.removeAtPlaid(bank.item)
+	for range 2 {
+		_, err = e.readLink(u, bank.link.Id)
+		require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
+	}
+	told.requireOnce(t, u, bank.link.Id)
+
+	// Removed by the user: told once.
+	other := e.link(u, sandboxTANBank)
+	told.requireOnce(t, u, other.link.Id)
+	e.mustRemove(u, other.link.Id)
+	e.mustRemove(u, other.link.Id)
+	told.requireOnce(t, u, other.link.Id)
+	e.requireGone(other.item)
 }
 
 func testSandbox_Remove(t *testing.T, s *sandboxSuite) {

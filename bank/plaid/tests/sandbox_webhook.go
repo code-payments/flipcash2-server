@@ -320,7 +320,7 @@ func testSandbox_WebhookLoginRepaired(t *testing.T, s *sandboxSuite) {
 	u := e.newUser()
 	bank := e.link(u, sandboxBank)
 	stored := e.storedLink(u)
-	_, err := e.store.RecordRead(e.ctx, u.id, stored.ID, &bankplaid.LinkRead{
+	_, _, err := e.store.RecordRead(e.ctx, u.id, stored.ID, &bankplaid.LinkRead{
 		ItemID: stored.ItemID, StartedAt: e.clock.Now(),
 		ItemError: &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLoginRequired},
 	})
@@ -372,7 +372,7 @@ func testSandbox_WebhookConsentUpdated(t *testing.T, s *sandboxSuite) {
 	require.NotNil(t, bank.link.RelinkBy)
 	stored := e.storedLink(u)
 	soon := time.Now().Add(24 * time.Hour)
-	_, err := e.store.RecordRead(e.ctx, u.id, stored.ID, &bankplaid.LinkRead{ItemID: stored.ItemID, StartedAt: e.clock.Now(), ConsentExpiresAt: &soon})
+	_, _, err := e.store.RecordRead(e.ctx, u.id, stored.ID, &bankplaid.LinkRead{ItemID: stored.ItemID, StartedAt: e.clock.Now(), ConsentExpiresAt: &soon})
 	require.NoError(t, err)
 	requireAction(t, bankplaidpb.BankLink_RENEW, e.mustListOne(u))
 

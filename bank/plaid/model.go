@@ -174,12 +174,39 @@ type BankLink struct {
 
 	// ReadAt is when the last read of the link that Plaid answered was
 	// started, which is how recent everything here is. A read that got no
-	// answer does not move it.
+	// answer does not move it. A problem Plaid reported when the link was
+	// otherwise used counts as such a read (see LinkRead).
 	ReadAt time.Time
 
 	// Version counts the writes of the link. It is the store's, to detect a
 	// concurrent write, and is not shown to clients.
 	Version uint64
+}
+
+// ChangedFrom reports whether l holds anything before did not, before being the
+// link as it was read for the write that made l. When it was last read (ReadAt)
+// and Version are not counted: a read that finds what the link holds is
+// written, for its time, and changes nothing.
+//
+// It is what a Store reports as a write that changed a link (see LinkObserver),
+// and the one place that is decided, for every Store.
+func (l *BankLink) ChangedFrom(before *BankLink) bool {
+	switch {
+	case l.ID != before.ID,
+		!bytes.Equal(l.UserID.GetValue(), before.UserID.GetValue()),
+		l.InstitutionID != before.InstitutionID,
+		l.InstitutionName != before.InstitutionName,
+		l.ItemID != before.ItemID,
+		!l.LinkedAt.Equal(before.LinkedAt),
+		!sameItemError(l.ItemError, before.ItemError),
+		!sameTime(l.ConsentExpiresAt, before.ConsentExpiresAt),
+		!sameTime(l.DisconnectsAt, before.DisconnectsAt),
+		l.Unreachable != before.Unreachable:
+		return true
+	}
+	return !slices.EqualFunc(l.Accounts, before.Accounts, func(a, b *BankAccount) bool {
+		return a.ID == b.ID && a.SharedAccount == b.SharedAccount && a.LinkedAt.Equal(b.LinkedAt)
+	})
 }
 
 // Clone returns a deep copy of l, or nil for a nil l.
@@ -468,4 +495,20 @@ func cloneTime(t *time.Time) *time.Time {
 	}
 	c := *t
 	return &c
+}
+
+// sameTime reports whether a and b are both none, or the same instant.
+func sameTime(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
+// sameItemError reports whether a and b are both none, or the same error.
+func sameItemError(a, b *plaid.ItemError) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

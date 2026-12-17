@@ -149,6 +149,16 @@ func (a *sandboxAPI) ExchangePublicToken(ctx context.Context, publicToken string
 	return exchange, err
 }
 
+// CreateProcessorToken keeps the token as a secret too: the server returns it to
+// its caller, and never logs it.
+func (a *sandboxAPI) CreateProcessorToken(ctx context.Context, accessToken, accountID, processor string) (string, error) {
+	token, err := a.API.CreateProcessorToken(ctx, accessToken, accountID, processor)
+	if err == nil {
+		a.secrets.add(token)
+	}
+	return token, err
+}
+
 // sandboxItems is every Item the suite created, and whether each is gone.
 type sandboxItems struct {
 	mu    sync.Mutex

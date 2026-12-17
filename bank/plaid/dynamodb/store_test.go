@@ -222,7 +222,7 @@ func TestBankPlaid_DynamoDBLinkedWhileRecording(t *testing.T) {
 				}
 				second = mustLink(t, direct, user, "ins_1")
 			})
-			got, err := s.RecordRead(ctx, user, first.ID, &bankplaid.LinkRead{
+			got, _, err := s.RecordRead(ctx, user, first.ID, &bankplaid.LinkRead{
 				ItemID: first.ItemID, StartedAt: time.Now().Add(time.Hour), Unreachable: true,
 			})
 			require.True(t, ran())
@@ -511,14 +511,14 @@ func TestBankPlaid_DynamoDBReadsAreConsistent(t *testing.T) {
 	asked(&queries, func() error { _, err := s.GetLinks(ctx, user); return err })
 	asked(&queries, func() error { _, err := s.GetLink(ctx, user, link.ID); return err })
 	asked(&queries, func() error {
-		_, err := s.RecordRead(ctx, user, link.ID, &bankplaid.LinkRead{ItemID: link.ItemID, StartedAt: time.Now().Add(time.Hour)})
+		_, _, err := s.RecordRead(ctx, user, link.ID, &bankplaid.LinkRead{ItemID: link.ItemID, StartedAt: time.Now().Add(time.Hour)})
 		return err
 	})
 	asked(&queries, func() error {
-		_, err := s.RecordDisconnect(ctx, user, link.ID, link.ItemID, time.Now().Add(time.Hour))
+		_, _, err := s.RecordDisconnect(ctx, user, link.ID, link.ItemID, time.Now().Add(time.Hour))
 		return err
 	})
-	asked(&queries, func() error { _, err := s.ClearDisconnect(ctx, user, link.ID, link.ItemID); return err })
+	asked(&queries, func() error { _, _, err := s.ClearDisconnect(ctx, user, link.ID, link.ItemID); return err })
 	asked(&queries, func() error { _, err := s.RemoveLink(ctx, user, link.ID, link.ItemID); return err })
 }
 
@@ -589,15 +589,15 @@ func TestBankPlaid_DynamoDBConflicts(t *testing.T) {
 			return err
 		}},
 		{"record", func() error {
-			_, err := s.RecordRead(ctx, user, linked.Link.ID, &bankplaid.LinkRead{ItemID: linked.Link.ItemID, StartedAt: now.Add(time.Minute)})
+			_, _, err := s.RecordRead(ctx, user, linked.Link.ID, &bankplaid.LinkRead{ItemID: linked.Link.ItemID, StartedAt: now.Add(time.Minute)})
 			return err
 		}},
 		{"announce disconnect", func() error {
-			_, err := s.RecordDisconnect(ctx, user, linked.Link.ID, linked.Link.ItemID, now.Add(time.Hour))
+			_, _, err := s.RecordDisconnect(ctx, user, linked.Link.ID, linked.Link.ItemID, now.Add(time.Hour))
 			return err
 		}},
 		{"clear disconnect", func() error {
-			_, err := s.ClearDisconnect(ctx, user, linked.Link.ID, linked.Link.ItemID)
+			_, _, err := s.ClearDisconnect(ctx, user, linked.Link.ID, linked.Link.ItemID)
 			return err
 		}},
 		{"remove", func() error {

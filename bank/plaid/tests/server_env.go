@@ -65,8 +65,11 @@ type serverEnv struct {
 	coinbase *customerstest.Server
 	kycStore coinbase.Store
 
-	bank bankplaidpb.BankClient
-	kyc  kyccoinbasepb.KycClient
+	// links are what the Bank server is built on, for what a payout service
+	// calls in the same process. Clients call the server through bank.
+	links *bankplaid.Links
+	bank  bankplaidpb.BankClient
+	kyc   kyccoinbasepb.KycClient
 	// webhooks is the server's endpoint for Plaid.
 	webhooks http.Handler
 	logs     *observer.ObservedLogs
@@ -86,7 +89,7 @@ type serverDeps struct {
 }
 
 // newServerEnv builds an env against a fresh fake of Plaid.
-func newServerEnv(t *testing.T, deps serverDeps, opts ...bankplaid.ServerOption) *serverEnv {
+func newServerEnv(t *testing.T, deps serverDeps, opts ...bankplaid.LinksOption) *serverEnv {
 	t.Helper()
 	clock := &testClock{now: time.Now()}
 	fake := plaidtest.NewServer(plaidtest.WithClock(clock.Now))
@@ -107,7 +110,7 @@ func newServerEnvOn(
 	deps serverDeps,
 	clock *testClock,
 	newPlaid func(*zap.Logger) plaid.API,
-	opts ...bankplaid.ServerOption,
+	opts ...bankplaid.LinksOption,
 ) *serverEnv {
 	t.Helper()
 
@@ -144,15 +147,19 @@ func newServerEnvOn(
 		return bankplaid.NewWorker(log, &hookedStore{Store: store, hooks: env.hooks}, tokens, plaidAPI, bankplaid.WithWorkerClock(clock.Now))
 	}
 	env.worker = env.newWorker(deps.store)
+	env.links = bankplaid.NewLinks(
+		log,
+		&hookedStore{Store: deps.store, hooks: env.hooks},
+		tokens,
+		plaidAPI,
+		append([]bankplaid.LinksOption{bankplaid.WithClock(clock.Now)}, opts...)...,
+	)
 	bankServer := bankplaid.NewServer(
 		log,
 		authz,
 		env.accounts,
 		coinbase.NewStatusReader(env.kycStore, coinbaseFake.Client()),
-		&hookedStore{Store: deps.store, hooks: env.hooks},
-		tokens,
-		plaidAPI,
-		append([]bankplaid.ServerOption{bankplaid.WithClock(clock.Now)}, opts...)...,
+		env.links,
 	)
 	cc := testutil.RunGRPCServer(t, log,
 		testutil.WithService(func(s *grpc.Server) {
@@ -287,6 +294,16 @@ func (e *serverEnv) listIn(ctx context.Context, u testUser) (*bankplaidpb.ListBa
 	return e.bank.ListBankLinks(ctx, req)
 }
 
+func (e *serverEnv) getLinkIn(ctx context.Context, u testUser, id *bankplaidpb.BankLinkId) (*bankplaidpb.GetBankLinkResponse, error) {
+	req := &bankplaidpb.GetBankLinkRequest{BankLinkId: id}
+	require.NoError(e.t, u.keyPair.Auth(req, &req.Auth))
+	return e.bank.GetBankLink(ctx, req)
+}
+
+func (e *serverEnv) getLink(u testUser, id *bankplaidpb.BankLinkId) (*bankplaidpb.GetBankLinkResponse, error) {
+	return e.getLinkIn(e.ctx, u, id)
+}
+
 func (e *serverEnv) startUpdateOn(u testUser, id *bankplaidpb.BankLinkId, platform commonpb.Platform) (*bankplaidpb.StartBankUpdateResponse, error) {
 	req := &bankplaidpb.StartBankUpdateRequest{BankLinkId: id, Platform: platform}
 	require.NoError(e.t, u.keyPair.Auth(req, &req.Auth))
@@ -344,6 +361,34 @@ func (e *serverEnv) mustListOne(u testUser) *bankplaidpb.BankLink {
 	require.Len(e.t, links, 1)
 	return links[0]
 }
+
+// mustGetLink requires a GetBankLink to answer OK, and returns the link.
+func (e *serverEnv) mustGetLink(u testUser, id *bankplaidpb.BankLinkId) *bankplaidpb.BankLink {
+	e.t.Helper()
+	resp, err := e.getLink(u, id)
+	require.NoError(e.t, err)
+	require.Equal(e.t, bankplaidpb.GetBankLinkResponse_OK.String(), resp.Result.String())
+	require.NotNil(e.t, resp.BankLink)
+	return resp.BankLink
+}
+
+// requireLinkNotFound requires a GetBankLink to answer NOT_FOUND.
+func (e *serverEnv) requireLinkNotFound(u testUser, id *bankplaidpb.BankLinkId) {
+	e.t.Helper()
+	resp, err := e.getLink(u, id)
+	require.NoError(e.t, err)
+	require.Equal(e.t, bankplaidpb.GetBankLinkResponse_NOT_FOUND.String(), resp.Result.String())
+	require.Nil(e.t, resp.BankLink)
+}
+
+// processorToken has a processor token made for one of a user's accounts, as a
+// payout service does.
+func (e *serverEnv) processorToken(u testUser, id *bankplaidpb.BankAccountId) (*bankplaid.ProcessorToken, error) {
+	return e.links.CreateProcessorToken(e.ctx, u.id, bankplaid.AccountID(id.Value), testProcessor)
+}
+
+// testProcessor is the processor tokens are made for. The fake takes any.
+const testProcessor = "coinbase"
 
 // requireUpdated requires a CompleteBankUpdate to answer OK, and returns the
 // link.
@@ -656,16 +701,31 @@ func (s *hookedStore) GetUsage(ctx context.Context, userID *commonpb.UserId) (*b
 	return hooked(s.hooks, ctx, "GetUsage", func() (*bankplaid.Usage, error) { return s.Store.GetUsage(ctx, userID) })
 }
 
-func (s *hookedStore) RecordRead(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, read *bankplaid.LinkRead) (*bankplaid.BankLink, error) {
-	return hooked(s.hooks, ctx, "RecordRead", func() (*bankplaid.BankLink, error) { return s.Store.RecordRead(ctx, userID, id, read) })
+func (s *hookedStore) RecordRead(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, read *bankplaid.LinkRead) (*bankplaid.BankLink, bool, error) {
+	return hookedChange(s.hooks, ctx, "RecordRead", func() (*bankplaid.BankLink, bool, error) { return s.Store.RecordRead(ctx, userID, id, read) })
 }
 
-func (s *hookedStore) RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, error) {
-	return hooked(s.hooks, ctx, "RecordDisconnect", func() (*bankplaid.BankLink, error) { return s.Store.RecordDisconnect(ctx, userID, id, itemID, at) })
+func (s *hookedStore) RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, bool, error) {
+	return hookedChange(s.hooks, ctx, "RecordDisconnect", func() (*bankplaid.BankLink, bool, error) {
+		return s.Store.RecordDisconnect(ctx, userID, id, itemID, at)
+	})
 }
 
-func (s *hookedStore) ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, error) {
-	return hooked(s.hooks, ctx, "ClearDisconnect", func() (*bankplaid.BankLink, error) { return s.Store.ClearDisconnect(ctx, userID, id, itemID) })
+func (s *hookedStore) ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, bool, error) {
+	return hookedChange(s.hooks, ctx, "ClearDisconnect", func() (*bankplaid.BankLink, bool, error) { return s.Store.ClearDisconnect(ctx, userID, id, itemID) })
+}
+
+// hookedChange is hooked for a write that says whether it changed a link.
+func hookedChange(h *hooks, ctx context.Context, method string, call func() (*bankplaid.BankLink, bool, error)) (*bankplaid.BankLink, bool, error) {
+	type change struct {
+		link    *bankplaid.BankLink
+		changed bool
+	}
+	out, err := hooked(h, ctx, method, func() (change, error) {
+		link, changed, err := call()
+		return change{link: link, changed: changed}, err
+	})
+	return out.link, out.changed, err
 }
 
 func (s *hookedStore) RemoveLink(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (bool, error) {
@@ -723,6 +783,12 @@ func (a *hookedAPI) RemoveItem(ctx context.Context, accessToken string) error {
 
 func (a *hookedAPI) GetInstitution(ctx context.Context, institutionID string) (*plaid.Institution, error) {
 	return hooked(a.hooks, ctx, "GetInstitution", func() (*plaid.Institution, error) { return a.API.GetInstitution(ctx, institutionID) })
+}
+
+func (a *hookedAPI) CreateProcessorToken(ctx context.Context, accessToken, accountID, processor string) (string, error) {
+	return hooked(a.hooks, ctx, "CreateProcessorToken", func() (string, error) {
+		return a.API.CreateProcessorToken(ctx, accessToken, accountID, processor)
+	})
 }
 
 func (a *hookedAPI) GetWebhookVerificationKey(ctx context.Context, keyID string) (*plaid.WebhookVerificationKey, error) {

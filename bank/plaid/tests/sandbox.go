@@ -23,9 +23,13 @@ import (
 )
 
 // RunSandboxTests runs the Bank server against Plaid's real Sandbox, which cfg
-// is to name, driving it only through its six RPCs, as an app does, and its
-// webhook endpoint, as Plaid does, and looking at Plaid's side with a client of
-// its own. Only Plaid is real: Coinbase is the fake the rest of the suite uses.
+// is to name, driving it only through its seven RPCs, as an app does,
+// CreateProcessorToken, as a payout service does, and its webhook endpoint, as
+// Plaid does, and looking at Plaid's side with a client of its own. Only Plaid
+// is real: Coinbase is the fake the rest of the suite uses.
+//
+// Processor tokens are made for sandboxProcessor, which has to be enabled for
+// the keys' team under Integrations in Plaid's Dashboard.
 //
 // Plaid has to reach the tests to send them a webhook. Those that need one are
 // skipped unless webhooks says how it can.
@@ -38,7 +42,7 @@ import (
 // are done.
 //
 // It does not cover what the Sandbox cannot be brought to do without opening
-// Link, all of which RunServerTests covers against the fake:
+// Link, all of which RunServerTests or RunLinksTests covers against the fake:
 //
 //   - an update changing what the user shares, or repairing the link. Only Link
 //     does that, so here StartBankUpdate opens one and CompleteBankUpdate reads
@@ -59,7 +63,9 @@ import (
 //   - Plaid sending a webhook again later than the first time it does;
 //   - a public token expiring, which takes 30 minutes;
 //   - an account changing its ID on the same Item, or one with no name: Plaid
-//     names the accounts of a test user that the test does not.
+//     names the accounts of a test user that the test does not;
+//   - a processor token refused for an account Flipcash links: the accounts
+//     Plaid makes none for are ones Flipcash does not link.
 func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store, tokens bankplaid.TokenCipher, cfg plaid.Config, webhooks SandboxWebhookConfig, teardown func()) {
 	s := newSandboxSuite(t, serverDeps{accounts: accounts, store: store, tokens: tokens}, cfg, webhooks)
 	t.Cleanup(teardown)
@@ -96,10 +102,13 @@ func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store
 		{"LimitOnHowOften", testSandbox_LimitOnHowOften},
 
 		{"ListFreshness", testSandbox_ListFreshness},
+		{"GetLink", testSandbox_GetLink},
 		{"LoginRequired", testSandbox_LoginRequired},
 		{"GoneAtPlaid", testSandbox_GoneAtPlaid},
 		{"Consent", testSandbox_Consent},
 		{"ReadLimit", testSandbox_ReadLimit},
+
+		{"ProcessorToken", testSandbox_ProcessorToken},
 
 		{"Remove", testSandbox_Remove},
 		{"RemoveReadLimited", testSandbox_RemoveReadLimited},
@@ -125,6 +134,17 @@ func RunSandboxTests(t *testing.T, accounts account.Store, store bankplaid.Store
 			tc.run(t, s)
 		})
 	}
+}
+
+// sandboxProcessor is the processor the Sandbox tests have tokens made for.
+// It is Dwolla, standing in for Coinbase, which the Sandbox refused for the
+// keys' team as INVALID_PRODUCT, not enabled (2026-12-17). Nothing here depends
+// on which processor it is.
+const sandboxProcessor = "dwolla"
+
+// processorToken is serverEnv's, for sandboxProcessor.
+func (e *sandboxEnv) processorToken(u testUser, id *bankplaidpb.BankAccountId) (*bankplaid.ProcessorToken, error) {
+	return e.links.CreateProcessorToken(e.ctx, u.id, bankplaid.AccountID(id.Value), sandboxProcessor)
 }
 
 // The Sandbox's banks the tests use.
@@ -940,6 +960,40 @@ func testSandbox_ListFreshness(t *testing.T, s *sandboxSuite) {
 	listed(0)
 }
 
+// testSandbox_GetLink checks that a link is got as it is listed: as Flipcash
+// last learned it while that is fresh, and read from Plaid after.
+func testSandbox_GetLink(t *testing.T, s *sandboxSuite) {
+	e := s.newEnv(t)
+	u := e.newUser()
+	bank := e.link(u, sandboxBank)
+	read := e.count("GetAccounts")
+	got := func(reads int) *bankplaidpb.BankLink {
+		t.Helper()
+		link := e.mustGetLink(u, bank.link.Id)
+		read += reads
+		require.Equal(t, read, e.count("GetAccounts"))
+		return link
+	}
+
+	requireProtoEqual(t, bank.link, got(0))
+	e.clock.Advance(time.Minute)
+	requireProtoEqual(t, bank.link, got(1))
+	e.requireAsAtPlaid(bank.item, got(0))
+
+	e.resetLogin(bank.item)
+	broken := withAction(bank.link, bankplaidpb.BankLink_RECONNECT)
+	requireProtoEqual(t, bank.link, got(0))
+	e.clock.Advance(time.Minute)
+	requireProtoEqual(t, broken, got(1))
+	requireProtoEqual(t, broken, got(0))
+	requireProtoEqual(t, broken, e.mustListOne(u))
+
+	unknown := bankplaid.NewLinkID()
+	e.requireLinkNotFound(u, &bankplaidpb.BankLinkId{Value: unknown[:]})
+	e.requireLinkNotFound(e.newUser(), bank.link.Id)
+	require.Equal(t, read, e.count("GetAccounts"))
+}
+
 func testSandbox_LoginRequired(t *testing.T, s *sandboxSuite) {
 	e := s.newEnv(t)
 	u := e.newUser()
@@ -980,6 +1034,10 @@ func testSandbox_GoneAtPlaid(t *testing.T, s *sandboxSuite) {
 		"ListBankLinks": func(e *sandboxEnv, u testUser, _ *bankplaidpb.BankLinkId) {
 			e.clock.Advance(time.Minute)
 			require.Len(e.t, e.mustList(u), 1)
+		},
+		"GetBankLink": func(e *sandboxEnv, u testUser, id *bankplaidpb.BankLinkId) {
+			e.clock.Advance(time.Minute)
+			e.requireLinkNotFound(u, id)
 		},
 		"StartBankUpdate": func(e *sandboxEnv, u testUser, id *bankplaidpb.BankLinkId) {
 			resp, err := e.startUpdate(u, id)
@@ -1091,6 +1149,61 @@ func testSandbox_ReadLimit(t *testing.T, s *sandboxSuite) {
 	}
 	t.Logf("read again after %s", time.Since(began).Round(time.Second))
 	requireProtoEqual(t, want, e.mustListOne(u))
+}
+
+// testSandbox_ProcessorToken has a processor token made for each account of a
+// link, as a payout service does, and then once the bank asks the user to sign
+// in again, and once the link is gone at Plaid.
+func testSandbox_ProcessorToken(t *testing.T, s *sandboxSuite) {
+	e := s.newEnv(t)
+	u := e.newUser()
+	bank := e.link(u, sandboxBank)
+	require.Len(t, bank.link.Accounts, 2)
+	bank.item.mu.Lock()
+	itemID := bank.item.exchange.ItemID
+	bank.item.mu.Unlock()
+	atPlaid := e.accountsAtPlaid(bank.item).Accounts
+	read := e.count("GetAccounts")
+
+	// No check prints a token, even when it fails: they are compared, never
+	// shown.
+	tokens := make(map[string]bool)
+	for _, account := range bank.link.Accounts {
+		token, err := e.processorToken(u, account.Id)
+		require.NoError(t, err, "is %s enabled under Integrations in Plaid's Dashboard?", sandboxProcessor)
+		require.True(t, strings.HasPrefix(token.Token, tokenPrefixes[3]), "a processor token of another shape than the log check looks for")
+		i := slices.IndexFunc(atPlaid, func(a plaid.Account) bool {
+			return a.Type == plaid.AccountTypeDepository && a.Mask == account.Mask &&
+				(a.Subtype == plaid.AccountSubtypeChecking || a.Subtype == plaid.AccountSubtypeSavings)
+		})
+		require.GreaterOrEqual(t, i, 0, "no account at Plaid with mask %s", account.Mask)
+		require.Equal(t, bankplaid.LinkID(bank.link.Id.Value), token.LinkID)
+		require.Equal(t, itemID, token.ItemID)
+		require.Equal(t, atPlaid[i].AccountID, token.PlaidAccountID)
+		tokens[token.Token] = true
+
+		again, err := e.processorToken(u, account.Id)
+		require.NoError(t, err)
+		require.True(t, *token == *again, "asking again gives the same token")
+	}
+	require.Equal(t, 2, len(tokens), "each account has a token of its own")
+	require.Equal(t, read, e.count("GetAccounts"))
+	requireProtoEqual(t, bank.link, e.mustListOne(u))
+
+	// Plaid's answer to the next one is what makes the link RECONNECT, with no
+	// read of it.
+	e.resetLogin(bank.item)
+	token, err := e.processorToken(u, bank.link.Accounts[0].Id)
+	require.ErrorIs(t, err, bankplaid.ErrLinkNeedsAction)
+	require.True(t, token == nil)
+	requireProtoEqual(t, withAction(bank.link, bankplaidpb.BankLink_RECONNECT), e.mustListOne(u))
+	require.Equal(t, read, e.count("GetAccounts"))
+
+	// And this one's removes it.
+	e.removeAtPlaid(bank.item)
+	_, err = e.processorToken(u, bank.link.Accounts[0].Id)
+	require.ErrorIs(t, err, bankplaid.ErrAccountNotFound)
+	require.Empty(t, e.mustList(u))
 }
 
 func testSandbox_Remove(t *testing.T, s *sandboxSuite) {

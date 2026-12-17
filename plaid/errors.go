@@ -233,6 +233,12 @@ func IsProductUnavailable(err error) bool {
 // or its Item was removed. One already exchanged is not refused until then.
 func IsInvalidPublicToken(err error) bool { return IsCode(err, CodeInvalidPublicToken) }
 
+// IsInvalidAccountID reports whether Plaid refused an account ID: the account
+// is not on the Item (any more, or under that ID), or, for a processor token,
+// it cannot move money (see Client.CreateProcessorToken). It says nothing about
+// the Item itself.
+func IsInvalidAccountID(err error) bool { return IsCode(err, CodeInvalidAccountID) }
+
 // IsInvalidAccessToken reports whether an access token is unknown to Plaid
 // (or from another environment). It is not how Plaid reports a removed
 // Item, which is IsItemNotFound.

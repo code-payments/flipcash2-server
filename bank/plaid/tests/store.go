@@ -75,6 +75,9 @@ func RunStoreTests(t *testing.T, s bankplaid.Store, teardown func()) {
 		{"RecordNoLink", testStore_RecordNoLink},
 		{"ConcurrentReadsLeaveNewest", testStore_ConcurrentReadsLeaveNewest},
 
+		{"ReportsChanges", testStore_ReportsChanges},
+		{"ConcurrentChangeReportedOnce", testStore_ConcurrentChangeReportedOnce},
+
 		{"RecordDisconnect", testStore_RecordDisconnect},
 		{"ClearDisconnect", testStore_ClearDisconnect},
 		{"DisconnectOfAnotherConnection", testStore_DisconnectOfAnotherConnection},
@@ -460,7 +463,7 @@ func testStore_RefusesInvalidInput(t *testing.T, s bankplaid.Store) {
 		"time":    {ItemID: linked.Link.ItemID},
 		"account": {ItemID: linked.Link.ItemID, StartedAt: at(time.Minute), AccountsKnown: true, Accounts: []bankplaid.SharedAccount{{}}},
 	} {
-		_, err := s.RecordRead(ctx, user, linked.Link.ID, read)
+		_, _, err := s.RecordRead(ctx, user, linked.Link.ID, read)
 		require.ErrorIs(t, err, bankplaid.ErrInvalidRecord, name)
 	}
 	requireStoredLink(t, s, linked.Link)
@@ -1076,16 +1079,16 @@ func testStore_CarryOver(t *testing.T, s bankplaid.Store) {
 
 	old, first := mustLink(t, s, user, institution, base, newAccount("kept"), newAccount(""), newAccount("gone"))
 	consent := at(24 * time.Hour)
-	broken, err := s.RecordRead(ctx, user, first.Link.ID, &bankplaid.LinkRead{
+	broken, _, err := s.RecordRead(ctx, user, first.Link.ID, &bankplaid.LinkRead{
 		ItemID:           old.item,
 		StartedAt:        at(time.Minute),
 		ItemError:        &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLoginRequired},
 		ConsentExpiresAt: &consent,
 	})
 	require.NoError(t, err)
-	broken, err = s.RecordRead(ctx, user, first.Link.ID, &bankplaid.LinkRead{ItemID: old.item, StartedAt: at(2 * time.Minute), Unreachable: true})
+	broken, _, err = s.RecordRead(ctx, user, first.Link.ID, &bankplaid.LinkRead{ItemID: old.item, StartedAt: at(2 * time.Minute), Unreachable: true})
 	require.NoError(t, err)
-	broken, err = s.RecordDisconnect(ctx, user, first.Link.ID, old.item, at(48*time.Hour))
+	broken, _, err = s.RecordDisconnect(ctx, user, first.Link.ID, old.item, at(48*time.Hour))
 	require.NoError(t, err)
 	require.NotNil(t, broken.ItemError)
 	require.NotNil(t, broken.ConsentExpiresAt)
@@ -1616,13 +1619,13 @@ func testStore_FarConsentExpiry(t *testing.T, s bankplaid.Store) {
 	requireStoredLink(t, s, completed.Link)
 
 	// What is read back can be written again.
-	read, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute), Unreachable: true})
+	read, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute), Unreachable: true})
 	require.NoError(t, err)
 	requireTimePtr(t, &never, read.ConsentExpiresAt)
 	requireStoredLink(t, s, read)
 
 	// So is a disconnect announced for then.
-	announced, err := s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, never)
+	announced, _, err := s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, never)
 	require.NoError(t, err)
 	requireTimePtr(t, &never, announced.DisconnectsAt)
 	requireStoredLink(t, s, announced)
@@ -1635,19 +1638,19 @@ func testStore_RecordHealthyRead(t *testing.T, s bankplaid.Store) {
 	c, completed := mustLink(t, s, user, newInstitutionID(), base, kept, gone)
 
 	// The link was in trouble, and the read finds it well again.
-	_, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	_, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID:    c.item,
 		StartedAt: at(time.Minute),
 		ItemError: &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLoginRequired},
 	})
 	require.NoError(t, err)
-	_, err = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute), Unreachable: true})
+	_, _, err = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute), Unreachable: true})
 	require.NoError(t, err)
 
 	kept.Name, kept.Mask = "Renamed", "1111"
 	added := newAccount("persistent")
 	consent := at(90 * 24 * time.Hour)
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	got, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID:           c.item,
 		StartedAt:        at(3 * time.Minute),
 		ConsentExpiresAt: &consent,
@@ -1682,7 +1685,7 @@ func testStore_RecordItemError(t *testing.T, s bankplaid.Store) {
 		ErrorCode:       plaid.CodeItemLoginRequired,
 		ErrorCodeReason: "OAUTH_CONSENT_EXPIRED",
 	}
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute), ItemError: itemError})
+	got, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute), ItemError: itemError})
 	require.NoError(t, err)
 
 	want := completed.Link.Clone()
@@ -1698,7 +1701,7 @@ func testStore_RecordUnreachable(t *testing.T, s bankplaid.Store) {
 	user := model.MustGenerateUserID()
 	c, completed := mustLink(t, s, user, newInstitutionID(), base, newAccount(""), newAccount(""))
 	consent := at(time.Hour)
-	before, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	before, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID:           c.item,
 		StartedAt:        at(time.Minute),
 		ItemError:        &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLocked},
@@ -1706,7 +1709,7 @@ func testStore_RecordUnreachable(t *testing.T, s bankplaid.Store) {
 	})
 	require.NoError(t, err)
 
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute), Unreachable: true})
+	got, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute), Unreachable: true})
 	require.NoError(t, err)
 	want := before.Clone()
 	want.Unreachable = true
@@ -1723,9 +1726,9 @@ func testStore_RecordAnswerAfterLaterFailure(t *testing.T, s bankplaid.Store) {
 
 	// A read started later fails while one started before it is under way,
 	// whose answer is still the newest there is.
-	_, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute), Unreachable: true})
+	_, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute), Unreachable: true})
 	require.NoError(t, err)
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	got, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID: c.item, StartedAt: at(time.Minute), AccountsKnown: true, Accounts: []bankplaid.SharedAccount{account, added},
 	})
 	require.NoError(t, err)
@@ -1737,7 +1740,7 @@ func testStore_RecordAnswerAfterLaterFailure(t *testing.T, s bankplaid.Store) {
 	requireStoredLink(t, s, want)
 
 	// One that failed but was started before that answer says nothing of it.
-	got, err = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute - time.Nanosecond), Unreachable: true})
+	got, _, err = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute - time.Nanosecond), Unreachable: true})
 	require.NoError(t, err)
 	requireLinkEqual(t, want, got)
 	requireStoredLink(t, s, want)
@@ -1749,14 +1752,14 @@ func testStore_RecordNoAccounts(t *testing.T, s bankplaid.Store) {
 	account := newAccount("persistent")
 	c, completed := mustLink(t, s, user, newInstitutionID(), base, account)
 
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute), AccountsKnown: true})
+	got, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute), AccountsKnown: true})
 	require.NoError(t, err)
 	require.Empty(t, got.Accounts)
 	requireStoredLink(t, s, got)
 	requireLinked(t, s, user, 1)
 
 	// An account shared again after it was dropped is a new one.
-	got, err = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	got, _, err = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID: c.item, StartedAt: at(2 * time.Minute), AccountsKnown: true, Accounts: []bankplaid.SharedAccount{account},
 	})
 	require.NoError(t, err)
@@ -1770,16 +1773,17 @@ func testStore_RecordStaleByTime(t *testing.T, s bankplaid.Store) {
 	ctx := context.Background()
 	user := model.MustGenerateUserID()
 	c, completed := mustLink(t, s, user, newInstitutionID(), base)
-	latest, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute)})
+	latest, _, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(2 * time.Minute)})
 	require.NoError(t, err)
 
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	got, changed, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID:        c.item,
 		StartedAt:     at(2*time.Minute - time.Nanosecond),
 		ItemError:     &plaid.ItemError{ErrorCode: plaid.CodeItemLoginRequired},
 		AccountsKnown: true,
 	})
 	require.NoError(t, err)
+	require.False(t, changed)
 	requireLinkEqual(t, latest, got)
 	requireStoredLink(t, s, latest)
 }
@@ -1791,12 +1795,13 @@ func testStore_RecordStaleByItem(t *testing.T, s bankplaid.Store) {
 	old, _ := mustLink(t, s, user, institution, base)
 	_, completed := mustLink(t, s, user, institution, at(time.Minute))
 
-	got, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
+	got, changed, err := s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{
 		ItemID:    old.item,
 		StartedAt: at(time.Hour),
 		ItemError: &plaid.ItemError{ErrorCode: plaid.CodeItemNotFound},
 	})
 	require.NoError(t, err)
+	require.False(t, changed)
 	requireLinkEqual(t, completed.Link, got)
 	requireStoredLink(t, s, completed.Link)
 }
@@ -1809,11 +1814,11 @@ func testStore_RecordNoLink(t *testing.T, s bankplaid.Store) {
 
 	requireNoLink := func(id bankplaid.LinkID) {
 		t.Helper()
-		_, err := s.RecordRead(ctx, user, id, read)
+		_, _, err := s.RecordRead(ctx, user, id, read)
 		require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
-		_, err = s.RecordDisconnect(ctx, user, id, c.item, at(time.Hour))
+		_, _, err = s.RecordDisconnect(ctx, user, id, c.item, at(time.Hour))
 		require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
-		_, err = s.ClearDisconnect(ctx, user, id, c.item)
+		_, _, err = s.ClearDisconnect(ctx, user, id, c.item)
 		require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
 	}
 	requireNoLink(bankplaid.NewLinkID())
@@ -1848,7 +1853,7 @@ func testStore_ConcurrentReadsLeaveNewest(t *testing.T, s bankplaid.Store) {
 			AccountsKnown: true,
 			Accounts:      []bankplaid.SharedAccount{named(i)},
 		}
-		fs = append(fs, func() { _, errs[i] = s.RecordRead(ctx, user, completed.Link.ID, read) })
+		fs = append(fs, func() { _, _, errs[i] = s.RecordRead(ctx, user, completed.Link.ID, read) })
 	}
 	slices.Reverse(fs)
 	together(fs...)
@@ -1865,20 +1870,161 @@ func testStore_ConcurrentReadsLeaveNewest(t *testing.T, s bankplaid.Store) {
 	require.LessOrEqual(t, got.Version, uint64(1+n))
 }
 
+// testStore_ReportsChanges checks that each write that can change a link says
+// whether it did, which is what a LinkObserver is told of: a read that finds
+// what the link holds is written, for its time, and changes nothing.
+func testStore_ReportsChanges(t *testing.T, s bankplaid.Store) {
+	ctx := context.Background()
+	user := model.MustGenerateUserID()
+	account, added := newAccount(""), newAccount("")
+	c, completed := mustLink(t, s, user, newInstitutionID(), base, account)
+	id := completed.Link.ID
+	version := completed.Link.Version
+
+	// record records a read of the link, and requires it to have been written
+	// or not, and to have changed the link or not.
+	record := func(read bankplaid.LinkRead, written, changed bool) *bankplaid.BankLink {
+		t.Helper()
+		if read.ItemID == "" {
+			read.ItemID = c.item
+		}
+		got, gotChanged, err := s.RecordRead(ctx, user, id, &read)
+		require.NoError(t, err)
+		require.Equal(t, changed, gotChanged, "changed")
+		if written {
+			version++
+		}
+		require.Equal(t, version, got.Version, "written")
+		requireStoredLink(t, s, got)
+		return got
+	}
+	both := []bankplaid.SharedAccount{account, added}
+	locked := &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLocked}
+	consent := at(90 * 24 * time.Hour)
+
+	// Read again as it is, with or without its accounts.
+	got := record(bankplaid.LinkRead{StartedAt: at(time.Minute), AccountsKnown: true, Accounts: []bankplaid.SharedAccount{account}}, true, false)
+	requireTime(t, at(time.Minute), got.ReadAt)
+	record(bankplaid.LinkRead{StartedAt: at(2 * time.Minute)}, true, false)
+
+	// Accounts added, and found again.
+	record(bankplaid.LinkRead{StartedAt: at(3 * time.Minute), AccountsKnown: true, Accounts: both}, true, true)
+	record(bankplaid.LinkRead{StartedAt: at(4 * time.Minute), AccountsKnown: true, Accounts: both}, true, false)
+
+	// A problem, and the same again.
+	record(bankplaid.LinkRead{StartedAt: at(5 * time.Minute), ItemError: locked}, true, true)
+	record(bankplaid.LinkRead{StartedAt: at(6 * time.Minute), ItemError: locked}, true, false)
+
+	// No answer, and none again.
+	record(bankplaid.LinkRead{StartedAt: at(7 * time.Minute), Unreachable: true}, true, true)
+	record(bankplaid.LinkRead{StartedAt: at(8 * time.Minute), Unreachable: true}, true, false)
+
+	// Well again, with a new end to the consent, and the account removed.
+	record(bankplaid.LinkRead{StartedAt: at(9 * time.Minute), AccountsKnown: true, Accounts: both}, true, true)
+	record(bankplaid.LinkRead{StartedAt: at(10 * time.Minute), ConsentExpiresAt: &consent}, true, true)
+	got = record(bankplaid.LinkRead{StartedAt: at(11 * time.Minute), ConsentExpiresAt: &consent, AccountsKnown: true, Accounts: both[1:]}, true, true)
+	require.Len(t, got.Accounts, 1)
+
+	// Stale, by time or connection: nothing written.
+	record(bankplaid.LinkRead{StartedAt: at(time.Minute), ItemError: locked, AccountsKnown: true}, false, false)
+	record(bankplaid.LinkRead{ItemID: newItemID(), StartedAt: at(time.Hour), ItemError: locked}, false, false)
+
+	// An announced disconnect recorded, moved and cleared; again, or of
+	// another connection, it changes nothing.
+	announce := func(itemID string, at time.Time, changed bool) {
+		t.Helper()
+		_, gotChanged, err := s.RecordDisconnect(ctx, user, id, itemID, at)
+		require.NoError(t, err)
+		require.Equal(t, changed, gotChanged)
+	}
+	announce(c.item, at(time.Hour), true)
+	announce(c.item, at(time.Hour), false)
+	announce(newItemID(), at(2*time.Hour), false)
+	announce(c.item, at(2*time.Hour), true)
+	clearAnnounced := func(itemID string, changed bool) {
+		t.Helper()
+		_, gotChanged, err := s.ClearDisconnect(ctx, user, id, itemID)
+		require.NoError(t, err)
+		require.Equal(t, changed, gotChanged)
+	}
+	clearAnnounced(newItemID(), false)
+	clearAnnounced(c.item, true)
+	clearAnnounced(c.item, false)
+
+	// A link removed, once.
+	removed, err := s.RemoveLink(ctx, user, id, c.item)
+	require.NoError(t, err)
+	require.True(t, removed)
+	removed, err = s.RemoveLink(ctx, user, id, c.item)
+	require.NoError(t, err)
+	require.False(t, removed)
+}
+
+// testStore_ConcurrentChangeReportedOnce makes the same change to a link many
+// times at once, and checks that only the write that made it says it changed
+// the link.
+func testStore_ConcurrentChangeReportedOnce(t *testing.T, s bankplaid.Store) {
+	ctx := context.Background()
+	const n = 8
+	for _, tc := range []struct {
+		name   string
+		change func(user *commonpb.UserId, link *bankplaid.BankLink) (bool, error)
+	}{
+		{"read", func(user *commonpb.UserId, link *bankplaid.BankLink) (bool, error) {
+			// Each with the same account added, which keeps the ID the first
+			// gave it.
+			read := &bankplaid.LinkRead{
+				ItemID: link.ItemID, StartedAt: at(time.Minute), AccountsKnown: true,
+				Accounts: []bankplaid.SharedAccount{link.Accounts[0].SharedAccount, {
+					PlaidAccountID: "added-" + link.ItemID, Name: "Added", Type: bankplaid.AccountTypeSavings,
+				}},
+			}
+			_, changed, err := s.RecordRead(ctx, user, link.ID, read)
+			return changed, err
+		}},
+		{"announce disconnect", func(user *commonpb.UserId, link *bankplaid.BankLink) (bool, error) {
+			_, changed, err := s.RecordDisconnect(ctx, user, link.ID, link.ItemID, at(time.Hour))
+			return changed, err
+		}},
+		{"remove", func(user *commonpb.UserId, link *bankplaid.BankLink) (bool, error) {
+			return s.RemoveLink(ctx, user, link.ID, link.ItemID)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := model.MustGenerateUserID()
+			_, completed := mustLink(t, s, user, newInstitutionID(), base)
+			var (
+				fs      []func()
+				changed [n]bool
+				errs    [n]error
+			)
+			for i := range n {
+				fs = append(fs, func() { changed[i], errs[i] = tc.change(user, completed.Link) })
+			}
+			together(fs...)
+			for _, err := range errs {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, len(slices.DeleteFunc(changed[:], func(c bool) bool { return !c })))
+		})
+	}
+}
+
 func testStore_RecordDisconnect(t *testing.T, s bankplaid.Store) {
 	ctx := context.Background()
 	user := model.MustGenerateUserID()
 	c, completed := mustLink(t, s, user, newInstitutionID(), base)
 	want := completed.Link.Clone()
 	// The last one announced counts, later or sooner, and nothing else of the
-	// link changes. The same one again writes nothing.
+	// link changes. The same one again writes nothing, and changes nothing.
 	announced := at(7 * 24 * time.Hour)
 	for _, announced := range []time.Time{announced, announced.Add(time.Hour), announced.Add(-time.Hour)} {
 		want.DisconnectsAt = &announced
 		want.Version++
-		for range 2 {
-			got, err := s.RecordDisconnect(ctx, user, want.ID, c.item, announced)
+		for i := range 2 {
+			got, changed, err := s.RecordDisconnect(ctx, user, want.ID, c.item, announced)
 			require.NoError(t, err)
+			require.Equal(t, i == 0, changed)
 			requireLinkEqual(t, want, got)
 			requireStoredLink(t, s, want)
 		}
@@ -1894,17 +2040,19 @@ func testStore_ClearDisconnect(t *testing.T, s bankplaid.Store) {
 	c, completed := mustLink(t, s, user, newInstitutionID(), base)
 
 	// There is none to clear.
-	got, err := s.ClearDisconnect(ctx, user, completed.Link.ID, c.item)
+	got, changed, err := s.ClearDisconnect(ctx, user, completed.Link.ID, c.item)
 	require.NoError(t, err)
+	require.False(t, changed)
 	requireLinkEqual(t, completed.Link, got)
 
-	_, err = s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, at(time.Hour))
+	_, _, err = s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, at(time.Hour))
 	require.NoError(t, err)
 	want := completed.Link.Clone()
 	want.Version += 2
-	for range 2 {
-		got, err = s.ClearDisconnect(ctx, user, completed.Link.ID, c.item)
+	for i := range 2 {
+		got, changed, err = s.ClearDisconnect(ctx, user, completed.Link.ID, c.item)
 		require.NoError(t, err)
+		require.Equal(t, i == 0, changed)
 		requireLinkEqual(t, want, got)
 		requireStoredLink(t, s, want)
 	}
@@ -1919,16 +2067,19 @@ func testStore_DisconnectOfAnotherConnection(t *testing.T, s bankplaid.Store) {
 	old, _ := mustLink(t, s, user, institution, base)
 	c, completed := mustLink(t, s, user, institution, at(time.Minute))
 
-	got, err := s.RecordDisconnect(ctx, user, completed.Link.ID, old.item, at(time.Hour))
+	got, changed, err := s.RecordDisconnect(ctx, user, completed.Link.ID, old.item, at(time.Hour))
 	require.NoError(t, err)
+	require.False(t, changed)
 	requireLinkEqual(t, completed.Link, got)
 	requireStoredLink(t, s, completed.Link)
 
-	announced, err := s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, at(time.Hour))
+	announced, changed, err := s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, at(time.Hour))
 	require.NoError(t, err)
+	require.True(t, changed)
 	require.NotNil(t, announced.DisconnectsAt)
-	got, err = s.ClearDisconnect(ctx, user, completed.Link.ID, old.item)
+	got, changed, err = s.ClearDisconnect(ctx, user, completed.Link.ID, old.item)
 	require.NoError(t, err)
+	require.False(t, changed)
 	requireLinkEqual(t, announced, got)
 	requireStoredLink(t, s, announced)
 }
@@ -1938,12 +2089,12 @@ func testStore_DisconnectThatDidNotHappen(t *testing.T, s bankplaid.Store) {
 	user := model.MustGenerateUserID()
 	c, completed := mustLink(t, s, user, newInstitutionID(), base)
 	announced := at(time.Hour)
-	_, err := s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, announced)
+	_, _, err := s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, announced)
 	require.NoError(t, err)
 	read := func(read bankplaid.LinkRead) *bankplaid.BankLink {
 		t.Helper()
 		read.ItemID = c.item
-		got, err := s.RecordRead(ctx, user, completed.Link.ID, &read)
+		got, _, err := s.RecordRead(ctx, user, completed.Link.ID, &read)
 		require.NoError(t, err)
 		requireStoredLink(t, s, got)
 		return got
@@ -1968,10 +2119,10 @@ func testStore_ConcurrentDisconnectAndRead(t *testing.T, s bankplaid.Store) {
 		c, completed := mustLink(t, s, user, newInstitutionID(), base)
 		errs := make([]error, 3)
 		announce := func(i int) func() {
-			return func() { _, errs[i] = s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, at(time.Hour)) }
+			return func() { _, _, errs[i] = s.RecordDisconnect(ctx, user, completed.Link.ID, c.item, at(time.Hour)) }
 		}
 		together(announce(0), announce(1), func() {
-			_, errs[2] = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute)})
+			_, _, errs[2] = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute)})
 		})
 		for _, err := range errs {
 			require.NoError(t, err)
@@ -2122,7 +2273,7 @@ func testStore_ConcurrentRemoveAndRead(t *testing.T, s bankplaid.Store) {
 		together(
 			func() { removed, removeErr = s.RemoveLink(ctx, user, completed.Link.ID, c.item) },
 			func() {
-				_, readErr = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute)})
+				_, _, readErr = s.RecordRead(ctx, user, completed.Link.ID, &bankplaid.LinkRead{ItemID: c.item, StartedAt: at(time.Minute)})
 			},
 		)
 		require.NoError(t, removeErr)
@@ -2331,9 +2482,9 @@ func testStore_UsersAreIsolated(t *testing.T, s bankplaid.Store) {
 	require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
 	_, err = s.GetAttempt(ctx, b, ca.key)
 	require.ErrorIs(t, err, bankplaid.ErrAttemptNotFound)
-	_, err = s.RecordRead(ctx, b, ofA.Link.ID, &bankplaid.LinkRead{ItemID: ca.item, StartedAt: at(time.Hour)})
+	_, _, err = s.RecordRead(ctx, b, ofA.Link.ID, &bankplaid.LinkRead{ItemID: ca.item, StartedAt: at(time.Hour)})
 	require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
-	_, err = s.RecordDisconnect(ctx, b, ofA.Link.ID, ca.item, at(time.Hour))
+	_, _, err = s.RecordDisconnect(ctx, b, ofA.Link.ID, ca.item, at(time.Hour))
 	require.ErrorIs(t, err, bankplaid.ErrLinkNotFound)
 	removed, err := s.RemoveLink(ctx, b, ofA.Link.ID, ca.item)
 	require.NoError(t, err)
@@ -2436,7 +2587,7 @@ func testStore_ReturnsCopies(t *testing.T, s bankplaid.Store) {
 	// Recording a read, and reading links.
 	consent = at(2 * time.Hour)
 	itemError := &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: plaid.CodeItemLocked}
-	link, err := s.RecordRead(ctx, user, wantLink.ID, &bankplaid.LinkRead{
+	link, _, err := s.RecordRead(ctx, user, wantLink.ID, &bankplaid.LinkRead{
 		ItemID: c.item, StartedAt: at(time.Minute), ItemError: itemError, ConsentExpiresAt: &consent,
 	})
 	require.NoError(t, err)
@@ -2447,7 +2598,7 @@ func testStore_ReturnsCopies(t *testing.T, s bankplaid.Store) {
 	scribbleLink(link)
 
 	// An announced disconnect.
-	link, err = s.RecordDisconnect(ctx, user, wantLink.ID, c.item, at(3*time.Hour))
+	link, _, err = s.RecordDisconnect(ctx, user, wantLink.ID, c.item, at(3*time.Hour))
 	require.NoError(t, err)
 	wantLink = link.Clone()
 	scribbleLink(link)

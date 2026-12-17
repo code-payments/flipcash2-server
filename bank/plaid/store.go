@@ -208,11 +208,14 @@ type RefusedAttempt struct {
 	Removing *Connection
 }
 
-// LinkRead is the outcome of reading a link from Plaid.
+// LinkRead is the outcome of reading a link from Plaid. It is also that of
+// another call about the link that Plaid failed with a problem with the
+// connection or its bank (see CreateProcessorToken), recorded as a read that
+// found that problem and not which accounts the user shares.
 type LinkRead struct {
 	// ItemID is the connection that was read.
 	ItemID string
-	// StartedAt is when the read was started.
+	// StartedAt is when the read, or the call, was started.
 	StartedAt time.Time
 
 	// Unreachable is set when Plaid gave no answer about the link. Nothing
@@ -298,6 +301,17 @@ func (r *LinkRead) Apply(l *BankLink) bool {
 // write that races another is decided again from a fresh read, so no update is
 // lost. After an error that does not say what happened (a timeout, say), the
 // same call may be repeated, and each method says what it then returns.
+//
+// Every method that can change a link says whether it did: CompleteLink always
+// does when it succeeds, RemoveLink when it reports a link deleted, and
+// RecordRead, RecordDisconnect and ClearDisconnect when they report it
+// changed (see BankLink.ChangedFrom). Each says so of what it found when it
+// wrote, so of two calls that make the same change one says it changed the
+// link, and a call repeated after it did says it did not. It is what Links
+// tells its LinkObserver of. A store whose write landed but whose answer was
+// lost may send it again, find the change made, and say it did not change the
+// link (the DynamoDB store's RecordRead, RecordDisconnect and ClearDisconnect
+// can): that change is missed, as LinkObserver allows.
 //
 // The store never talks to Plaid. What is recorded here and what exists at
 // Plaid are kept in step by order alone: a connection is recorded as soon as
@@ -399,28 +413,33 @@ type Store interface {
 	GetUsage(ctx context.Context, userID *commonpb.UserId) (*Usage, error)
 
 	// RecordRead records what a read of one of the user's links from Plaid
-	// found, and returns the link as it then stands. A stale read (see
-	// LinkRead.Apply) writes nothing and returns the link as stored, so reads
-	// that finish out of order leave the newest. ErrLinkNotFound is returned
-	// when the user has no such link.
+	// found, or a problem Plaid reported with the link when it was otherwise
+	// used (see LinkRead), and returns the link as it then stands, and whether
+	// the read changed it (see BankLink.ChangedFrom). A read that finds what
+	// the link holds is written, for its time, but changes nothing. A stale
+	// read (see LinkRead.Apply) writes nothing and returns the link as stored,
+	// so reads that finish out of order leave the newest. ErrLinkNotFound is
+	// returned when the user has no such link.
 	//
 	// A link Plaid reports gone is not recorded but removed (see RemoveLink).
-	RecordRead(ctx context.Context, userID *commonpb.UserId, id LinkID, read *LinkRead) (*BankLink, error)
+	RecordRead(ctx context.Context, userID *commonpb.UserId, id LinkID, read *LinkRead) (*BankLink, bool, error)
 
 	// RecordDisconnect records that Plaid announced it will disconnect itemID,
 	// the connection one of the user's links runs on, at at, in place of what
-	// it announced before, and returns the link as it then stands. It writes
-	// nothing, and returns the link as stored, when that is recorded already or
-	// the link runs on another connection (see BankLink.AnnounceDisconnect).
-	// ErrLinkNotFound is returned when the user has no such link.
-	RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id LinkID, itemID string, at time.Time) (*BankLink, error)
+	// it announced before, and returns the link as it then stands, and whether
+	// that changed it. It writes nothing, and returns the link as stored,
+	// unchanged, when that is recorded already or the link runs on another
+	// connection (see BankLink.AnnounceDisconnect). ErrLinkNotFound is returned
+	// when the user has no such link.
+	RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id LinkID, itemID string, at time.Time) (*BankLink, bool, error)
 
 	// ClearDisconnect forgets that Plaid announced it will disconnect itemID,
-	// and returns the link as it then stands. It writes nothing, and returns
-	// the link as stored, when there is nothing to forget, or the link runs on
-	// another connection by now, whose announcement is its own.
-	// ErrLinkNotFound is returned when the user has no such link.
-	ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id LinkID, itemID string) (*BankLink, error)
+	// and returns the link as it then stands, and whether that changed it. It
+	// writes nothing, and returns the link as stored, unchanged, when there is
+	// nothing to forget, or the link runs on another connection by now, whose
+	// announcement is its own. ErrLinkNotFound is returned when the user has no
+	// such link.
+	ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id LinkID, itemID string) (*BankLink, bool, error)
 
 	// RemoveLink deletes one of the user's links, its accounts and the
 	// connection it runs on, once that connection is gone at Plaid, and

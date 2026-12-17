@@ -101,8 +101,9 @@ import (
 //
 // What to write is decided in Go from a read, on the same model helpers the
 // memory store uses (AtLimit, LinkCompletion.Link, LinkRead.Apply,
-// BankLink.AnnounceDisconnect, BankLink.ClearDisconnect, AddRecentLink), and
-// the write is conditioned on what was read. A link's version starts again at 1
+// BankLink.AnnounceDisconnect, BankLink.ClearDisconnect, AddRecentLink), as is
+// whether it changed a link (BankLink.ChangedFrom), and the write is
+// conditioned on what was read. A link's version starts again at 1
 // when the bank is linked anew after a removal, so a link is conditioned on its
 // ID too. #meta is conditioned on its version, which every link added or
 // removed moves. Taking on or deleting a connection needs no read first, since
@@ -119,11 +120,16 @@ import (
 // disagree is a fault, and fails with an error at once instead of being tried
 // until the tries run out.
 //
-// A request the SDK sends again after losing the response is recognised by
+// A transaction the SDK sends again after losing the response is recognised by
 // DynamoDB from the ClientRequestToken the SDK sets. A caller that repeats a
 // call is answered from the attempt. A ClaimForCleanup sent again finds the
 // connection put off already and is not given it: no one works on it, and it
-// is due again at the time the first one set.
+// is due again at the time the first one set. A link written alone (RecordRead,
+// RecordDisconnect, ClearDisconnect) is a conditional PutItem, which has no
+// such token: sent again, it loses its race to itself, and is decided again
+// from a read that finds the change made, so the call says it changed nothing
+// (see Store). A transaction would see it, for twice the write, on what is
+// written most often; the observer that misses the change is told it may.
 const (
 	// cleanupIndex is the sparse GSI backing GetConnectionsDueForCleanup.
 	cleanupIndex = "by_cleanup"
@@ -539,49 +545,57 @@ func (s *store) GetUsage(ctx context.Context, userID *commonpb.UserId) (*bankpla
 	return &meta.usage, nil
 }
 
-func (s *store) RecordRead(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, read *bankplaid.LinkRead) (*bankplaid.BankLink, error) {
+func (s *store) RecordRead(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, read *bankplaid.LinkRead) (*bankplaid.BankLink, bool, error) {
 	if err := read.Validate(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	return s.changeLink(ctx, "record bank link read", userID, id, read.Apply)
 }
 
-func (s *store) RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, error) {
+func (s *store) RecordDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, bool, error) {
 	return s.changeLink(ctx, "record bank link disconnect", userID, id, func(l *bankplaid.BankLink) bool {
 		return l.AnnounceDisconnect(itemID, at)
 	})
 }
 
-func (s *store) ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, error) {
+func (s *store) ClearDisconnect(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, bool, error) {
 	return s.changeLink(ctx, "clear bank link disconnect", userID, id, func(l *bankplaid.BankLink) bool {
 		return l.ClearDisconnect(itemID)
 	})
 }
 
-// changeLink runs change on a link, which reports whether it changed it, and
+// changedLink is a link as a write left it, and whether the write changed it.
+type changedLink struct {
+	link    *bankplaid.BankLink
+	changed bool
+}
+
+// changeLink runs change on a link, which reports whether to write it, and
 // writes the link if so, over the version read. It returns the link as it then
-// stands. what names the write in an error.
-func (s *store) changeLink(ctx context.Context, what string, userID *commonpb.UserId, id bankplaid.LinkID, change func(*bankplaid.BankLink) bool) (*bankplaid.BankLink, error) {
-	return untilDecided(ctx, what, func() (*bankplaid.BankLink, error) {
+// stands, and whether that changed it from what was read for the write that
+// landed (see BankLink.ChangedFrom). what names the write in an error.
+func (s *store) changeLink(ctx context.Context, what string, userID *commonpb.UserId, id bankplaid.LinkID, change func(*bankplaid.BankLink) bool) (*bankplaid.BankLink, bool, error) {
+	out, err := untilDecided(ctx, what, func() (changedLink, error) {
 		link, err := s.GetLink(ctx, userID, id)
 		if err != nil {
-			return nil, err
+			return changedLink{}, err
 		}
-		readVersion := link.Version
+		before := link.Clone()
 		if !change(link) {
-			return link, nil
+			return changedLink{link: link}, nil
 		}
 		link.Version++
 
-		put, err := s.putLink(link, readVersion)
+		put, err := s.putLink(link, before.Version)
 		if err != nil {
-			return nil, err
+			return changedLink{}, err
 		}
 		if err := s.put(ctx, put); err != nil {
-			return nil, err
+			return changedLink{}, err
 		}
-		return link, nil
+		return changedLink{link: link, changed: link.ChangedFrom(before)}, nil
 	})
+	return out.link, out.changed, err
 }
 
 func (s *store) RemoveLink(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (bool, error) {

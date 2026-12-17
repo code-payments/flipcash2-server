@@ -245,35 +245,37 @@ func (m *memory) GetUsage(_ context.Context, userID *commonpb.UserId) (*bankplai
 	}, nil
 }
 
-func (m *memory) RecordRead(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, read *bankplaid.LinkRead) (*bankplaid.BankLink, error) {
+func (m *memory) RecordRead(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, read *bankplaid.LinkRead) (*bankplaid.BankLink, bool, error) {
 	if err := read.Validate(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	return m.changeLink(userID, id, read.Apply)
 }
 
-func (m *memory) RecordDisconnect(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, error) {
+func (m *memory) RecordDisconnect(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string, at time.Time) (*bankplaid.BankLink, bool, error) {
 	return m.changeLink(userID, id, func(l *bankplaid.BankLink) bool { return l.AnnounceDisconnect(itemID, at) })
 }
 
-func (m *memory) ClearDisconnect(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, error) {
+func (m *memory) ClearDisconnect(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (*bankplaid.BankLink, bool, error) {
 	return m.changeLink(userID, id, func(l *bankplaid.BankLink) bool { return l.ClearDisconnect(itemID) })
 }
 
-// changeLink runs change on a link, which reports whether it changed it, and
-// returns the link as it then stands.
-func (m *memory) changeLink(userID *commonpb.UserId, id bankplaid.LinkID, change func(*bankplaid.BankLink) bool) (*bankplaid.BankLink, error) {
+// changeLink runs change on a link, which reports whether to write it, and
+// returns the link as it then stands, and whether that changed it.
+func (m *memory) changeLink(userID *commonpb.UserId, id bankplaid.LinkID, change func(*bankplaid.BankLink) bool) (*bankplaid.BankLink, bool, error) {
 	m.Lock()
 	defer m.Unlock()
 
 	link := m.user(userID).link(id)
 	if link == nil {
-		return nil, bankplaid.ErrLinkNotFound
+		return nil, false, bankplaid.ErrLinkNotFound
 	}
-	if change(link) {
-		link.Version++
+	before := link.Clone()
+	if !change(link) {
+		return link.Clone(), false, nil
 	}
-	return link.Clone(), nil
+	link.Version++
+	return link.Clone(), link.ChangedFrom(before), nil
 }
 
 func (m *memory) RemoveLink(_ context.Context, userID *commonpb.UserId, id bankplaid.LinkID, itemID string) (bool, error) {

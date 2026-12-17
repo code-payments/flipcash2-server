@@ -276,7 +276,7 @@ func (s *Server) refuseNoEligibleAccounts(ctx context.Context, log *zap.Logger, 
 
 	links, err := s.store.GetLinks(ctx, attempt.UserID)
 	if err == nil {
-		_, err = s.readLinks(ctx, log, links, func(l *BankLink) bool {
+		_, err = s.links.readLinks(ctx, log, links, func(l *BankLink) bool {
 			return institutionID == "" || l.InstitutionID == institutionID
 		})
 	}

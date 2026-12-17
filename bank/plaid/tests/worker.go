@@ -15,6 +15,7 @@ import (
 
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
 
+	"github.com/code-payments/flipcash2-server/account"
 	bankplaid "github.com/code-payments/flipcash2-server/bank/plaid"
 	"github.com/code-payments/flipcash2-server/model"
 	"github.com/code-payments/flipcash2-server/plaid"
@@ -22,6 +23,34 @@ import (
 	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 	"github.com/code-payments/ocp-server/metrics/noop"
 )
+
+// RunWorkerTests runs the shared test suite of the cleanup Worker over
+// accounts, store and tokens, each test against fresh fakes of Plaid and
+// Coinbase. What the worker cleans up is left behind by the Bank server, so
+// it is tested with one. teardown resets the store, and is called after each
+// test that has used it.
+func RunWorkerTests(t *testing.T, accounts account.Store, store bankplaid.Store, tokens bankplaid.TokenCipher, teardown func()) {
+	deps := serverDeps{accounts: accounts, store: store, tokens: tokens, teardown: teardown}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, deps serverDeps)
+	}{
+		{"LeftOver", testWorker_LeftOver},
+		{"Abandoned", testWorker_Abandoned},
+		{"RetriedMeanwhile", testWorker_RetriedMeanwhile},
+		{"TriesAgain", testWorker_TriesAgain},
+		{"Stuck", testWorker_Stuck},
+		{"SeveralAtOnce", testWorker_SeveralAtOnce},
+		{"Start", testWorker_Start},
+		{"Stopped", testWorker_Stopped},
+		{"DamagedRecords", testWorker_DamagedRecords},
+		{"Metrics", testWorker_Metrics},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.run(t, deps)
+		})
+	}
+}
 
 const (
 	// cleanupBatch is how many connections one tick of the worker lists.
@@ -90,10 +119,10 @@ func (e *serverEnv) leaveUnreadable(n int) []string {
 	return items
 }
 
-// testServer_WorkerLeftOver checks that a connection the server could not
+// testWorker_LeftOver checks that a connection the server could not
 // disconnect is, whatever stopped it, and that the ones links run on are not
 // touched.
-func testServer_WorkerLeftOver(t *testing.T, deps serverDeps) {
+func testWorker_LeftOver(t *testing.T, deps serverDeps) {
 	for name, fail := range map[string]func(*serverEnv){
 		"plaid fails":       func(env *serverEnv) { env.plaid.FailNextOn(itemRemove, plaid.CodeInternalServerError) },
 		"plaid answer lost": func(env *serverEnv) { env.plaid.LoseNextAnswer(itemRemove) },
@@ -127,10 +156,10 @@ func testServer_WorkerLeftOver(t *testing.T, deps serverDeps) {
 	}
 }
 
-// testServer_WorkerAbandoned checks that a connection no CompleteBankLink
+// testWorker_Abandoned checks that a connection no CompleteBankLink
 // finished with is disconnected once its time is up and not before, that the
 // attempt is then over, and that the user can link the bank again.
-func testServer_WorkerAbandoned(t *testing.T, deps serverDeps) {
+func testWorker_Abandoned(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	u := env.newUser()
 	bank := env.newBank()
@@ -159,10 +188,10 @@ func testServer_WorkerAbandoned(t *testing.T, deps serverDeps) {
 	env.tick(0)
 }
 
-// testServer_WorkerRetriedMeanwhile checks that the worker and a late retry of
+// testWorker_RetriedMeanwhile checks that the worker and a late retry of
 // the CompleteBankLink whose connection it cleans up never both have their way:
 // the bank is linked and connected, or it is neither.
-func testServer_WorkerRetriedMeanwhile(t *testing.T, deps serverDeps) {
+func testWorker_RetriedMeanwhile(t *testing.T, deps serverDeps) {
 	newAbandoned := func(t *testing.T) (*serverEnv, testUser, linked) {
 		env := newServerEnv(t, deps)
 		u := env.newUser()
@@ -231,10 +260,10 @@ func testServer_WorkerRetriedMeanwhile(t *testing.T, deps serverDeps) {
 	})
 }
 
-// testServer_WorkerTriesAgain checks that a connection is cleaned up in the end
+// testWorker_TriesAgain checks that a connection is cleaned up in the end
 // whichever step fails or has its answer lost, and that the worker leaves it
 // alone in between.
-func testServer_WorkerTriesAgain(t *testing.T, deps serverDeps) {
+func testWorker_TriesAgain(t *testing.T, deps serverDeps) {
 	type failure struct {
 		name string
 		fail func(*serverEnv)
@@ -298,10 +327,10 @@ func testServer_WorkerTriesAgain(t *testing.T, deps serverDeps) {
 	})
 }
 
-// testServer_WorkerStuck checks that connections that can never be disconnected,
+// testWorker_Stuck checks that connections that can never be disconnected,
 // more of them than a tick lists, neither hold up the ones behind them nor are
 // given up on.
-func testServer_WorkerStuck(t *testing.T, deps serverDeps) {
+func testWorker_Stuck(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	stuck := env.leaveUnreadable(cleanupBatch + 1)
 	env.clock.Advance(time.Second)
@@ -323,9 +352,9 @@ func testServer_WorkerStuck(t *testing.T, deps serverDeps) {
 	}
 }
 
-// testServer_WorkersAtOnce checks that workers that list the same connections
+// testWorker_SeveralAtOnce checks that workers that list the same connections
 // share them out.
-func testServer_WorkersAtOnce(t *testing.T, deps serverDeps) {
+func testWorker_SeveralAtOnce(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	var left []string
 	for range 5 {
@@ -392,10 +421,10 @@ func (e *serverEnv) requireCleanedUp(itemID string) {
 	e.requireDisconnected(itemID)
 }
 
-// testServer_WorkerStart checks that running workers get through more than one
+// testWorker_Start checks that running workers get through more than one
 // tick's worth without waiting, wait once there is nothing to do, go on after a
 // failed listing, and stop when they are told to.
-func testServer_WorkerStart(t *testing.T, deps serverDeps) {
+func testWorker_Start(t *testing.T, deps serverDeps) {
 	for _, workers := range []int{1, 2} {
 		t.Run(fmt.Sprintf("backlog, workers=%d", workers), func(t *testing.T) {
 			env := newServerEnv(t, deps)
@@ -472,10 +501,10 @@ func (s *damagedStore) RefuseAttempt(ctx context.Context, userID *commonpb.UserI
 	return s.refuse(key)
 }
 
-// testServer_WorkerDamagedRecords checks that the worker does nothing about a
+// testWorker_DamagedRecords checks that the worker does nothing about a
 // connection on the word of records that do not agree, says so, and goes on
 // with the others.
-func testServer_WorkerDamagedRecords(t *testing.T, deps serverDeps) {
+func testWorker_DamagedRecords(t *testing.T, deps serverDeps) {
 	t.Run("linked and due", func(t *testing.T) {
 		env := newServerEnv(t, deps)
 		u := env.newUser()
@@ -539,9 +568,9 @@ func testServer_WorkerDamagedRecords(t *testing.T, deps serverDeps) {
 	})
 }
 
-// testServer_WorkerStopped checks that a worker stopped part-way leaves what it
+// testWorker_Stopped checks that a worker stopped part-way leaves what it
 // had not got to as it was.
-func testServer_WorkerStopped(t *testing.T, deps serverDeps) {
+func testWorker_Stopped(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	stuck := env.leaveUnreadable(cleanupBatch)
 	requireListed(t, env.store, env.clock.Now(), 2*cleanupBatch, stuck...)
@@ -602,9 +631,9 @@ func cleanupEvent(count int, maxAge time.Duration, failed int64) map[string]any 
 	}
 }
 
-// testServer_WorkerMetrics checks what a tick reports: how many connections wait,
+// testWorker_Metrics checks what a tick reports: how many connections wait,
 // how long the first has, and how many could not be cleaned up.
-func testServer_WorkerMetrics(t *testing.T, deps serverDeps) {
+func testWorker_Metrics(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	stuck := env.leaveUnreadable(1)
 	env.clock.Advance(time.Second)

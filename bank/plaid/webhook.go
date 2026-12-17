@@ -226,7 +226,7 @@ func (s *Server) changeAnnounced(ctx context.Context, log *zap.Logger, link *Ban
 // readForWebhook reads a link from Plaid, and fails when Plaid gives no answer
 // about it.
 func (s *Server) readForWebhook(ctx context.Context, link *BankLink) (*BankLink, error) {
-	reading, err := s.readLink(ctx, link)
+	reading, err := s.links.readLink(ctx, link)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +255,7 @@ func (s *Server) disconnectAnnounced(ctx context.Context, link *BankLink, webhoo
 		expected := signedAt.Add(disconnectNotice)
 		at = &expected
 	}
-	if _, err := s.store.RecordDisconnect(ctx, link.UserID, link.ID, webhook.ItemID, *at); err != nil {
+	if _, _, err := s.store.RecordDisconnect(ctx, link.UserID, link.ID, webhook.ItemID, *at); err != nil {
 		return fmt.Errorf("recording disconnect of bank link: %w", err)
 	}
 	return nil

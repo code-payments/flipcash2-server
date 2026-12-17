@@ -2,6 +2,8 @@ package plaid
 
 import (
 	"bytes"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -316,6 +318,85 @@ func TestBankLink_ClearDisconnect(t *testing.T) {
 	before.DisconnectsAt = nil
 	require.Equal(t, before, link)
 	require.False(t, link.ClearDisconnect("item"))
+}
+
+func TestBankLink_ChangedFrom(t *testing.T) {
+	// Each field a link holds, with a change to it. A field added to BankLink
+	// is to be added here, and counted by ChangedFrom unless it says when the
+	// link was read or written.
+	changes := map[string]func(l *BankLink){
+		"ID":              func(l *BankLink) { l.ID = NewLinkID() },
+		"UserID":          func(l *BankLink) { l.UserID = model.MustGenerateUserID() },
+		"InstitutionID":   func(l *BankLink) { l.InstitutionID = "ins_2" },
+		"InstitutionName": func(l *BankLink) { l.InstitutionName = "Renamed" },
+		"ItemID":          func(l *BankLink) { l.ItemID = "other" },
+		"LinkedAt":        func(l *BankLink) { l.LinkedAt = l.LinkedAt.Add(time.Nanosecond) },
+		"Accounts":        func(l *BankLink) { l.Accounts = l.Accounts[1:] },
+		"ItemError":       func(l *BankLink) { l.ItemError.ErrorCode = plaid.CodeItemLocked },
+		"ConsentExpiresAt": func(l *BankLink) {
+			*l.ConsentExpiresAt = l.ConsentExpiresAt.Add(time.Nanosecond)
+		},
+		"DisconnectsAt": func(l *BankLink) { l.DisconnectsAt = nil },
+		"Unreachable":   func(l *BankLink) { l.Unreachable = true },
+	}
+	unchanged := map[string]func(l *BankLink){
+		"ReadAt":  func(l *BankLink) { l.ReadAt = l.ReadAt.Add(time.Minute) },
+		"Version": func(l *BankLink) { l.Version++ },
+	}
+	fields := reflect.TypeFor[BankLink]()
+	require.Equal(t, fields.NumField(), len(changes)+len(unchanged))
+	for i := range fields.NumField() {
+		name := fields.Field(i).Name
+		require.True(t, changes[name] != nil || unchanged[name] != nil, "no case for %s", name)
+	}
+
+	for name, change := range changes {
+		before := newTestLink()
+		link := before.Clone()
+		change(link)
+		require.True(t, link.ChangedFrom(before), name)
+		require.True(t, before.ChangedFrom(link), name)
+	}
+	for name, change := range unchanged {
+		before := newTestLink()
+		link := before.Clone()
+		change(link)
+		require.False(t, link.ChangedFrom(before), name)
+	}
+
+	// Within an account, each of what it holds counts, and their order.
+	for name, change := range map[string]func(a *BankAccount){
+		"ID":                  func(a *BankAccount) { a.ID = NewAccountID() },
+		"PlaidAccountID":      func(a *BankAccount) { a.PlaidAccountID = "x" },
+		"PersistentAccountID": func(a *BankAccount) { a.PersistentAccountID = "x" },
+		"Name":                func(a *BankAccount) { a.Name = "Renamed" },
+		"Mask":                func(a *BankAccount) { a.Mask = "9999" },
+		"Type":                func(a *BankAccount) { a.Type = AccountTypeSavings },
+		"LinkedAt":            func(a *BankAccount) { a.LinkedAt = a.LinkedAt.Add(time.Nanosecond) },
+	} {
+		before := newTestLink()
+		link := before.Clone()
+		change(link.Accounts[1])
+		require.True(t, link.ChangedFrom(before), name)
+	}
+	before := newTestLink()
+	link := before.Clone()
+	slices.Reverse(link.Accounts)
+	require.True(t, link.ChangedFrom(before))
+
+	// A time is the instant it names, and none is none.
+	link = before.Clone()
+	link.LinkedAt = link.LinkedAt.In(time.FixedZone("", 3600))
+	*link.ConsentExpiresAt = link.ConsentExpiresAt.Local()
+	link.Accounts[0].LinkedAt = link.Accounts[0].LinkedAt.In(time.FixedZone("", -3600))
+	require.False(t, link.ChangedFrom(before))
+	link.ItemError, link.ConsentExpiresAt, link.DisconnectsAt = nil, nil, nil
+	require.True(t, link.ChangedFrom(before))
+	require.True(t, before.ChangedFrom(link))
+	require.False(t, link.ChangedFrom(link.Clone()))
+	link.Accounts = nil
+	require.True(t, link.ChangedFrom(before))
+	require.False(t, link.ChangedFrom(link.Clone()))
 }
 
 func TestLinkCompletion_Link(t *testing.T) {

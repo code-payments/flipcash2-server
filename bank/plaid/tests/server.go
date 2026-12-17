@@ -76,6 +76,7 @@ func RunServerTests(t *testing.T, accounts account.Store, store bankplaid.Store,
 		{"ListFreshness", testServer_ListFreshness},
 		{"ListSlowPlaid", testServer_ListSlowPlaid},
 		{"ListClientGone", testServer_ListClientGone},
+		{"GetLink", testServer_GetLink},
 		{"NextActions", testServer_NextActions},
 		{"AccountsInLine", testServer_AccountsInLine},
 
@@ -113,17 +114,6 @@ func RunServerTests(t *testing.T, accounts account.Store, store bankplaid.Store,
 		{"WebhookNotLogged", testServer_WebhookNotLogged},
 
 		{"TokensNotLogged", testServer_TokensNotLogged},
-
-		{"WorkerLeftOver", testServer_WorkerLeftOver},
-		{"WorkerAbandoned", testServer_WorkerAbandoned},
-		{"WorkerRetriedMeanwhile", testServer_WorkerRetriedMeanwhile},
-		{"WorkerTriesAgain", testServer_WorkerTriesAgain},
-		{"WorkerStuck", testServer_WorkerStuck},
-		{"WorkersAtOnce", testServer_WorkersAtOnce},
-		{"WorkerStart", testServer_WorkerStart},
-		{"WorkerStopped", testServer_WorkerStopped},
-		{"WorkerDamagedRecords", testServer_WorkerDamagedRecords},
-		{"WorkerMetrics", testServer_WorkerMetrics},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.run(t, deps)
@@ -149,6 +139,7 @@ const (
 	itemGet         = "/item/get"
 	itemRemove      = "/item/remove"
 	institutionsGet = "/institutions/get_by_id"
+	processorCreate = "/processor/token/create"
 	webhookKeyGet   = "/webhook_verification_key/get"
 )
 
@@ -177,6 +168,7 @@ func (e *serverEnv) rpcs(u testUser, id *bankplaidpb.BankLinkId) map[string]func
 		"StartBankLink":      func() error { _, err := e.startLink(u); return err },
 		"CompleteBankLink":   func() error { _, err := e.complete(u, newKey(), publicToken); return err },
 		"ListBankLinks":      func() error { _, err := e.listIn(e.ctx, u); return err },
+		"GetBankLink":        func() error { _, err := e.getLink(u, id); return err },
 		"StartBankUpdate":    func() error { _, err := e.startUpdate(u, id); return err },
 		"CompleteBankUpdate": func() error { _, err := e.completeUpdate(u, id); return err },
 		"RemoveBankLink":     func() error { _, err := e.remove(u, id); return err },
@@ -206,6 +198,8 @@ func testServer_Auth(t *testing.T, deps serverDeps) {
 	_, err = env.bank.CompleteBankLink(env.ctx, &bankplaidpb.CompleteBankLinkRequest{PublicToken: bank.publicToken, IdempotencyKey: &bankplaidpb.IdempotencyKey{Value: key[:]}, Auth: auth()})
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 	_, err = env.bank.ListBankLinks(env.ctx, &bankplaidpb.ListBankLinksRequest{Auth: auth()})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	_, err = env.bank.GetBankLink(env.ctx, &bankplaidpb.GetBankLinkRequest{BankLinkId: bank.link.Id, Auth: auth()})
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 	_, err = env.bank.StartBankUpdate(env.ctx, &bankplaidpb.StartBankUpdateRequest{BankLinkId: bank.link.Id, Platform: commonpb.Platform_APPLE, Auth: auth()})
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
@@ -259,6 +253,7 @@ func testServer_StaffGate(t *testing.T, deps serverDeps) {
 
 	env.clock.Advance(time.Hour)
 	requireProtoEqual(t, bank.link, env.mustListOne(u))
+	requireProtoEqual(t, bank.link, env.mustGetLink(u, bank.link.Id))
 	requireProtoEqual(t, bank.link, env.requireUpdated(u, bank.link.Id))
 	env.mustRemove(u, bank.link.Id)
 	env.requireDisconnected(bank.itemID)
@@ -322,6 +317,7 @@ func testServer_KycGate(t *testing.T, deps serverDeps) {
 	// Once blocked, the user still sees, repairs and removes their bank.
 	env.block(u)
 	link := env.mustListOne(u)
+	requireProtoEqual(t, link, env.mustGetLink(u, link.Id))
 	update, err := env.startUpdate(u, link.Id)
 	require.NoError(t, err)
 	require.Equal(t, bankplaidpb.StartBankUpdateResponse_OK, update.Result)
@@ -347,6 +343,10 @@ func testServer_StoreFailures(t *testing.T, deps serverDeps) {
 		{rpc: "ListBankLinks", method: "GetConnection"},
 		{rpc: "ListBankLinks", method: "RecordRead"},
 		{rpc: "ListBankLinks", method: "RemoveLink", gone: true},
+		{rpc: "GetBankLink", method: "GetLink"},
+		{rpc: "GetBankLink", method: "GetConnection"},
+		{rpc: "GetBankLink", method: "RecordRead"},
+		{rpc: "GetBankLink", method: "RemoveLink", gone: true},
 		{rpc: "StartBankUpdate", method: "GetLink"},
 		{rpc: "StartBankUpdate", method: "GetConnection"},
 		{rpc: "StartBankUpdate", method: "Decrypt"},
@@ -1949,6 +1949,11 @@ func testServer_ErrorCodes(t *testing.T, deps serverDeps) {
 			}
 			requireProtoEqual(t, want, listed[0])
 
+			// GetBankLink, which reads as ListBankLinks does.
+			env.clock.Advance(time.Minute)
+			env.plaid.FailNextOn(accountsGet, code)
+			requireProtoEqual(t, want, env.mustGetLink(u, link.Id))
+
 			env.plaid.FailNextOn(accountsGet, code)
 			if kind == codeSaysNothing {
 				_, err := env.completeUpdate(u, link.Id)
@@ -2102,6 +2107,61 @@ func testServer_ListClientGone(t *testing.T, deps serverDeps) {
 	require.EqualValues(t, 1, stored.Version)
 	require.Empty(t, env.logs.FilterMessageSnippet("Failed to").All())
 	require.Empty(t, env.logs.FilterMessageSnippet("Got no answer").All())
+}
+
+// testServer_GetLink checks that a link is got as it is listed: read from
+// Plaid when it would be for a list, and answered OK when Plaid gives no answer
+// about it. What a link gone or not the caller's is answered is in
+// testServer_GoneAtPlaid and testServer_NotTheirs.
+func testServer_GetLink(t *testing.T, deps serverDeps) {
+	env := newServerEnv(t, deps)
+	u := env.newUser()
+	env.linkBank(u, plaidtest.ItemSpec{InstitutionID: env.newBank()})
+	env.clock.Advance(time.Second)
+	bank := env.linkBank(u, plaidtest.ItemSpec{})
+	// got gets the link and checks whether it was read for it, and no other:
+	// each read decrypts the token once, whatever comes of it.
+	got := func(read bool) *bankplaidpb.BankLink {
+		t.Helper()
+		before := env.count("Decrypt")
+		link := env.mustGetLink(u, bank.link.Id)
+		reads := 0
+		if read {
+			reads = 1
+		}
+		require.Equal(t, before+reads, env.count("Decrypt"))
+		return link
+	}
+
+	// What Flipcash last learned while it is fresh, and read again after.
+	requireProtoEqual(t, bank.link, got(false))
+	env.clock.Advance(time.Minute - 1)
+	requireProtoEqual(t, bank.link, got(false))
+	env.plaid.AddAccount(bank.itemID, plaidtest.AccountSpec{Name: "Added"})
+	env.clock.Advance(1)
+	link := got(true)
+	require.Len(t, link.Accounts, 2)
+	requireProtoEqual(t, link, got(false))
+	requireProtoEqual(t, link, env.mustList(u)[1])
+
+	// One with no answer from Plaid, or a bank that is down, is TRY_LATER, with
+	// what it held; it is read again however recently it was, until there is
+	// one.
+	env.clock.Advance(time.Minute)
+	for _, fail := range []func(){
+		func() { env.plaid.FailNextOn(accountsGet, plaid.CodeInternalServerError) },
+		func() { env.failNext("Decrypt") },
+		func() { env.plaid.FailNextOn(accountsGet, plaid.CodeInstitutionDown) },
+	} {
+		fail()
+		unreadable := got(true)
+		requireAction(t, bankplaidpb.BankLink_TRY_LATER, unreadable)
+		unreadable.NextAction = link.NextAction
+		requireProtoEqual(t, link, unreadable)
+	}
+	requireProtoEqual(t, link, got(true))
+	requireProtoEqual(t, link, got(false))
+	require.Len(t, env.logs.FilterMessageSnippet("Got no answer from plaid").FilterLevelExact(zapcore.WarnLevel).All(), 2)
 }
 
 // testServer_NextActions follows a link through what time and the user do to
@@ -2454,6 +2514,9 @@ func testServer_GoneAtPlaid(t *testing.T, deps serverDeps) {
 		"ListBankLinks": func(env *serverEnv, u testUser, id *bankplaidpb.BankLinkId) {
 			require.NotEqual(env.t, id.Value, env.mustListOne(u).Id.Value)
 		},
+		"GetBankLink": func(env *serverEnv, u testUser, id *bankplaidpb.BankLinkId) {
+			env.requireLinkNotFound(u, id)
+		},
 		"StartBankUpdate": func(env *serverEnv, u testUser, id *bankplaidpb.BankLinkId) {
 			resp, err := env.startUpdate(u, id)
 			require.NoError(env.t, err)
@@ -2498,6 +2561,9 @@ func testServer_LinkedAgainMeanwhile(t *testing.T, deps serverDeps) {
 		{"ListBankLinks", "GetConnection", false},
 		{"ListBankLinks", "GetConnection", true},
 		{"ListBankLinks", "GetAccounts", true},
+		{"GetBankLink", "GetConnection", false},
+		{"GetBankLink", "GetConnection", true},
+		{"GetBankLink", "GetAccounts", true},
 		{"CompleteBankUpdate", "GetConnection", false},
 		{"CompleteBankUpdate", "GetConnection", true},
 		{"CompleteBankUpdate", "GetAccounts", true},
@@ -2533,6 +2599,8 @@ func testServer_LinkedAgainMeanwhile(t *testing.T, deps serverDeps) {
 				switch tc.rpc {
 				case "ListBankLinks":
 					requireProtoEqual(t, env.mustListOne(u), second.link)
+				case "GetBankLink":
+					requireProtoEqual(t, env.mustGetLink(u, first.link.Id), second.link)
 				case "CompleteBankUpdate":
 					requireProtoEqual(t, env.requireUpdated(u, first.link.Id), second.link)
 				case "StartBankUpdate":
@@ -2680,7 +2748,7 @@ func testServer_GivesUp(t *testing.T, deps serverDeps) {
 	}
 
 	rpcs := env.rpcs(u, bank.link.Id)
-	for _, name := range []string{"ListBankLinks", "StartBankUpdate", "CompleteBankUpdate", "RemoveBankLink"} {
+	for _, name := range []string{"ListBankLinks", "GetBankLink", "StartBankUpdate", "CompleteBankUpdate", "RemoveBankLink"} {
 		keepFinding("GetConnection", bankplaid.ErrConnectionNotFound)
 		requireInternal(t, rpcs[name]())
 		env.requireHooksUsed()
@@ -2706,6 +2774,9 @@ func testServer_NotTheirs(t *testing.T, deps serverDeps) {
 	called := env.count("GetAccounts")
 
 	require.Empty(t, env.mustList(other))
+	env.requireLinkNotFound(other, bank.link.Id)
+	unknown := bankplaid.NewLinkID()
+	env.requireLinkNotFound(u, &bankplaidpb.BankLinkId{Value: unknown[:]})
 	start, err := env.startUpdate(other, bank.link.Id)
 	require.NoError(t, err)
 	require.Equal(t, bankplaidpb.StartBankUpdateResponse_NOT_FOUND, start.Result)

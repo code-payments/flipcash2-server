@@ -553,6 +553,7 @@ func TestErrors_Predicates(t *testing.T) {
 		{mk(400, plaid.ErrorTypeItemError, "PRODUCTS_NOT_SUPPORTED"), plaid.IsProductUnavailable, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_PUBLIC_TOKEN"), plaid.IsInvalidPublicToken, false},
 		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_ACCESS_TOKEN"), plaid.IsInvalidAccessToken, false},
+		{mk(400, plaid.ErrorTypeInvalidInput, "INVALID_ACCOUNT_ID"), plaid.IsInvalidAccountID, false},
 		{mk(429, plaid.ErrorTypeRateLimitExceeded, "ITEM_GET_LIMIT"), plaid.IsRateLimited, true},
 		{mk(429, "", ""), plaid.IsRateLimited, true},
 		{mk(400, plaid.ErrorTypeInstitutionError, "INSTITUTION_DOWN"), plaid.IsInstitutionDown, true},
@@ -575,8 +576,8 @@ func TestErrors_Predicates(t *testing.T) {
 	other := mk(400, plaid.ErrorTypeItemError, "ITEM_LOGIN_REQUIRED")
 	for _, p := range []func(error) bool{
 		plaid.IsItemNotFound, plaid.IsActionRequiredAtBank, plaid.IsUnsupported, plaid.IsUserPermissionRevoked,
-		plaid.IsNoAccounts, plaid.IsInvalidPublicToken, plaid.IsInvalidAccessToken, plaid.IsRateLimited,
-		plaid.IsInstitutionDown, plaid.IsConfigError, plaid.IsProductUnavailable,
+		plaid.IsNoAccounts, plaid.IsInvalidPublicToken, plaid.IsInvalidAccessToken, plaid.IsInvalidAccountID,
+		plaid.IsRateLimited, plaid.IsInstitutionDown, plaid.IsConfigError, plaid.IsProductUnavailable,
 	} {
 		assert.False(t, p(other))
 	}

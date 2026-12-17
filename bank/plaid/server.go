@@ -1,6 +1,7 @@
 // Package plaid keeps the US bank accounts users link through Plaid, so that
 // a cash-out can pay out to them. It serves the flipcash.bank.plaid.v1 Bank
-// service.
+// service, and gives the same links to other services in the process through
+// Links (see "Links for other services").
 //
 // Plaid does the linking: the user signs in to their bank in Plaid Link,
 // inside the app, and the server is told with a public token. The server holds
@@ -25,8 +26,9 @@
 // Nothing here is an account or routing number, and no public token or
 // processor token is ever stored. An access token is stored only encrypted
 // (TokenCipher), decrypted only to call Plaid, and never kept. No token is
-// logged: logs carry the user ID, the idempotency key, the link and Item IDs,
-// the type and code of a webhook, and Plaid's error type, code and request ID.
+// logged: logs carry the user ID, the idempotency key, the link, account and
+// Item IDs, the type and code of a webhook, and Plaid's error type, code and
+// request ID.
 //
 // # Who may link a bank
 //
@@ -39,8 +41,9 @@
 // StartBankLink, CompleteBankLink and StartBankUpdate are also behind a staff
 // gate for now (staffOnly), and answer DENIED to a caller who is not staff. It
 // is transitional while the feature is built, and is removed by deleting its
-// checks. The other three RPCs check nothing: a user can always see, bring in
-// line and disconnect what they have linked.
+// checks. The other four RPCs check nothing: a user can always see, bring in
+// line and disconnect what they have linked. Nor does Links, whose caller
+// checks what its own use takes, as a payout service does what a payout takes.
 //
 // # Linking a bank
 //
@@ -123,12 +126,14 @@
 //
 // # Reading a link
 //
-// What a link shows is what Plaid last said of it. ListBankLinks reads a link
-// again when that is at least freshFor old, or when its next action is
-// TRY_LATER, however recent; the links are read at once, each given readTimeout
-// for Plaid to answer. CompleteBankUpdate always reads, and so does a webhook
-// that says something changed. findingOf is the one place that judges what a
-// failed read means (read.go):
+// What a link shows is what Plaid last said of it. ListBankLinks, and
+// GetBankLink of one link, read a link again when that is at least freshFor
+// old, or when its next action is TRY_LATER, however recent; the links are read
+// at once, each given readTimeout for Plaid to answer. CompleteBankUpdate always
+// reads, and so do Links.ReadLink, a webhook that says something changed, and
+// CreateProcessorToken when Plaid will not make a token for an account (see
+// "Making a processor token"). They all read through Links, the same way.
+// findingOf is the one place that judges what a failed read means (read.go):
 //
 //   - the connection is gone at Plaid: the link is removed;
 //   - it has no accounts: the link is left with none;
@@ -139,14 +144,17 @@
 //     mistake in Flipcash's setup, a token that cannot be decrypted, or a code
 //     nobody knows. None of them may ever look like the user's to repair.
 //
-// Failing to get an answer never fails ListBankLinks, but does fail
-// CompleteBankUpdate, which promises the accounts as they now are. Nothing is
-// recorded when it was the caller who stopped waiting. A link found running on
-// another connection than the one read was linked again meanwhile, and is read
-// again on that one.
+// Failing to get an answer never fails ListBankLinks, GetBankLink or
+// Links.ReadLink, but does fail CompleteBankUpdate, which promises the accounts
+// as they now are. Nothing is recorded when it was the caller who stopped
+// waiting. A link found running
+// on another connection than the one read was linked again meanwhile, and is
+// read again on that one.
 //
 // The next action is worked out from what is recorded each time a link is
-// returned (next_action.go).
+// returned (next_action.go). What is recorded comes from reads, and from a
+// problem with the link or its bank that Plaid reports when Flipcash otherwise
+// uses the link (see "Making a processor token").
 //
 // # Plaid's webhooks
 //
@@ -207,6 +215,84 @@
 // of the work has to end by then. A read of the link cut off by that records
 // nothing, like one whose caller left.
 //
+// # Making a processor token
+//
+// A payout service, in the same process, lets a payment processor reach one of
+// a user's linked accounts with a processor token, which
+// Links.CreateProcessorToken has Plaid make on the connection the account's
+// link runs on. The token is
+// never stored or logged here. The caller makes sure that one account is not
+// asked for twice at once: Plaid may give concurrent first calls a token each,
+// which could give the processor two copies of the account.
+//
+// It is how Flipcash otherwise uses a link, and what Plaid's answer says of the
+// link is learned as from a read, judged by findingOf:
+//
+//   - the connection is gone at Plaid: the link is removed, and the account is
+//     not found;
+//   - the bank is down, or the connection has a problem: that is recorded on
+//     the link as a read that failed with it records it (newLinkRead), the
+//     accounts kept, so that the link's next action fits, and the caller is told
+//     the link needs action. A read started after the call that found the link
+//     working wins, as any newer read does, and the token is asked for again;
+//   - Plaid will not make a token for the account (INVALID_ACCOUNT_ID: it is no
+//     longer on the connection, at least under that ID, or it cannot move
+//     money), or the connection has no accounts: the link is read at once,
+//     whatever its freshness, so that its accounts are the ones the user
+//     shares. Everything under "Reading a link" holds of that read. The account
+//     is then not found when the read leaves it out, and refused when it is
+//     still there, unless the read found a problem, when the link needs action.
+//     One Plaid gave another ID, which the read matches by its persistent ID,
+//     is asked for again under that one. A read that gets no answer leaves the
+//     account's fate unknown, and the call fails;
+//   - anything else says nothing about the link or its bank, and changes
+//     nothing: not even TRY_LATER, which a read that gets no answer records,
+//     since the link may well work. The call fails, and may be tried again.
+//
+// A token that is made changes nothing either. A link the user linked again
+// before the call reached Plaid is gone on with as it now stands, on which the
+// account usually has another ID, and is not found. One linked again while the
+// call is at Plaid, or after, runs on another connection than the token was
+// made on (ProcessorToken.ItemID), which stops working once that connection
+// is removed at Plaid: the caller compares the two, as it does whenever it is
+// told the link changed.
+//
+// # Links for other services
+//
+// Links is how a payout service in the same process uses the banks a user has
+// linked, and the Bank server is built on the same Links, so the two read and
+// change links the same way (links.go):
+//
+//   - GetLinks and GetAccount return a user's links and accounts as Flipcash
+//     holds them, oldest linked first as ListBankLinks lists them, with no call
+//     to Plaid however old they are;
+//   - ReadLink reads a link from Plaid at once, whatever its freshness, as
+//     under "Reading a link": a link gone at Plaid is removed and not found,
+//     and one Plaid gives no answer about is returned as TRY_LATER, with no
+//     error;
+//   - CreateProcessorToken makes a processor token (see "Making a processor
+//     token");
+//   - AccountProto, InstitutionProto and LinkIDProto build the messages of this
+//     API that a payout service's carries, as the Bank service shows them.
+//
+// A payout service learns that a link has changed from a LinkObserver, which
+// it attaches to Links (SetObserver). It is told of a link created or carried
+// over to a new connection, of accounts added, removed or replaced, of a change
+// to what the link's next action comes from, of a disconnect announced or
+// cleared, and of the link removed, and of nothing else. The Store says which
+// of its writes changed a link (BankLink.ChangedFrom), so only the write that
+// made a change tells of it, never one that changed nothing, a stale read or a
+// retried request. Links wraps the store it is given, so every write of a link
+// goes through that one place (observedStore): the RPCs', the webhook
+// handler's and Links' own alike. The Worker writes no link, and works on the
+// store itself.
+//
+// The observer is called in the writer's goroutine once the write has
+// succeeded, so it only queues work and returns at once: the RPC that made the
+// change must not wait on it. It is told at most once of a change, and may miss
+// one, as when the process stops right after the write, so a payout service
+// also checks the accounts it pays to on a schedule of its own.
+//
 // # Updating and removing a link
 //
 // StartBankUpdate creates a link token for the link's connection, and answers
@@ -238,8 +324,10 @@
 //
 // # Failures
 //
-// Every failure is Internal and logged as a warning, whether or not it may
-// pass. A caller who stopped waiting gets their context's status instead.
+// Every failure of an RPC is Internal and logged as a warning, whether or not it
+// may pass. A caller who stopped waiting gets their context's status instead.
+// Links returns its failures for its caller to log, and logs only what it
+// learns about a link, and that Plaid gave no answer about one.
 //
 // # Not built
 //
@@ -247,19 +335,30 @@
 //     tells (AUTH DEFAULT_UPDATE). It is logged as a warning, and nothing here
 //     uses the numbers. Payouts will have to stop using the old ones.
 //   - Rate limiting of the RPCs. IsRateLimited limits only how often banks are
-//     linked. A client that keeps listing a link Plaid does not answer about
-//     has it read each time.
+//     linked. A client that keeps listing or getting a link Plaid does not
+//     answer about has it read each time.
 //   - Removing a user's links when their Flipcash account is deleted.
-//   - Paying out to an account.
+//   - Paying out to an account, which a payout service is to do with Links.
 //
 // # Wiring
 //
 // The parent application creates the two tables (dynamodb.CreateTables), builds
-// a plaid.Client for the environment with its Link settings, a KMS token cipher
-// (kms.NewTokenCipher) over a key used for nothing else, a coinbase.StatusReader
-// over the store and client the Kyc server uses, and registers the service with
-// NewServer. Losing the KMS key, or pointing the cipher at another, makes every
-// stored token unreadable: no link could then be read, or disconnected.
+// a plaid.Client for the environment with its Link settings, and a KMS token
+// cipher (kms.NewTokenCipher) over a key used for nothing else. It builds one
+// Links over the store, the cipher and the client (NewLinks), and registers the
+// service with NewServer on those Links and a coinbase.StatusReader over the
+// store and client the Kyc server uses. Losing the KMS key, or pointing the
+// cipher at another, makes every stored token unreadable: no link could then be
+// read, or disconnected.
+//
+// A payout service is built on the same Links, after them, and attaches itself
+// as their LinkObserver with SetObserver before anything is served. It is told
+// only of what is changed through those Links, so a process builds no second
+// Links over the store, and each server's observer is told of the changes that
+// server makes, a webhook's included, and of no other's. The processor
+// a payout service names must be enabled for Flipcash's Plaid team, under
+// Integrations in Plaid's Dashboard: Plaid refuses it otherwise as a mistake in
+// the setup, which fails the call and is never the user's to repair.
 //
 // It also runs a Worker over the same store, cipher and client, on one server or
 // all of them, so that process needs the Plaid credentials and the right to
@@ -321,30 +420,16 @@ const (
 	// detachedTimeout bounds work that goes on when the client goes away.
 	detachedTimeout = 60 * time.Second
 
-	// defaultReadTimeout is how long reading a link waits for Plaid. It is
-	// short enough that one slow bank does not hold up a list.
-	defaultReadTimeout = 10 * time.Second
-
-	// maxTries bounds how many times an RPC starts over because what it works
+	// maxTries bounds how many times a call starts over because what it works
 	// on was changed under it, which takes the user doing two things at once.
 	maxTries = 5
 )
 
-// ServerOption configures a Server at construction.
-type ServerOption func(*Server)
-
-// WithClock sets the clock that stamps what is stored and judges how old it
-// is. For tests.
-func WithClock(now func() time.Time) ServerOption {
-	return func(s *Server) { s.now = now }
-}
-
-// WithReadTimeout sets how long reading a link waits for Plaid. For tests.
-func WithReadTimeout(timeout time.Duration) ServerOption {
-	return func(s *Server) { s.readTimeout = timeout }
-}
-
 // Server serves the Bank service. See the package comment.
+//
+// It reads and writes links through Links, and keeps to itself only what is
+// the RPCs' and its webhook handler's: who the caller is and may do, and what
+// they are answered.
 type Server struct {
 	log *zap.Logger
 
@@ -352,44 +437,40 @@ type Server struct {
 	accounts account.Store
 	kyc      *coinbase.StatusReader
 
+	links *Links
+	// store, tokens, plaidAPI and now are links', the store observed, so that
+	// every write of a link is told (see LinkObserver).
 	store    Store
 	tokens   TokenCipher
 	plaidAPI plaid.API
-	webhooks *plaid.WebhookVerifier
+	now      func() time.Time
 
-	now         func() time.Time
-	readTimeout time.Duration
+	webhooks *plaid.WebhookVerifier
 
 	bankplaidpb.UnimplementedBankServer
 }
 
-// NewServer returns a Bank server. See "Wiring" in the package comment.
+// NewServer returns a Bank server on links. See "Wiring" in the package
+// comment.
 func NewServer(
 	log *zap.Logger,
 	authz auth.Authorizer,
 	accounts account.Store,
 	kyc *coinbase.StatusReader,
-	store Store,
-	tokens TokenCipher,
-	plaidAPI plaid.API,
-	opts ...ServerOption,
+	links *Links,
 ) *Server {
-	s := &Server{
-		log:         log,
-		authz:       authz,
-		accounts:    accounts,
-		kyc:         kyc,
-		store:       store,
-		tokens:      tokens,
-		plaidAPI:    plaidAPI,
-		now:         time.Now,
-		readTimeout: defaultReadTimeout,
+	return &Server{
+		log:      log,
+		authz:    authz,
+		accounts: accounts,
+		kyc:      kyc,
+		links:    links,
+		store:    links.store,
+		tokens:   links.tokens,
+		plaidAPI: links.plaidAPI,
+		now:      links.now,
+		webhooks: plaid.NewWebhookVerifier(log, links.plaidAPI, links.now),
 	}
-	for _, opt := range opts {
-		opt(s)
-	}
-	s.webhooks = plaid.NewWebhookVerifier(log, plaidAPI, s.now)
-	return s
 }
 
 // StartBankLink returns a link token for linking a new bank.
@@ -443,7 +524,7 @@ func (s *Server) ListBankLinks(ctx context.Context, req *bankplaidpb.ListBankLin
 		return nil, s.failed(ctx, log, "list bank links", err)
 	}
 	now := s.now()
-	links, err = s.readLinks(ctx, log, links, func(l *BankLink) bool { return needsRead(l, now) })
+	links, err = s.links.readLinks(ctx, log, links, func(l *BankLink) bool { return needsRead(l, now) })
 	if err != nil {
 		return nil, s.failed(ctx, log, "list bank links", err)
 	}
@@ -454,6 +535,27 @@ func (s *Server) ListBankLinks(ctx context.Context, req *bankplaidpb.ListBankLin
 		resp.BankLinks = append(resp.BankLinks, link.toProto(now))
 	}
 	return resp, nil
+}
+
+// GetBankLink gets one of the caller's links as ListBankLinks lists it,
+// reading it from Plaid first when ListBankLinks would (see needsRead).
+func (s *Server) GetBankLink(ctx context.Context, req *bankplaidpb.GetBankLinkRequest) (*bankplaidpb.GetBankLinkResponse, error) {
+	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
+	if err != nil {
+		return nil, err
+	}
+	linkID := LinkID(req.BankLinkId.Value)
+	readLog := s.requestLog(userID) // the read names the link itself
+	log := readLog.With(zap.Stringer("bank_link_id", linkID))
+
+	link, err := s.links.getLink(ctx, readLog, userID, linkID, func(l *BankLink) bool { return needsRead(l, s.now()) })
+	if errors.Is(err, ErrLinkNotFound) {
+		// None, gone at Plaid, or removed by the user meanwhile.
+		return &bankplaidpb.GetBankLinkResponse{Result: bankplaidpb.GetBankLinkResponse_NOT_FOUND}, nil
+	} else if err != nil {
+		return nil, s.failed(ctx, log, "get bank link", err)
+	}
+	return &bankplaidpb.GetBankLinkResponse{BankLink: link.toProto(s.now())}, nil
 }
 
 // StartBankUpdate returns a link token for updating one of the caller's links.
@@ -474,8 +576,8 @@ func (s *Server) StartBankUpdate(ctx context.Context, req *bankplaidpb.StartBank
 	var token *plaid.LinkToken
 	link, err := s.store.GetLink(ctx, userID, linkID)
 	if err == nil {
-		token, err = onLink(ctx, s, link, func(link *BankLink) (*plaid.LinkToken, error) {
-			connection, err := s.linkedConnection(ctx, link)
+		token, err = onLink(ctx, s.links, link, func(link *BankLink) (*plaid.LinkToken, error) {
+			connection, err := s.links.linkedConnection(ctx, link)
 			if err != nil {
 				return nil, err
 			}
@@ -485,7 +587,7 @@ func (s *Server) StartBankUpdate(ctx context.Context, req *bankplaidpb.StartBank
 			}
 			token, err := s.plaidAPI.CreateUpdateLinkToken(ctx, model.UserIDString(userID), accessToken, linkPlatform(req.Platform))
 			if findingOf(err) == findingGone {
-				return nil, s.removeGoneLink(ctx, link)
+				return nil, s.links.removeGoneLink(ctx, link)
 			}
 			return token, err
 		})
@@ -521,10 +623,10 @@ func (s *Server) CompleteBankUpdate(ctx context.Context, req *bankplaidpb.Comple
 	var reading linkReading
 	link, err := s.store.GetLink(ctx, userID, linkID)
 	if err == nil && link.DisconnectsAt != nil {
-		link, err = s.store.ClearDisconnect(ctx, userID, linkID, link.ItemID)
+		link, _, err = s.store.ClearDisconnect(ctx, userID, linkID, link.ItemID)
 	}
 	if err == nil {
-		reading, err = s.readLink(ctx, link)
+		reading, err = s.links.readLink(ctx, link)
 	}
 	if err == nil {
 		err = reading.noAnswer
@@ -557,13 +659,13 @@ func (s *Server) RemoveBankLink(ctx context.Context, req *bankplaidpb.RemoveBank
 	}
 	if err == nil {
 		asked := link.ItemID
-		_, err = onLink(work, s, link, func(link *BankLink) (struct{}, error) {
+		_, err = onLink(work, s.links, link, func(link *BankLink) (struct{}, error) {
 			if link.ItemID != asked && ctx.Err() != nil {
 				// They left, and the bank has been linked again since: that is
 				// what they want now.
 				return struct{}{}, ctx.Err()
 			}
-			connection, err := s.linkedConnection(work, link)
+			connection, err := s.links.linkedConnection(work, link)
 			if err != nil {
 				return struct{}{}, err
 			}

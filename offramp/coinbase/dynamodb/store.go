@@ -36,7 +36,8 @@ import (
 //	                       ach_ip_address and ach_user_agent (S, as given),
 //	                       all four or none, and version.
 //	  account#<id hex>     a coinbase.BankAccount: bank_link_id, state (S),
-//	                       payment_method_id, plaid_item_id, refused_by and
+//	                       payment_method_id, plaid_item_id and
+//	                       plaid_account_id, both or neither, refused_by and
 //	                       refusal (S), ach_version_id (S) and ach_agreed_at
 //	                       (never an IP address or user agent),
 //	                       enable_attempt (N), enabling_until, created_at,
@@ -151,6 +152,7 @@ const (
 	attrState           = "state"             // S
 	attrPaymentMethodID = "payment_method_id" // S
 	attrItemID          = "plaid_item_id"     // S
+	attrPlaidAccountID  = "plaid_account_id"  // S
 	attrRefusedBy       = "refused_by"        // S
 	attrRefusal         = "refusal"           // S
 	attrEnableAttempt   = "enable_attempt"    // N
@@ -1157,6 +1159,7 @@ func accountItem(a *coinbase.BankAccount) map[string]types.AttributeValue {
 	})
 	setS(item, attrPaymentMethodID, a.PaymentMethodID)
 	setS(item, attrItemID, a.ItemID)
+	setS(item, attrPlaidAccountID, a.PlaidAccountID)
 	setS(item, attrRefusedBy, string(a.RefusedBy))
 	setS(item, attrRefusal, a.Refusal)
 	setAchVersion(item, a.Ach)
@@ -1174,6 +1177,7 @@ func accountFromItem(item map[string]types.AttributeValue) (*coinbase.BankAccoun
 		State:           coinbase.BankAccountState(d.str(attrState)),
 		PaymentMethodID: d.optionalStr(attrPaymentMethodID),
 		ItemID:          d.optionalStr(attrItemID),
+		PlaidAccountID:  d.optionalStr(attrPlaidAccountID),
 		RefusedBy:       coinbase.RefusedBy(d.optionalStr(attrRefusedBy)),
 		Refusal:         d.optionalStr(attrRefusal),
 		Ach:             d.achVersion(),

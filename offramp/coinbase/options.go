@@ -79,7 +79,7 @@ func (s *Server) payoutOptions(ctx context.Context, log *zap.Logger, userID *com
 	}
 	for _, link := range links {
 		for _, account := range link.Accounts {
-			options.BankAccounts = append(options.BankAccounts, payoutAccountProto(link, account, accountState(byID[account.ID], link)))
+			options.BankAccounts = append(options.BankAccounts, payoutAccountProto(link, account, accountState(byID[account.ID], link, account)))
 		}
 	}
 	if address := s.readyDepositAddress(ctx, log, user); address != "" {
@@ -136,16 +136,17 @@ func (s *Server) readyDepositAddress(ctx context.Context, log *zap.Logger, user 
 }
 
 // accountState is where one of a user's linked accounts stands for payouts,
-// from its record here, nil for none, and the link it is on as Flipcash holds
-// it (see "Payout options" in the package comment). It is the one place that
-// is decided, for whatever shows an account's status or checks it.
-func accountState(record *BankAccount, link *bankplaid.BankLink) BankAccountState {
+// from its record here, nil for none, and the account and the link it is on
+// as Flipcash holds them (see "Payout options" in the package comment). It is
+// the one place that is decided, for whatever shows an account's status or
+// checks it.
+func accountState(record *BankAccount, link *bankplaid.BankLink, account *bankplaid.BankAccount) BankAccountState {
 	if record == nil {
 		return BankAccountNotEnabled
 	}
 	switch record.State {
 	case BankAccountEnabled, BankAccountNeedsRepair, BankAccountRelinkRequired:
-		if record.ItemID != link.ItemID {
+		if record.ItemID != link.ItemID || record.PlaidAccountID != account.PlaidAccountID {
 			return BankAccountNotEnabled
 		}
 	}

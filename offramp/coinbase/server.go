@@ -32,22 +32,28 @@
 // (bankplaid.Links.GetLinks), with no call to Plaid however old a link is. It
 // lists every account of every link, in the order ListBankLinks lists them,
 // with a status worked out from the account's record here, if there is one,
-// and the link it is on (accountState):
+// and the account and the link it is on as Flipcash holds them
+// (accountState). An account's processor token is of the Plaid connection
+// (Item) its link runs on now and Plaid's ID of the account there, so a record
+// made with both (BankAccount.ItemID is the link's ItemID, and
+// BankAccount.PlaidAccountID the account's PlaidAccountID) is of the
+// account's current token:
 //
 //   - no record, or one not enabled: NOT_ENABLED;
-//   - enabled, with a payment method made on the connection the link runs on
-//     now (BankAccount.ItemID is the link's ItemID): ENABLED;
-//   - enabled, needing repair or to be linked again, on another connection
-//     (BankAccount.ItemID is not the link's): NOT_ENABLED. The user linked
-//     the bank again since, which carried the link over to a new connection,
-//     and the payment method was made with a processor token of the old one,
-//     which stops working once that is removed at Plaid, or the old one is
-//     the connection the account could not be enabled on;
-//   - needing repair, on the link's connection: NEEDS_REPAIR;
-//   - to be linked again, on the link's connection: RELINK_REQUIRED (see
+//   - enabled, with a payment method of the current token: ENABLED;
+//   - enabled, needing repair or to be linked again, of another token:
+//     NOT_ENABLED. The user linked the bank again since, which carried the
+//     link over to a new connection, or Plaid gave the account another ID on
+//     the same connection, as it may at a bank with tokenized account
+//     numbers, while bank linking kept the account's ID
+//     (bankplaid.ReconcileAccounts). The payment method was made with the old
+//     token, which stops working, or the old token is the one the account
+//     could not be enabled with;
+//   - needing repair, of the current token: NEEDS_REPAIR;
+//   - to be linked again, of the current token: RELINK_REQUIRED (see
 //     "Linking the bank again");
-//   - refused: REFUSED, whatever the connection, since what was refused is
-//     the account itself.
+//   - refused: REFUSED, whatever the token, since what was refused is the
+//     account itself.
 //
 // A record of an account that no link holds any more is not listed: the
 // account upkeep, not built yet, deletes it. The ACH authorization and the
@@ -156,16 +162,19 @@
 // Under the lease:
 //
 //  1. The user's account at Coinbase and its deposit address, each made once
-//     per user (see "The user's Coinbase account"). An account Coinbase is not
+//     per user (see "The user's Coinbase account"): KYC_REQUIRED when Coinbase
+//     does not hold the user verified for either. An account Coinbase is not
 //     ready to make the address for fails the RPC with Unavailable.
 //  2. A processor token for the account, from Plaid's coinbase processor
 //     (bankplaid.Links.CreateProcessorToken), on the connection its link runs
-//     on now: NOT_FOUND when Plaid reports the account or its link gone, which
-//     bank linking removes first; BANK_LINK_NEEDS_ACTION when Plaid reports a
-//     problem with the link or its bank, which bank linking records on the
-//     link, the account's status unchanged; and ACCOUNT_REFUSED when Plaid
-//     will not let Coinbase reach the account, recorded as refused by Plaid
-//     with the code refusalNoProcessorToken. Any other failure fails the RPC.
+//     on now, for the ID Plaid gives the account there now (the token's
+//     ItemID and PlaidAccountID): NOT_FOUND when Plaid reports the account or
+//     its link gone, which bank linking removes first; BANK_LINK_NEEDS_ACTION
+//     when Plaid reports a problem with the link or its bank, which bank
+//     linking records on the link, the account's status unchanged; and
+//     ACCOUNT_REFUSED when Plaid will not let Coinbase reach the account,
+//     recorded as refused by Plaid with the code refusalNoProcessorToken. Any
+//     other failure fails the RPC.
 //  3. A payment method (payments.Client.CreatePaymentMethod) for the
 //     customer, from the token, with the ACH authorization the user's latest
 //     agreement records: its version, when they agreed, and the IP address and
@@ -175,8 +184,9 @@
 // What Coinbase answers the payment method with:
 //
 //   - the payment method: recorded as the account's (Store.FinishEnable),
-//     with the Item the token was made on, and the version of the agreement,
-//     and answered OK with the caller's options (see "Payout options"), which
+//     with the Item the token was made on and the account's Plaid ID there,
+//     and the version of the agreement, and answered OK with the caller's
+//     options (see "Payout options"), which
 //     show the account ENABLED, and the deposit address once it is active. A
 //     payment method Coinbase makes is expected to be active.
 //     Should one not be, it is recorded and answered all the same, as the
@@ -184,17 +194,35 @@
 //     once (Store.NudgeBankAccount, best effort) for the account upkeep, which
 //     deals with a payment method Coinbase cannot use as with any other; and
 //     it is logged as a warning;
-//   - account_verification_failed, processor_token_rejected or
-//     unsupported_account: the account is recorded as refused by Coinbase,
-//     with the error type as the code, and answered ACCOUNT_REFUSED;
+//   - account_verification_failed or unsupported_account: the account is
+//     recorded as refused by Coinbase, with the error type as the code, and
+//     answered ACCOUNT_REFUSED;
+//   - processor_token_rejected: the token did not reach the account, which
+//     Plaid may know the reason for. The token's link is read from Plaid
+//     again (bankplaid.Links.ReadLink), which records on the link what Plaid
+//     says. NOT_FOUND when the link or the account is gone, which the read
+//     removes; BANK_LINK_NEEDS_ACTION when Plaid reports a problem with the
+//     link or its bank (bankplaid.BankLink.HasProblem), the account's status
+//     unchanged. When the link has moved on from the token, to another Item,
+//     or Plaid has given the account another ID, as when the user linked the
+//     bank again during the enable, the RPC fails with Aborted, logged as
+//     information, with nothing recorded: the client retries, as after any
+//     gRPC error, and the retry asks with a token of the link as it now
+//     stands. Only when the link is fine and still the token's is the
+//     account recorded as refused by Coinbase, with the error type as the
+//     code, and answered ACCOUNT_REFUSED. A read Plaid gives no answer to, or
+//     one that fails, fails the RPC, with nothing recorded;
 //   - already_exists: the token made a payment method that was never
 //     recorded (see "Orphan payment methods"), so the account cannot be
-//     enabled on the token's connection. It is recorded as to be linked
-//     again on the token's Item (see "Linking the bank again"), logged as a
-//     warning, and answered RELINK_REQUIRED;
+//     enabled with the token. It is recorded as to be linked again, with the
+//     token's Item and Plaid account ID (see "Linking the bank again"),
+//     logged as a warning, and answered RELINK_REQUIRED;
 //   - customer_not_authorized: KYC_REQUIRED, with nothing recorded. Coinbase no
 //     longer holds the user verified, whatever their status said a moment
 //     before;
+//   - idempotency_error: Coinbase holds the key for another request, which
+//     the key is made never to be (see "Idempotency keys"). The RPC fails,
+//     with nothing recorded, logged as a warning of its own that says so;
 //   - link_provider_not_enabled_for_entity or invalid_request: a fault of the
 //     deployment or of this server. The RPC fails, with nothing recorded;
 //   - any other failure: the RPC fails, with nothing recorded. One that may
@@ -274,8 +302,14 @@
 // Unavailable, logged as information, with nothing recorded of the bank
 // account and its lease let go of; the Coinbase account stays recorded. The
 // client tries again, as after any gRPC error, and once a minute has passed
-// asks under a new key, which Coinbase judges afresh. Any other failure of the
-// address fails the RPC.
+// asks under a new key, which Coinbase judges afresh. An address refused
+// customer_not_authorized, as when Coinbase stops holding the user verified
+// after their account was made, is answered KYC_REQUIRED, as the account
+// would be, logged as information, with nothing recorded of the bank account
+// and its lease let go of; the Coinbase account stays recorded. Coinbase
+// remembers the refusal under the minute's key, so an enable within the
+// minute is refused again, and one after it is judged afresh. Any other
+// failure of the address fails the RPC.
 //
 // # Idempotency keys
 //
@@ -292,17 +326,20 @@
 //     within a minute, where under a key kept for the user it would be
 //     remembered for as long as Coinbase keeps the key, 24 hours;
 //   - for the payment method, the bank account's ID, the Plaid Item its
-//     processor token was made on, hashed, and the time of the user's
-//     agreement sent with it, as 8 bytes of Unix nanoseconds
-//     (paymentMethodKey). Those fix the request: Plaid gives the same token
-//     for an account on one Item each time, and the agreement's time stands
-//     for the whole of it, version, IP address and user agent, since a
-//     user's agreement is replaced only by a later one, whole (see
-//     Store.RecordAchAgreement). So every try of the same request, in one
-//     enable or a later one, is sent under the same key, and one whose
-//     answer was lost gets from Coinbase the payment method it made; and a
-//     request that differs, on a new Item or with a new agreement, has a key
-//     of its own, as Coinbase requires.
+//     processor token was made on and Plaid's ID of the account there, each
+//     hashed, and the time of the user's agreement sent with it, as 8 bytes
+//     of Unix nanoseconds (paymentMethodKey). Those fix the request: Plaid
+//     gives the same token for an account each time while it keeps both its
+//     Item and its ID there, and the agreement's time stands for the whole
+//     of it, version, IP address and user agent, since a user's agreement is
+//     replaced only by a later one, whole (see Store.RecordAchAgreement). So
+//     every try of the same request, in one enable or a later one, is sent
+//     under the same key, and one whose answer was lost gets from Coinbase
+//     the payment method it made; and a request that differs, on a new Item,
+//     under a new Plaid account ID or with a new agreement, has a key of its
+//     own, as Coinbase requires. Coinbase refusing the key all the same
+//     (idempotency_error) says the key is made wrong: the RPC fails, and a
+//     warning says so (see "Enabling a bank account").
 //
 // # Orphan payment methods
 //
@@ -318,49 +355,57 @@
 // Coinbase then refuses the token, which makes one payment method only, as
 // already_exists: the payment method is an orphan, which payouts never use,
 // since they pay only the payment method recorded, and the account cannot be
-// enabled until its bank is linked again, on a new Item, with a new token. The
-// enable records the account so (see "Linking the bank again"), logs a
-// warning, and answers RELINK_REQUIRED.
+// enabled until it has a new token: until its bank is linked again, on a new
+// Item, or Plaid gives the account another ID. The enable records the account
+// so (see "Linking the bank again"), logs a warning, and answers
+// RELINK_REQUIRED.
 //
 // The account upkeep, not built yet, is to delete orphans, but only those of
-// a token that is dead already: of an account no longer linked, or linked
-// again on another Item. It never deletes a payment method made from the
-// token of the Item an account is linked on now, recorded or not: Coinbase
-// refuses a token whose payment method was deleted for good, so that account
-// could never be enabled again on that Item.
+// a token that is dead already: of an account no longer linked, linked again
+// on another Item, or given another ID by Plaid. It never deletes a payment
+// method made from the token an account has now, of the Item its link runs on
+// now and the Plaid account ID it has there, recorded or not: Coinbase refuses
+// a token whose payment method was deleted for good, so that account could
+// never be enabled again with that token.
 //
 // # Linking the bank again
 //
 // A processor token backs one payment method at Coinbase for good, and Plaid
 // gives the same token for an account each time while its link stays on the
-// same Item. So once Coinbase cannot use an account's payment method for good,
-// or the account's token made a payment method that was never recorded, the
-// account cannot be enabled on that Item again. It is RELINK_REQUIRED
-// (BankAccountRelinkRequired), recorded with the Item (BankAccount.ItemID),
-// and enabling it is answered RELINK_REQUIRED at once (see "Enabling a bank
-// account"), until the user links the bank again (see StartBankLink). That
-// makes a new Item, with new tokens, and bank linking carries the link and
-// its accounts over to it, keeping their IDs: the account is then NOT_ENABLED,
-// as is every other account of the bank enabled on the old Item, and is
-// enabled as after any link, with a new payment method. Nothing is
-// written when the bank is linked again: the status is worked out from the
-// Item recorded (see "Payout options").
+// same Item and Plaid keeps the account's ID there. So once Coinbase cannot
+// use an account's payment method for good, or the account's token made a
+// payment method that was never recorded, the account cannot be enabled with
+// that token again. It is RELINK_REQUIRED (BankAccountRelinkRequired),
+// recorded with the token's Item and Plaid account ID (BankAccount.ItemID and
+// PlaidAccountID), and enabling it is answered RELINK_REQUIRED at once (see
+// "Enabling a bank account"), until the user links the bank again (see
+// StartBankLink). That makes a new Item, with new tokens, and bank linking
+// carries the link and its accounts over to it, keeping their IDs: the account
+// is then NOT_ENABLED, as is every other account of the bank enabled on the
+// old Item, and is enabled as after any link, with a new payment method.
+// Should Plaid give the account another ID on the same Item first, as it may
+// at a bank with tokenized account numbers, the account has a new token
+// there, and is NOT_ENABLED and enabled again the same way. Nothing is written
+// when either happens: the status is worked out from the Item and Plaid
+// account ID recorded (see "Payout options").
 //
 // An enable records it when Coinbase answers already_exists (see "Orphan
-// payment methods"), on the token's Item, with no payment method. The account
-// upkeep, not built yet, is to record it for an account whose payment method
-// Coinbase will never use again, as when it still cannot while the link has
-// no problem, on the payment method's Item, keeping it.
+// payment methods"), with the token's Item and Plaid account ID, with no
+// payment method. The account upkeep, not built yet, is to record it for an
+// account whose payment method Coinbase will never use again, as when it
+// still cannot while the link has no problem, with the payment method's Item
+// and Plaid account ID, keeping it.
 //
-// An account on the Item its link runs on now, with a payment method made
-// there, is never made NOT_ENABLED: the upkeep moves it to ENABLED,
-// NEEDS_REPAIR or RELINK_REQUIRED only. An enable of it would send the same
-// token, and Coinbase answers a request sent again under its key with the
-// payment method it made, so it could record ENABLED again a payment method
-// Coinbase cannot use. The store refuses an account not enabled that keeps a
-// payment method (see BankAccount.Validate); one whose payment method was
-// dropped it cannot tell from one never enabled, since it does not know the
-// link's Item, so the rest of the rule is the upkeep's.
+// An account with a payment method made from the token it has now, of the
+// Item its link runs on now and the Plaid account ID it has there, is never
+// made NOT_ENABLED: the upkeep moves it to ENABLED, NEEDS_REPAIR or
+// RELINK_REQUIRED only. An enable of it would send the same token, and
+// Coinbase answers a request sent again under its key with the payment method
+// it made, so it could record ENABLED again a payment method Coinbase cannot
+// use. The store refuses an account not enabled that keeps a payment method
+// (see BankAccount.Validate); one whose payment method was dropped it cannot
+// tell from one never enabled, since it does not know the link's Item or the
+// account's Plaid ID, so the rest of the rule is the upkeep's.
 //
 // # Payouts
 //
@@ -391,9 +436,10 @@
 //
 // Every failure of an RPC is Internal and logged as a warning, with the
 // caller's user ID and, where there is one, the payout's or the bank account's
-// ID, but for an enabling lease held, which is Aborted (see "Enabling a bank
+// ID, but for an enabling lease held and a processor token whose link moved on
+// from it during the enable, which are Aborted (see "Enabling a bank
 // account"), and a deposit address that cannot be had yet, which is
-// Unavailable (see "The user's Coinbase account"); both are logged as
+// Unavailable (see "The user's Coinbase account"); all three are logged as
 // information. A request the server refuses is InvalidArgument: AuthorizeAch
 // without a user agent it can record (see "The ACH authorization"), and
 // ListPayouts with a paging token it did not give (see "Payouts"). A caller
@@ -648,7 +694,12 @@ func (s *Server) failed(ctx context.Context, log *zap.Logger, what string, err e
 	if !errors.Is(ended, context.Canceled) || !errors.Is(err, context.Canceled) {
 		log.Warn("Failed to "+what, zap.Error(err))
 	}
-	if ended != nil {
+	return failure(ctx, what)
+}
+
+// failure is failed's gRPC error, for a failure logged in its own words.
+func failure(ctx context.Context, what string) error {
+	if ended := ctx.Err(); ended != nil {
 		return status.FromContextError(ended).Err()
 	}
 	return status.Error(codes.Internal, "failed to "+what)

@@ -133,8 +133,7 @@ func (b *Links) processorTokenOn(ctx context.Context, log *zap.Logger, link *Ban
 			return nil, err
 		}
 		log.Info("Plaid reported a problem with a bank link when making a processor token", zap.Error(callErr))
-		switch findingOf(recorded.ItemError.Err()) {
-		case findingProblem, findingBankDown:
+		if recorded.HasProblem() {
 			return nil, ErrLinkNeedsAction
 		}
 		// A read started after this call found the link working, so what
@@ -173,8 +172,7 @@ func (b *Links) refusedAccount(ctx context.Context, link *BankLink, account *Ban
 		// ReconcileAccounts): it is asked for under that one.
 		return ErrLinkChanged
 	}
-	switch findingOf(reading.link.ItemError.Err()) {
-	case findingProblem, findingBankDown:
+	if reading.link.HasProblem() {
 		return ErrLinkNeedsAction
 	}
 	return ErrAccountRefused

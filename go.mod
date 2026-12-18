@@ -16,7 +16,7 @@ require (
 	github.com/aws/smithy-go v1.30.1
 	github.com/buckket/go-blurhash v1.1.0
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261218170121-e5ff53b049ae
+	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261218182001-e64a259c3f1f
 	github.com/code-payments/ocp-protobuf-api v1.20.2-0.20261213235417-9c9eb8ca053b
 	github.com/code-payments/ocp-server v1.31.1-0.20261214152842-b6e8f6a35f12
 	github.com/devsisters/go-applereceipt v0.0.0-20240805020915-fa22a0160fc2

@@ -38,9 +38,11 @@ const (
 	// MaxStepLength is the longest Payout.Step, in bytes.
 	MaxStepLength = 64
 
-	// MaxItemIDLength is the longest Plaid Item ID kept, in bytes. Plaid's are
-	// far shorter; bank linking takes any it is given.
-	MaxItemIDLength = 256
+	// MaxItemIDLength is the longest Plaid Item ID kept, in bytes, and
+	// MaxPlaidAccountIDLength the longest Plaid account ID. Plaid's are far
+	// shorter; bank linking takes any it is given.
+	MaxItemIDLength         = 256
+	MaxPlaidAccountIDLength = 256
 
 	// MaxUserAgentLength is the longest user agent kept with an ACH
 	// agreement, in bytes: far more than an app's or a browser's, and short
@@ -343,9 +345,11 @@ const (
 	// for now.
 	BankAccountNeedsRepair BankAccountState = "needs_repair"
 	// BankAccountRelinkRequired cannot be enabled on the Plaid connection of
-	// its ItemID, ever: Coinbase can never use its payment method from there,
-	// or that connection's processor token made a payment method that was
-	// never recorded. Its bank has to be linked again, on a new connection.
+	// its ItemID under its PlaidAccountID, ever: Coinbase can never use its
+	// payment method from there, or the processor token of the account there
+	// made a payment method that was never recorded. Its bank has to be linked
+	// again, on a new connection, unless Plaid gives the account another ID
+	// on the same one first.
 	BankAccountRelinkRequired BankAccountState = "relink_required"
 )
 
@@ -388,29 +392,36 @@ type BankAccount struct {
 	// never kept while it is BankAccountNotEnabled.
 	PaymentMethodID string
 
-	// ItemID is the Plaid connection (Item) the payment method was made on:
-	// the bankplaid.ProcessorToken.ItemID of the enable that made it. It is
-	// set while PaymentMethodID is, and goes with it: an enable sets both, a
-	// later one replaces both, a refusal keeps both, and only an update
-	// dropping the payment method drops it, which it must.
+	// ItemID is the Plaid connection (Item) the payment method was made on,
+	// and PlaidAccountID Plaid's ID of the account there: the
+	// bankplaid.ProcessorToken.ItemID and PlaidAccountID of the enable that
+	// made it, which name the token. Both are set while PaymentMethodID is,
+	// and go with it: an enable sets all three, a later one replaces all
+	// three, a refusal keeps them, and only an update dropping the payment
+	// method drops the two, which it must.
 	//
-	// The one other account that has it is BankAccountRelinkRequired, which
+	// The one other account that has them is BankAccountRelinkRequired, which
 	// always does, with or without a payment method: the connection the
-	// account cannot be enabled on, whose processor token made a payment
-	// method Coinbase can never use, or one never recorded. A payment method
-	// such an account keeps was made there, so an enable that finds it must be
-	// linked again from another connection drops the one it had, and a
-	// refusal of one with no payment method drops the connection.
+	// account cannot be enabled on, and its ID there, whose processor token
+	// made a payment method Coinbase can never use, or one never recorded. A
+	// payment method such an account keeps was made from that token, so an
+	// enable that finds it must be linked again from another token drops the
+	// one it had, and a refusal of one with no payment method drops the two.
 	//
-	// It is what tells that the account must be enabled again after its link
-	// moved to another connection, as a link carried over does while keeping
-	// its ID: the payment method was made with a token of the old connection.
-	// A reader compares it with the link's current bankplaid.BankLink.ItemID;
-	// an enabled account whose ItemID is not the link's is to be enabled
-	// again before it is paid, and so is one that had to be linked again. An
-	// Item ID is an identifier, not a secret, and is kept in plain text as
-	// bank linking keeps it.
-	ItemID string
+	// They are what tells that the account must be enabled again after its
+	// token changed: when its link moved to another connection, as a link
+	// carried over does while keeping its ID, or when Plaid gave the account
+	// another ID on the same connection, as it may at a bank with tokenized
+	// account numbers, while bank linking keeps the account's ID (see
+	// bankplaid.ReconcileAccounts). Either way the payment method was made
+	// with a token that stops working. A reader compares them with the link's
+	// current bankplaid.BankLink.ItemID and the account's current
+	// bankplaid.SharedAccount.PlaidAccountID; an enabled account with either
+	// not the link's is to be enabled again before it is paid, and so is one
+	// that had to be linked again. Both are identifiers, not secrets, and are
+	// kept in plain text as bank linking keeps them.
+	ItemID         string
+	PlaidAccountID string
 
 	// RefusedBy and Refusal are set exactly while the account is
 	// BankAccountRefused: who refused it, and a short code saying why, at most
@@ -487,6 +498,8 @@ func (a *BankAccount) Validate() error {
 		return fmt.Errorf("%w: a bank account not enabled keeps no payment method", ErrInvalidRecord)
 	case (a.ItemID != "") != (a.PaymentMethodID != "" || a.State == BankAccountRelinkRequired):
 		return fmt.Errorf("%w: a bank account has a plaid item id exactly while it has a payment method or must be linked again", ErrInvalidRecord)
+	case (a.PlaidAccountID != "") != (a.ItemID != ""):
+		return fmt.Errorf("%w: a bank account has a plaid account id exactly while it has a plaid item id", ErrInvalidRecord)
 	case a.State == BankAccountEnabled && a.Ach == nil:
 		return fmt.Errorf("%w: enabled bank account has no ach agreement", ErrInvalidRecord)
 	case refused != (a.RefusedBy != "") || refused != (a.Refusal != ""):
@@ -502,7 +515,7 @@ func (a *BankAccount) Validate() error {
 		}
 	}
 	if a.ItemID != "" {
-		if err := validateItemID(a.ItemID); err != nil {
+		if err := validateConnection(a.ItemID, a.PlaidAccountID); err != nil {
 			return err
 		}
 	}
@@ -543,17 +556,19 @@ func (a *BankAccount) TakeLease(linkID bankplaid.LinkID, now, until time.Time) (
 // EnableOutcome is what an enable learned of a bank account, one of three:
 //
 //   - that Coinbase enabled it, with PaymentMethodID, the ItemID of the Plaid
-//     connection it was made on (see BankAccount.ItemID) and Ach, the version
-//     of the user's agreement it was enabled under (AchAgreement.Version);
+//     connection it was made on and the PlaidAccountID of the account there
+//     (see BankAccount.ItemID), and Ach, the version of the user's agreement
+//     it was enabled under (AchAgreement.Version);
 //   - that it was refused, with RefusedBy and Refusal;
 //   - or that its bank must be linked again (RelinkRequired), with the
-//     ItemID of the connection whose processor token made a payment method
-//     that was never recorded (see BankAccountRelinkRequired).
+//     ItemID and PlaidAccountID of the processor token that made a payment
+//     method that was never recorded (see BankAccountRelinkRequired).
 //
 // Exactly one of the three is set.
 type EnableOutcome struct {
 	PaymentMethodID string
 	ItemID          string
+	PlaidAccountID  string
 	Ach             AchVersion
 
 	RefusedBy RefusedBy
@@ -576,20 +591,20 @@ func (o *EnableOutcome) Validate() error {
 	case kinds != 1:
 		return fmt.Errorf("%w: an enable outcome is enabled, refused or relink required", ErrInvalidRecord)
 	case refused:
-		if o.Ach != (AchVersion{}) || o.ItemID != "" {
-			return fmt.Errorf("%w: a refusal has no ach agreement or plaid item id", ErrInvalidRecord)
+		if o.Ach != (AchVersion{}) || o.ItemID != "" || o.PlaidAccountID != "" {
+			return fmt.Errorf("%w: a refusal has no ach agreement, plaid item id or plaid account id", ErrInvalidRecord)
 		}
 		return validateRefusal(o.RefusedBy, o.Refusal)
 	case o.RelinkRequired:
 		if o.Ach != (AchVersion{}) {
 			return fmt.Errorf("%w: a relink required outcome has no ach agreement", ErrInvalidRecord)
 		}
-		return validateItemID(o.ItemID)
+		return validateConnection(o.ItemID, o.PlaidAccountID)
 	}
 	if err := validateCoinbaseID("payment method id", o.PaymentMethodID); err != nil {
 		return err
 	}
-	if err := validateItemID(o.ItemID); err != nil {
+	if err := validateConnection(o.ItemID, o.PlaidAccountID); err != nil {
 		return err
 	}
 	return o.Ach.Validate()
@@ -611,27 +626,29 @@ func (a *BankAccount) FinishEnable(version uint64, outcome *EnableOutcome, now t
 	case outcome.PaymentMethodID != "":
 		ach := outcome.Ach
 		out.State = BankAccountEnabled
-		out.PaymentMethodID, out.ItemID = outcome.PaymentMethodID, outcome.ItemID
+		out.PaymentMethodID, out.ItemID, out.PlaidAccountID = outcome.PaymentMethodID, outcome.ItemID, outcome.PlaidAccountID
 		out.Ach = &ach
 		out.RefusedBy, out.Refusal = "", ""
 	case outcome.RelinkRequired:
-		// The account cannot be enabled on the outcome's connection. A
-		// payment method of an earlier enable is kept only if it was made
-		// there; one made on another connection goes, being of a token that
-		// is dead or soon will be. The agreement it was enabled under is kept.
+		// The account cannot be enabled with the outcome's token. A payment
+		// method of an earlier enable is kept only if it was made from that
+		// token: on the same connection, under the same Plaid account ID. One
+		// made from another goes, being of a token that is dead or soon will
+		// be. The agreement it was enabled under is kept.
 		out.State = BankAccountRelinkRequired
-		if out.ItemID != outcome.ItemID {
-			out.PaymentMethodID, out.ItemID = "", outcome.ItemID
+		if out.ItemID != outcome.ItemID || out.PlaidAccountID != outcome.PlaidAccountID {
+			out.PaymentMethodID, out.ItemID, out.PlaidAccountID = "", outcome.ItemID, outcome.PlaidAccountID
 		}
 		out.RefusedBy, out.Refusal = "", ""
 	default:
-		// The payment method of an earlier enable, and the connection it was
-		// made on, are kept; the connection of an account that had to be
-		// linked again with no payment method is not, being of nothing.
+		// The payment method of an earlier enable, and the connection and
+		// Plaid account ID it was made with, are kept; those of an account
+		// that had to be linked again with no payment method are not, being
+		// of nothing.
 		out.State = BankAccountRefused
 		out.RefusedBy, out.Refusal = outcome.RefusedBy, outcome.Refusal
 		if out.PaymentMethodID == "" {
-			out.ItemID = ""
+			out.ItemID, out.PlaidAccountID = "", ""
 		}
 	}
 	out.EnablingUntil = nil
@@ -657,21 +674,22 @@ func (a *BankAccount) ReleaseLease(version uint64, now time.Time) (*BankAccount,
 // and whether there is anything to write (see Store.UpdateBankAccount).
 //
 // update is the account as the caller read it, at its Version and with its
-// Nudges, with changes made to its State, PaymentMethodID, ItemID, Ach,
-// RefusedBy and Refusal, and its due time. ErrStale is returned when its
-// Version is not a's. Nothing else of it may change: its keys and CreatedAt
-// are fixed, the lease and EnableAttempt are the lease methods', and only
-// FinishEnable refuses an account, so update cannot make one refused, or
-// change its refusal. Its ItemID changes only with its PaymentMethodID, being
-// that payment method's: so update makes an account BankAccountRelinkRequired
-// only on the connection of a payment method it has or is given, and one an
-// enable found must be linked again, with no payment method, keeps its
-// connection until it is given one. An account moved to BankAccountNotEnabled
-// drops its payment method, which one not enabled never keeps (see "Linking
-// the bank again" in the package comment for when the move is wrong, which
-// the account alone cannot tell). Its UpdatedAt is the store's, and is not
-// looked at; its Nudges are the store's too, and must be those it was read
-// with, which tell whether it was nudged since.
+// Nudges, with changes made to its State, PaymentMethodID, ItemID,
+// PlaidAccountID, Ach, RefusedBy and Refusal, and its due time. ErrStale is
+// returned when its Version is not a's. Nothing else of it may change: its
+// keys and CreatedAt are fixed, the lease and EnableAttempt are the lease
+// methods', and only FinishEnable refuses an account, so update cannot make
+// one refused, or change its refusal. Its ItemID and PlaidAccountID change
+// only with its PaymentMethodID, being that payment method's: so update makes
+// an account BankAccountRelinkRequired only with the token of a payment
+// method it has or is given, and one an enable found must be linked again,
+// with no payment method, keeps its connection and Plaid account ID until it
+// is given one. An account moved to BankAccountNotEnabled drops its payment
+// method, which one not enabled never keeps (see "Linking the bank again" in
+// the package comment for when the move is wrong, which the account alone
+// cannot tell). Its UpdatedAt is the store's, and is not looked at; its
+// Nudges are the store's too, and must be those it was read with, which tell
+// whether it was nudged since.
 //
 // The due time is update's, unless the account was nudged after update was
 // read, which a's Nudges tell: it is then the earlier of update's and a's, and
@@ -693,18 +711,19 @@ func (a *BankAccount) Update(update *BankAccount, now time.Time) (*BankAccount, 
 		return nil, false, fmt.Errorf("%w: the enabling lease is not updated", ErrInvalidRecord)
 	case update.State == BankAccountRefused && (a.State != BankAccountRefused || update.RefusedBy != a.RefusedBy || update.Refusal != a.Refusal):
 		return nil, false, fmt.Errorf("%w: only an enable refuses a bank account", ErrInvalidRecord)
-	case update.PaymentMethodID == a.PaymentMethodID && update.ItemID != a.ItemID:
-		return nil, false, fmt.Errorf("%w: a plaid item id changes only with its payment method", ErrInvalidRecord)
+	case update.PaymentMethodID == a.PaymentMethodID && (update.ItemID != a.ItemID || update.PlaidAccountID != a.PlaidAccountID):
+		return nil, false, fmt.Errorf("%w: a plaid item id and account id change only with their payment method", ErrInvalidRecord)
 	}
 
 	out := a.Clone()
 	out.State = update.State
-	out.PaymentMethodID, out.ItemID = update.PaymentMethodID, update.ItemID
+	out.PaymentMethodID, out.ItemID, out.PlaidAccountID = update.PaymentMethodID, update.ItemID, update.PlaidAccountID
 	out.RefusedBy, out.Refusal = update.RefusedBy, update.Refusal
 	out.Ach = cloneAch(update.Ach)
 	changed := out.State != a.State ||
 		out.PaymentMethodID != a.PaymentMethodID ||
 		out.ItemID != a.ItemID ||
+		out.PlaidAccountID != a.PlaidAccountID ||
 		out.RefusedBy != a.RefusedBy ||
 		out.Refusal != a.Refusal ||
 		!sameAch(out.Ach, a.Ach)
@@ -1377,12 +1396,15 @@ func validateRefusal(by RefusedBy, code string) error {
 	return nil
 }
 
-// validateItemID reports whether id can be kept as a Plaid Item ID. Bank
-// linking takes any that is not empty; it is bounded here, and must be UTF-8,
-// to be stored.
-func validateItemID(id string) error {
-	if id == "" || len(id) > MaxItemIDLength || !utf8.ValidString(id) {
+// validateConnection reports whether itemID and plaidAccountID can be kept as
+// a Plaid Item ID and the ID of an account on it. Bank linking takes any that
+// is not empty; each is bounded here, and must be UTF-8, to be stored.
+func validateConnection(itemID, plaidAccountID string) error {
+	if itemID == "" || len(itemID) > MaxItemIDLength || !utf8.ValidString(itemID) {
 		return fmt.Errorf("%w: plaid item id is empty or over %d bytes of utf-8", ErrInvalidRecord, MaxItemIDLength)
+	}
+	if plaidAccountID == "" || len(plaidAccountID) > MaxPlaidAccountIDLength || !utf8.ValidString(plaidAccountID) {
+		return fmt.Errorf("%w: plaid account id is empty or over %d bytes of utf-8", ErrInvalidRecord, MaxPlaidAccountIDLength)
 	}
 	return nil
 }

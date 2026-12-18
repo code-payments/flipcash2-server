@@ -51,6 +51,20 @@ func nextAction(l *BankLink, now time.Time) bankplaidpb.BankLink_NextAction {
 	return bankplaidpb.BankLink_NONE
 }
 
+// HasProblem reports whether Plaid last reported a problem with the link's
+// connection or its bank (ItemError), which its next action then says what
+// the user does about: what CreateProcessorToken answers ErrLinkNeedsAction
+// for. It is for another service that reads a link (ReadLink) and judges it
+// as a processor token would be judged. A link Plaid last gave no answer
+// about (Unreachable) is not known to have one.
+func (l *BankLink) HasProblem() bool {
+	switch findingOf(l.ItemError.Err()) {
+	case findingProblem, findingBankDown:
+		return true
+	}
+	return false
+}
+
 // relinkBy is when the link is expected to stop working, nil when that is not
 // known: when the user's consent ends, or when Plaid has announced it will
 // disconnect the link, whichever is sooner.

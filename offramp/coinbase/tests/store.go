@@ -132,22 +132,26 @@ func versionAt(d time.Duration) coinbase.AchVersion {
 }
 
 // enabledWith is an enable's outcome with the payment method, made on a new
-// Plaid connection.
+// Plaid connection, under a new Plaid account ID.
 func enabledWith(paymentMethodID string, ach coinbase.AchVersion) *coinbase.EnableOutcome {
-	return &coinbase.EnableOutcome{PaymentMethodID: paymentMethodID, ItemID: newItemID(), Ach: ach}
+	return &coinbase.EnableOutcome{PaymentMethodID: paymentMethodID, ItemID: newItemID(), PlaidAccountID: newPlaidAccountID(), Ach: ach}
 }
 
 // newItemID is a new ID of Plaid's for a connection.
 func newItemID() string { return strings.ReplaceAll(uuid.NewString(), "-", "") }
+
+// newPlaidAccountID is a new ID of Plaid's for an account on a connection.
+func newPlaidAccountID() string { return "acct_" + strings.ReplaceAll(uuid.NewString(), "-", "") }
 
 func refusedBy(by coinbase.RefusedBy, code string) *coinbase.EnableOutcome {
 	return &coinbase.EnableOutcome{RefusedBy: by, Refusal: code}
 }
 
 // relinkOn is an enable's outcome that the account's bank must be linked
-// again, the account not to be enabled on the Plaid connection itemID.
-func relinkOn(itemID string) *coinbase.EnableOutcome {
-	return &coinbase.EnableOutcome{RelinkRequired: true, ItemID: itemID}
+// again, the account not to be enabled on the Plaid connection itemID under
+// plaidAccountID.
+func relinkOn(itemID, plaidAccountID string) *coinbase.EnableOutcome {
+	return &coinbase.EnableOutcome{RelinkRequired: true, ItemID: itemID, PlaidAccountID: plaidAccountID}
 }
 
 // newPayout is a payout of the user's just started at startedAt, due a minute
@@ -569,20 +573,27 @@ func testStore_RefusesInvalidInput(t *testing.T, s coinbase.Store) {
 		"both":           {PaymentMethodID: newCoinbaseID("paymentMethod"), Ach: versionAt(0), RefusedBy: coinbase.RefusedByCoinbase, Refusal: "invalid_request"},
 		"payment method": enabledWith("payment method", versionAt(0)),
 		"no ach":         enabledWith(newCoinbaseID("paymentMethod"), coinbase.AchVersion{}),
-		"no item id":     {PaymentMethodID: newCoinbaseID("paymentMethod"), Ach: versionAt(0)},
-		"long item id":   {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: strings.Repeat("a", coinbase.MaxItemIDLength+1), Ach: versionAt(0)},
-		"item id only":   {ItemID: newItemID()},
+		"no item id":     {PaymentMethodID: newCoinbaseID("paymentMethod"), PlaidAccountID: newPlaidAccountID(), Ach: versionAt(0)},
+		"long item id":   {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: strings.Repeat("a", coinbase.MaxItemIDLength+1), PlaidAccountID: newPlaidAccountID(), Ach: versionAt(0)},
+		"item id only":   {ItemID: newItemID(), PlaidAccountID: newPlaidAccountID()},
 		"refusal item":   {RefusedBy: coinbase.RefusedByPlaid, Refusal: "NO_AUTH_ACCOUNTS", ItemID: newItemID()},
-		"refused by":     refusedBy("bank", "invalid_request"),
-		"no refusal":     refusedBy(coinbase.RefusedByPlaid, ""),
-		"free text":      refusedBy(coinbase.RefusedByCoinbase, "Account holder name does not match"),
-		"long refusal":   refusedBy(coinbase.RefusedByCoinbase, strings.Repeat("a", coinbase.MaxRefusalLength+1)),
-		"refusal ach":    {RefusedBy: coinbase.RefusedByPlaid, Refusal: "NO_AUTH_ACCOUNTS", Ach: versionAt(0)},
-		"relink enabled": {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: newItemID(), Ach: versionAt(0), RelinkRequired: true},
-		"relink refused": {RefusedBy: coinbase.RefusedByCoinbase, Refusal: "invalid_request", RelinkRequired: true},
-		"relink no item": {RelinkRequired: true},
-		"relink long":    {RelinkRequired: true, ItemID: strings.Repeat("a", coinbase.MaxItemIDLength+1)},
-		"relink ach":     {RelinkRequired: true, ItemID: newItemID(), Ach: versionAt(0)},
+
+		"no plaid account id":       {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: newItemID(), Ach: versionAt(0)},
+		"long plaid account id":     {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: newItemID(), PlaidAccountID: strings.Repeat("a", coinbase.MaxPlaidAccountIDLength+1), Ach: versionAt(0)},
+		"invalid plaid account":     {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: newItemID(), PlaidAccountID: "\xff", Ach: versionAt(0)},
+		"refusal plaid account":     {RefusedBy: coinbase.RefusedByPlaid, Refusal: "NO_AUTH_ACCOUNTS", PlaidAccountID: newPlaidAccountID()},
+		"relink no plaid account":   {RelinkRequired: true, ItemID: newItemID()},
+		"refused by":                refusedBy("bank", "invalid_request"),
+		"no refusal":                refusedBy(coinbase.RefusedByPlaid, ""),
+		"free text":                 refusedBy(coinbase.RefusedByCoinbase, "Account holder name does not match"),
+		"long refusal":              refusedBy(coinbase.RefusedByCoinbase, strings.Repeat("a", coinbase.MaxRefusalLength+1)),
+		"refusal ach":               {RefusedBy: coinbase.RefusedByPlaid, Refusal: "NO_AUTH_ACCOUNTS", Ach: versionAt(0)},
+		"relink enabled":            {PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: newItemID(), PlaidAccountID: newPlaidAccountID(), Ach: versionAt(0), RelinkRequired: true},
+		"relink refused":            {RefusedBy: coinbase.RefusedByCoinbase, Refusal: "invalid_request", RelinkRequired: true},
+		"relink no item":            {RelinkRequired: true, PlaidAccountID: newPlaidAccountID()},
+		"relink long":               {RelinkRequired: true, ItemID: strings.Repeat("a", coinbase.MaxItemIDLength+1), PlaidAccountID: newPlaidAccountID()},
+		"relink ach":                {RelinkRequired: true, ItemID: newItemID(), PlaidAccountID: newPlaidAccountID(), Ach: versionAt(0)},
+		"relink long plaid account": {RelinkRequired: true, ItemID: newItemID(), PlaidAccountID: strings.Repeat("a", coinbase.MaxPlaidAccountIDLength+1)},
 	} {
 		_, err := s.FinishEnable(ctx, user, id, taken.Version, outcome, base)
 		require.ErrorIs(t, err, coinbase.ErrInvalidRecord, name)
@@ -598,26 +609,40 @@ func testStore_RefusesInvalidInput(t *testing.T, s coinbase.Store) {
 		"stray refusal": func(a *coinbase.BankAccount) { a.RefusedBy, a.Refusal = coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS" },
 		"zero due":      func(a *coinbase.BankAccount) { a.DueAt = &time.Time{} },
 		"payment method": func(a *coinbase.BankAccount) {
-			a.State, a.PaymentMethodID, a.ItemID = coinbase.BankAccountNeedsRepair, "payment method", newItemID()
+			a.State, a.PaymentMethodID, a.ItemID, a.PlaidAccountID = coinbase.BankAccountNeedsRepair, "payment method", newItemID(), newPlaidAccountID()
 		},
-		"stray item id": func(a *coinbase.BankAccount) { a.ItemID = newItemID() },
+		"stray item id": func(a *coinbase.BankAccount) { a.ItemID, a.PlaidAccountID = newItemID(), newPlaidAccountID() },
 		"no item id": func(a *coinbase.BankAccount) {
-			a.State, a.PaymentMethodID, a.Ach = coinbase.BankAccountEnabled, newCoinbaseID("paymentMethod"), ptr(versionAt(0))
+			a.State, a.PaymentMethodID, a.PlaidAccountID, a.Ach = coinbase.BankAccountEnabled, newCoinbaseID("paymentMethod"), newPlaidAccountID(), ptr(versionAt(0))
 		},
 		"long item id": func(a *coinbase.BankAccount) {
-			a.State, a.PaymentMethodID, a.ItemID = coinbase.BankAccountNeedsRepair, newCoinbaseID("paymentMethod"), strings.Repeat("a", coinbase.MaxItemIDLength+1)
+			a.State, a.PaymentMethodID, a.ItemID, a.PlaidAccountID = coinbase.BankAccountNeedsRepair, newCoinbaseID("paymentMethod"), strings.Repeat("a", coinbase.MaxItemIDLength+1), newPlaidAccountID()
+		},
+		// Plaid's ID of the account goes with the connection.
+		"stray plaid account id": func(a *coinbase.BankAccount) { a.PlaidAccountID = newPlaidAccountID() },
+		"no plaid account id": func(a *coinbase.BankAccount) {
+			a.State, a.PaymentMethodID, a.ItemID, a.Ach = coinbase.BankAccountEnabled, newCoinbaseID("paymentMethod"), newItemID(), ptr(versionAt(0))
+		},
+		"long plaid account id": func(a *coinbase.BankAccount) {
+			a.State, a.PaymentMethodID, a.ItemID, a.PlaidAccountID = coinbase.BankAccountNeedsRepair, newCoinbaseID("paymentMethod"), newItemID(), strings.Repeat("a", coinbase.MaxPlaidAccountIDLength+1)
 		},
 		// Not enabled, it keeps no payment method, nor the connection of one.
 		"not enabled payment method": func(a *coinbase.BankAccount) {
-			a.PaymentMethodID, a.ItemID = newCoinbaseID("paymentMethod"), newItemID()
+			a.PaymentMethodID, a.ItemID, a.PlaidAccountID = newCoinbaseID("paymentMethod"), newItemID(), newPlaidAccountID()
 		},
-		// To be linked again, it has the connection it cannot be enabled on.
-		"relink no item id": func(a *coinbase.BankAccount) { a.State = coinbase.BankAccountRelinkRequired },
+		// To be linked again, it has the connection it cannot be enabled on,
+		// and its Plaid account ID there.
+		"relink no item id": func(a *coinbase.BankAccount) {
+			a.State, a.PlaidAccountID = coinbase.BankAccountRelinkRequired, newPlaidAccountID()
+		},
+		"relink no plaid account id": func(a *coinbase.BankAccount) {
+			a.State, a.ItemID = coinbase.BankAccountRelinkRequired, newItemID()
+		},
 		"relink payment method no item id": func(a *coinbase.BankAccount) {
-			a.State, a.PaymentMethodID = coinbase.BankAccountRelinkRequired, newCoinbaseID("paymentMethod")
+			a.State, a.PaymentMethodID, a.PlaidAccountID = coinbase.BankAccountRelinkRequired, newCoinbaseID("paymentMethod"), newPlaidAccountID()
 		},
 		"relink long item id": func(a *coinbase.BankAccount) {
-			a.State, a.ItemID = coinbase.BankAccountRelinkRequired, strings.Repeat("a", coinbase.MaxItemIDLength+1)
+			a.State, a.ItemID, a.PlaidAccountID = coinbase.BankAccountRelinkRequired, strings.Repeat("a", coinbase.MaxItemIDLength+1), newPlaidAccountID()
 		},
 	} {
 		update := taken.Clone()
@@ -1165,7 +1190,7 @@ func testStore_FinishEnable(t *testing.T, s coinbase.Store) {
 	got, err := s.FinishEnable(ctx, user, id, taken.Version, outcome, at(time.Second))
 	require.NoError(t, err)
 	want := taken.Clone()
-	want.State, want.PaymentMethodID, want.ItemID, want.Ach = coinbase.BankAccountEnabled, method, outcome.ItemID, ptr(versionAt(0))
+	want.State, want.PaymentMethodID, want.ItemID, want.PlaidAccountID, want.Ach = coinbase.BankAccountEnabled, method, outcome.ItemID, outcome.PlaidAccountID, ptr(versionAt(0))
 	want.EnablingUntil, want.UpdatedAt, want.Version = nil, at(time.Second), taken.Version+1
 	requireAccount(t, want, got)
 	requireStoredAccount(t, s, want)
@@ -1189,6 +1214,7 @@ func testStore_FinishEnable(t *testing.T, s coinbase.Store) {
 	requireStoredAccount(t, s, want)
 	require.Equal(t, method, got.PaymentMethodID)
 	require.Equal(t, outcome.ItemID, got.ItemID, "the payment method's connection is kept with it")
+	require.Equal(t, outcome.PlaidAccountID, got.PlaidAccountID, "and its plaid account id")
 
 	// Enabled again, the refusal is gone, and the new payment method and the
 	// connection it was made on replace the old.
@@ -1198,27 +1224,41 @@ func testStore_FinishEnable(t *testing.T, s coinbase.Store) {
 	got, err = s.FinishEnable(ctx, user, id, taken.Version, again, at(time.Hour))
 	require.NoError(t, err)
 	want = taken.Clone()
-	want.State, want.PaymentMethodID, want.ItemID, want.Ach, want.RefusedBy, want.Refusal = coinbase.BankAccountEnabled, other, again.ItemID, ptr(versionAt(time.Hour)), "", ""
+	want.State, want.PaymentMethodID, want.ItemID, want.PlaidAccountID, want.Ach, want.RefusedBy, want.Refusal = coinbase.BankAccountEnabled, other, again.ItemID, again.PlaidAccountID, ptr(versionAt(time.Hour)), "", ""
 	want.EnablingUntil, want.Version = nil, taken.Version+1
 	requireAccount(t, want, got)
 	requireStoredAccount(t, s, want)
 	require.NotEqual(t, outcome.ItemID, got.ItemID)
+	require.NotEqual(t, outcome.PlaidAccountID, got.PlaidAccountID)
+
+	// Enabled again on the same connection, under another Plaid account ID,
+	// as when Plaid gave the account a new one: that replaces the old.
+	taken = mustTake(t, s, user, id, link, at(2*time.Hour))
+	renumbered := &coinbase.EnableOutcome{PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: again.ItemID, PlaidAccountID: newPlaidAccountID(), Ach: versionAt(time.Hour)}
+	got, err = s.FinishEnable(ctx, user, id, taken.Version, renumbered, at(2*time.Hour))
+	require.NoError(t, err)
+	want = taken.Clone()
+	want.PaymentMethodID, want.PlaidAccountID = renumbered.PaymentMethodID, renumbered.PlaidAccountID
+	want.EnablingUntil, want.Version = nil, taken.Version+1
+	requireAccount(t, want, got)
+	requireStoredAccount(t, s, want)
 
 	// A lease that ran out and was taken by another is lost to its first
 	// holder.
-	first := mustTake(t, s, user, id, link, at(2*time.Hour))
-	second := mustTake(t, s, user, id, link, at(2*time.Hour+time.Minute))
-	_, err = s.FinishEnable(ctx, user, id, first.Version, refusedBy(coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS"), at(3*time.Hour))
+	first := mustTake(t, s, user, id, link, at(3*time.Hour))
+	second := mustTake(t, s, user, id, link, at(3*time.Hour+time.Minute))
+	_, err = s.FinishEnable(ctx, user, id, first.Version, refusedBy(coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS"), at(4*time.Hour))
 	require.ErrorIs(t, err, coinbase.ErrStale)
 	requireStoredAccount(t, s, second)
-	_, err = s.FinishEnable(ctx, user, id, second.Version, refusedBy(coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS"), at(3*time.Hour))
+	_, err = s.FinishEnable(ctx, user, id, second.Version, refusedBy(coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS"), at(4*time.Hour))
 	require.NoError(t, err)
 }
 
 // testStore_FinishEnableRelink checks an enable that finds the account's bank
-// must be linked again: it is recorded on the token's connection, keeping the
-// payment method of an earlier enable only if it was made there, and the
-// agreement that was enabled under; and what later enables make of it.
+// must be linked again: it is recorded with the token's connection and Plaid
+// account ID, keeping the payment method of an earlier enable only if it was
+// made with both, and the agreement that was enabled under; and what later
+// enables make of it.
 func testStore_FinishEnableRelink(t *testing.T, s coinbase.Store) {
 	ctx := context.Background()
 	user := model.MustGenerateUserID()
@@ -1238,16 +1278,17 @@ func testStore_FinishEnableRelink(t *testing.T, s coinbase.Store) {
 		return got
 	}
 
-	// Never enabled: on the token's connection, with no payment method.
-	item := newItemID()
-	relinked := finish(&coinbase.BankAccount{ID: newAccountID(), LinkID: newLinkID()}, relinkOn(item), base, func(want *coinbase.BankAccount) {
-		want.State, want.ItemID = coinbase.BankAccountRelinkRequired, item
+	// Never enabled: with the token's connection and Plaid account ID, with
+	// no payment method.
+	item, plaidAccount := newItemID(), newPlaidAccountID()
+	relinked := finish(&coinbase.BankAccount{ID: newAccountID(), LinkID: newLinkID()}, relinkOn(item, plaidAccount), base, func(want *coinbase.BankAccount) {
+		want.State, want.ItemID, want.PlaidAccountID = coinbase.BankAccountRelinkRequired, item, plaidAccount
 	})
 
 	// Refused once its bank was linked again: with no payment method, the
-	// connection it could not be enabled on goes.
+	// connection it could not be enabled on goes, and the Plaid account ID.
 	finish(relinked, refusedBy(coinbase.RefusedByCoinbase, "processor_token_rejected"), at(time.Minute), func(want *coinbase.BankAccount) {
-		want.State, want.ItemID = coinbase.BankAccountRefused, ""
+		want.State, want.ItemID, want.PlaidAccountID = coinbase.BankAccountRefused, "", ""
 		want.RefusedBy, want.Refusal = coinbase.RefusedByCoinbase, "processor_token_rejected"
 	})
 
@@ -1255,14 +1296,24 @@ func testStore_FinishEnableRelink(t *testing.T, s coinbase.Store) {
 	// payment method of the first goes, and the agreement stays.
 	enabled := mustEnable(t, s, user, base)
 	other := newItemID()
-	got := finish(enabled, relinkOn(other), at(time.Minute), func(want *coinbase.BankAccount) {
+	got := finish(enabled, relinkOn(other, enabled.PlaidAccountID), at(time.Minute), func(want *coinbase.BankAccount) {
 		want.State, want.PaymentMethodID, want.ItemID = coinbase.BankAccountRelinkRequired, "", other
 	})
 	require.Equal(t, canonAchVersion(enabled.Ach), canonAchVersion(got.Ach), "the agreement stays")
 
-	// On the connection of its payment method, that is kept.
+	// On the same connection under another Plaid account ID, as when Plaid
+	// gave the account a new one: the payment method of the old one goes too.
 	enabled = mustEnable(t, s, user, base)
-	kept := finish(enabled, relinkOn(enabled.ItemID), at(time.Minute), func(want *coinbase.BankAccount) {
+	renumbered := newPlaidAccountID()
+	got = finish(enabled, relinkOn(enabled.ItemID, renumbered), at(time.Minute), func(want *coinbase.BankAccount) {
+		want.State, want.PaymentMethodID, want.PlaidAccountID = coinbase.BankAccountRelinkRequired, "", renumbered
+	})
+	require.Equal(t, canonAchVersion(enabled.Ach), canonAchVersion(got.Ach), "the agreement stays")
+
+	// With the connection and Plaid account ID of its payment method, that is
+	// kept.
+	enabled = mustEnable(t, s, user, base)
+	kept := finish(enabled, relinkOn(enabled.ItemID, enabled.PlaidAccountID), at(time.Minute), func(want *coinbase.BankAccount) {
 		want.State = coinbase.BankAccountRelinkRequired
 	})
 	require.Equal(t, enabled.PaymentMethodID, kept.PaymentMethodID)
@@ -1272,16 +1323,16 @@ func testStore_FinishEnableRelink(t *testing.T, s coinbase.Store) {
 	refused := finish(kept, refusedBy(coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS"), at(2*time.Minute), func(want *coinbase.BankAccount) {
 		want.State, want.RefusedBy, want.Refusal = coinbase.BankAccountRefused, coinbase.RefusedByPlaid, "NO_AUTH_ACCOUNTS"
 	})
-	again := newItemID()
-	last := finish(refused, relinkOn(again), at(3*time.Minute), func(want *coinbase.BankAccount) {
-		want.State, want.PaymentMethodID, want.ItemID = coinbase.BankAccountRelinkRequired, "", again
+	again, againAccount := newItemID(), newPlaidAccountID()
+	last := finish(refused, relinkOn(again, againAccount), at(3*time.Minute), func(want *coinbase.BankAccount) {
+		want.State, want.PaymentMethodID, want.ItemID, want.PlaidAccountID = coinbase.BankAccountRelinkRequired, "", again, againAccount
 		want.RefusedBy, want.Refusal = "", ""
 	})
 
 	// Enabled at last, on a new connection.
 	outcome := enabledWith(newCoinbaseID("paymentMethod"), versionAt(time.Hour))
 	finish(last, outcome, at(time.Hour), func(want *coinbase.BankAccount) {
-		want.State, want.PaymentMethodID, want.ItemID, want.Ach = coinbase.BankAccountEnabled, outcome.PaymentMethodID, outcome.ItemID, ptr(versionAt(time.Hour))
+		want.State, want.PaymentMethodID, want.ItemID, want.PlaidAccountID, want.Ach = coinbase.BankAccountEnabled, outcome.PaymentMethodID, outcome.ItemID, outcome.PlaidAccountID, ptr(versionAt(time.Hour))
 	})
 }
 
@@ -1351,16 +1402,19 @@ func testStore_UpdateBankAccount(t *testing.T, s coinbase.Store) {
 	want.State, want.DueAt, want.UpdatedAt, want.Version = coinbase.BankAccountEnabled, nil, at(4*time.Second), want.Version+1
 	requireAccount(t, want, got)
 
-	// Not enabled, with its payment method dropped, and the connection it
-	// was made on with it, which must go too.
+	// Not enabled, with its payment method dropped, and the connection and
+	// Plaid account ID it was made with, which must go too.
 	update = want.Clone()
 	update.State, update.PaymentMethodID, update.Ach = coinbase.BankAccountNotEnabled, "", nil
 	_, err = s.UpdateBankAccount(ctx, update, at(5*time.Second))
 	require.ErrorIs(t, err, coinbase.ErrInvalidRecord)
 	update.ItemID = ""
+	_, err = s.UpdateBankAccount(ctx, update, at(5*time.Second))
+	require.ErrorIs(t, err, coinbase.ErrInvalidRecord, "the plaid account id kept")
+	update.PlaidAccountID = ""
 	got, err = s.UpdateBankAccount(ctx, update, at(5*time.Second))
 	require.NoError(t, err)
-	want.State, want.PaymentMethodID, want.ItemID, want.Ach, want.UpdatedAt, want.Version = coinbase.BankAccountNotEnabled, "", "", nil, at(5*time.Second), want.Version+1
+	want.State, want.PaymentMethodID, want.ItemID, want.PlaidAccountID, want.Ach, want.UpdatedAt, want.Version = coinbase.BankAccountNotEnabled, "", "", "", nil, at(5*time.Second), want.Version+1
 	requireAccount(t, want, got)
 	requireStoredAccount(t, s, want)
 
@@ -1403,8 +1457,10 @@ func testStore_UpdateBankAccountRules(t *testing.T, s coinbase.Store) {
 		},
 		"user":       func(a *coinbase.BankAccount) { a.UserID = model.MustGenerateUserID() },
 		"account id": func(a *coinbase.BankAccount) { a.ID = newAccountID() },
-		// The connection is the payment method's, and changes only with it.
-		"item id": func(a *coinbase.BankAccount) { a.ItemID = newItemID() },
+		// The connection and Plaid account ID are the payment method's, and
+		// change only with it.
+		"item id":          func(a *coinbase.BankAccount) { a.ItemID = newItemID() },
+		"plaid account id": func(a *coinbase.BankAccount) { a.PlaidAccountID = newPlaidAccountID() },
 	} {
 		update := held.Clone()
 		mutate(update)
@@ -1428,19 +1484,28 @@ func testStore_UpdateBankAccountRules(t *testing.T, s coinbase.Store) {
 	want.UpdatedAt, want.Version = at(time.Minute), held.Version+1
 	requireAccount(t, want, got)
 	require.Equal(t, enabled.ItemID, got.ItemID, "an account that needs repair keeps its connection")
+	require.Equal(t, enabled.PlaidAccountID, got.PlaidAccountID, "and its plaid account id")
 	_, err = s.FinishEnable(ctx, user, held.ID, held.Version, enabledWith(enabled.PaymentMethodID, versionAt(0)), at(time.Minute))
 	require.ErrorIs(t, err, coinbase.ErrStale)
 	finished, err := s.FinishEnable(ctx, user, held.ID, got.Version, enabledWith(enabled.PaymentMethodID, versionAt(0)), at(time.Minute))
 	require.NoError(t, err)
 
 	// A payment method an update gives the account comes with the connection
-	// it was made on.
+	// and Plaid account ID it was made with, or either alone.
 	update = finished.Clone()
 	update.PaymentMethodID, update.ItemID = newCoinbaseID("paymentMethod"), newItemID()
 	got, err = s.UpdateBankAccount(ctx, update, at(time.Hour))
 	require.NoError(t, err)
 	want = update.Clone()
 	want.UpdatedAt, want.Version = at(time.Hour), finished.Version+1
+	requireAccount(t, want, got)
+	requireStoredAccount(t, s, want)
+	update = got.Clone()
+	update.PaymentMethodID, update.PlaidAccountID = newCoinbaseID("paymentMethod"), newPlaidAccountID()
+	got, err = s.UpdateBankAccount(ctx, update, at(2*time.Hour))
+	require.NoError(t, err)
+	want = update.Clone()
+	want.UpdatedAt, want.Version = at(2*time.Hour), update.Version+1
 	requireAccount(t, want, got)
 	requireStoredAccount(t, s, want)
 }
@@ -1480,19 +1545,23 @@ func testStore_UpdateBankAccountRelink(t *testing.T, s coinbase.Store) {
 	requireRefused(got, map[string]func(a *coinbase.BankAccount){
 		"not enabled":      func(a *coinbase.BankAccount) { a.State = coinbase.BankAccountNotEnabled },
 		"other connection": func(a *coinbase.BankAccount) { a.ItemID = newItemID() },
+		"other account id": func(a *coinbase.BankAccount) { a.PlaidAccountID = newPlaidAccountID() },
 	})
 
 	// One an enable found must be linked again has no payment method, and
 	// keeps its connection until it is given one.
 	taken := mustTake(t, s, user, newAccountID(), newLinkID(), base)
-	relinked, err := s.FinishEnable(ctx, user, taken.ID, taken.Version, relinkOn(newItemID()), base)
+	relinked, err := s.FinishEnable(ctx, user, taken.ID, taken.Version, relinkOn(newItemID(), newPlaidAccountID()), base)
 	require.NoError(t, err)
 	requireRefused(relinked, map[string]func(a *coinbase.BankAccount){
-		"not enabled":      func(a *coinbase.BankAccount) { a.State, a.ItemID = coinbase.BankAccountNotEnabled, "" },
+		"not enabled": func(a *coinbase.BankAccount) {
+			a.State, a.ItemID, a.PlaidAccountID = coinbase.BankAccountNotEnabled, "", ""
+		},
 		"other connection": func(a *coinbase.BankAccount) { a.ItemID = newItemID() },
+		"other account id": func(a *coinbase.BankAccount) { a.PlaidAccountID = newPlaidAccountID() },
 	})
 	update = relinked.Clone()
-	update.State, update.PaymentMethodID, update.ItemID, update.Ach = coinbase.BankAccountEnabled, newCoinbaseID("paymentMethod"), newItemID(), ptr(versionAt(0))
+	update.State, update.PaymentMethodID, update.ItemID, update.PlaidAccountID, update.Ach = coinbase.BankAccountEnabled, newCoinbaseID("paymentMethod"), newItemID(), newPlaidAccountID(), ptr(versionAt(0))
 	got, err = s.UpdateBankAccount(ctx, update, at(time.Second))
 	require.NoError(t, err)
 	want = update.Clone()
@@ -1506,7 +1575,9 @@ func testStore_UpdateBankAccountRelink(t *testing.T, s coinbase.Store) {
 	released, err := s.ReleaseEnableLease(ctx, user, fresh.ID, fresh.Version, base)
 	require.NoError(t, err)
 	requireRefused(released, map[string]func(a *coinbase.BankAccount){
-		"relink": func(a *coinbase.BankAccount) { a.State, a.ItemID = coinbase.BankAccountRelinkRequired, newItemID() },
+		"relink": func(a *coinbase.BankAccount) {
+			a.State, a.ItemID, a.PlaidAccountID = coinbase.BankAccountRelinkRequired, newItemID(), newPlaidAccountID()
+		},
 	})
 }
 

@@ -56,10 +56,12 @@ import (
 // magic approve SSN and the placeholders the customers package's Sandbox test
 // submits, and their customer recorded in the KYC store as the Kyc server
 // records it. Banks are linked in bank linking's store, as CompleteBankLink
-// links them, with nothing at Plaid: Plaid's Sandbox cannot make a processor
-// token Coinbase's takes, so the server gets its tokens from
-// WithProcessorTokenSource, Coinbase's synthetic processor-sandbox-<uuid>
-// ones, the same for an account while its link runs on the same Item, as Plaid
+// links them, with nothing at Plaid, but for the refusals path's, linked at
+// Plaid's fake too, since a token Coinbase rejects has the server read its
+// link there. Plaid's Sandbox cannot make a processor token Coinbase's takes,
+// so the server gets its tokens from WithProcessorTokenSource, Coinbase's
+// synthetic processor-sandbox-<uuid> ones, the same for an account while its
+// link runs on the same Item and Plaid keeps the account's ID there, as Plaid
 // gives them, or the ones Coinbase reserves to force an outcome.
 //
 // Every customer is deleted when its path ends, pass or fail, looked up from
@@ -71,8 +73,9 @@ import (
 // It does not cover what the Sandbox cannot be brought to do, or what asks
 // nothing of Coinbase, all of which RunServerTests covers against the fakes:
 //
-//   - Plaid: refusing a processor token, a link that needs action, and an
-//     account or link gone there;
+//   - Plaid: refusing a processor token, a link that needs action, an
+//     account or link gone there, and a link that moved on from a token
+//     Coinbase rejects;
 //   - customer_not_authorized from the payment APIs for a user whose status
 //     reads VERIFIED, and link_provider_not_enabled_for_entity;
 //   - a payment method Coinbase makes inactive, and a deposit address it holds
@@ -233,14 +236,15 @@ type sandboxEnv struct {
 
 // newEnv builds an env on the driver's store. As newServerEnv's, nothing
 // logged may hold an IP address, a user agent or a processor token, which is
-// checked when the path ends; nor may Plaid have been asked for anything.
+// checked when the path ends; nor may Plaid have been asked for a processor
+// token. Plaid's fake is only read, for a link whose token Coinbase rejects.
 func (s *sandboxSuite) newEnv(t *testing.T, deps serverDeps) *sandboxEnv {
 	t.Helper()
 	observed, logs := observer.New(zapcore.DebugLevel)
 	log := zap.New(zapcore.NewTee(zaptest.NewLogger(t).Core(), observed))
 
-	// The clock of bank linking, which stands still: nothing here reads a
-	// link at Plaid, however old.
+	// The clock of bank linking, which stands still: a link is read at
+	// Plaid's fake only when Coinbase rejects its token, however old it is.
 	clock := &testClock{now: time.Now().UTC()}
 	plaidFake := plaidtest.NewServer(plaidtest.WithClock(clock.Now))
 	t.Cleanup(plaidFake.Close)
@@ -361,9 +365,9 @@ func (c *sandboxClock) toMinuteStart() {
 }
 
 // sandboxTokens gives the server processor tokens: for an account on the Item
-// its link runs on now, the one set for it (force), or else a synthetic one of
-// its own, which it gives from then on, as Plaid does. Every one is a value
-// no log may hold.
+// its link runs on now, under the Plaid account ID it has there now, the one
+// set for it (force), or else a synthetic one of its own, which it gives from
+// then on, as Plaid does. Every one is a value no log may hold.
 type sandboxTokens struct {
 	links  *bankplaid.Links
 	issued *sensitive
@@ -373,8 +377,14 @@ type sandboxTokens struct {
 }
 
 type sandboxTokenKey struct {
-	account bankplaid.AccountID
-	itemID  string
+	account        bankplaid.AccountID
+	itemID         string
+	plaidAccountID string
+}
+
+// tokenKey is the key of the token for the account on the link's Item.
+func tokenKey(link *bankplaid.BankLink, account *bankplaid.BankAccount) sandboxTokenKey {
+	return sandboxTokenKey{account: account.ID, itemID: link.ItemID, plaidAccountID: account.PlaidAccountID}
 }
 
 // source is the server's ProcessorTokenSource.
@@ -385,7 +395,7 @@ func (s *sandboxTokens) source(ctx context.Context, userID *commonpb.UserId, acc
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := sandboxTokenKey{account: accountID, itemID: link.ItemID}
+	key := tokenKey(link, account)
 	token, ok := s.tokens[key]
 	if !ok {
 		token = "processor-sandbox-" + uuid.NewString()
@@ -399,7 +409,7 @@ func (s *sandboxTokens) source(ctx context.Context, userID *commonpb.UserId, acc
 func (s *sandboxTokens) force(link *bankplaid.BankLink, account *bankplaid.BankAccount, token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tokens[sandboxTokenKey{account: account.ID, itemID: link.ItemID}] = token
+	s.tokens[tokenKey(link, account)] = token
 	s.keepSecret(token)
 }
 
@@ -407,7 +417,7 @@ func (s *sandboxTokens) force(link *bankplaid.BankLink, account *bankplaid.BankA
 func (s *sandboxTokens) of(link *bankplaid.BankLink, account *bankplaid.BankAccount) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.tokens[sandboxTokenKey{account: account.ID, itemID: link.ItemID}]
+	return s.tokens[tokenKey(link, account)]
 }
 
 // keepSecret adds a token to what no log may hold, and what is left of it
@@ -648,6 +658,7 @@ func (e *sandboxEnv) requireEnabled(u testUser, id bankplaid.AccountID, itemID s
 	require.NotNil(e.t, record)
 	require.Equal(e.t, coinbase.BankAccountEnabled, record.State)
 	require.Equal(e.t, itemID, record.ItemID)
+	require.NotEmpty(e.t, record.PlaidAccountID)
 	require.NotEmpty(e.t, record.PaymentMethodID)
 	require.Nil(e.t, record.EnablingUntil)
 	require.NotNil(e.t, record.Ach)
@@ -1064,10 +1075,11 @@ func testSandbox_RelinkRequired(t *testing.T, e *sandboxEnv) {
 
 // testSandbox_Refusals checks what each of Coinbase's refusals of a payment
 // method forced by a reserved token comes to: the account refused, with the
-// error type, for the three that refuse the account, and a failed RPC with
-// nothing recorded for the rest, after three tries of one request for those
-// that may pass. None makes a payment method, and a refused account is tried
-// again.
+// error type, for the three that refuse the account, the rejected token only
+// once its link, read again at Plaid's fake, is found fine and still the
+// token's; and a failed RPC with nothing recorded for the rest, after three
+// tries of one request for those that may pass. None makes a payment method,
+// and a refused account is tried again.
 func testSandbox_Refusals(t *testing.T, e *sandboxEnv) {
 	u, _ := e.readyUser()
 	customerID := e.customerID(u)
@@ -1076,20 +1088,22 @@ func testSandbox_Refusals(t *testing.T, e *sandboxEnv) {
 		// refusal is the code recorded, empty for an RPC that fails.
 		refusal string
 		tries   int
+		// reads is how many times the link is read at Plaid's fake.
+		reads int
 	}{
-		{"verification failed", sandboxTokenVerificationFailed, "account_verification_failed", 1},
-		{"rejected", sandboxTokenRejected, "processor_token_rejected", 1},
-		{"unsupported", sandboxTokenUnsupported, "unsupported_account", 1},
-		{"invalid", sandboxTokenInvalid, "", 1},
-		{"rate limited", sandboxTokenRateLimited, "", 3},
-		{"unavailable", sandboxTokenUnavailable, "", 3},
-		{"internal error", sandboxTokenInternalError, "", 3},
+		{"verification failed", sandboxTokenVerificationFailed, "account_verification_failed", 1, 0},
+		{"rejected", sandboxTokenRejected, "processor_token_rejected", 1, 1},
+		{"unsupported", sandboxTokenUnsupported, "unsupported_account", 1, 0},
+		{"invalid", sandboxTokenInvalid, "", 1, 0},
+		{"rate limited", sandboxTokenRateLimited, "", 3, 0},
+		{"unavailable", sandboxTokenUnavailable, "", 3, 0},
+		{"internal error", sandboxTokenInternalError, "", 3, 0},
 	}
-	var shared []bankplaid.SharedAccount
+	var specs []plaidtest.AccountSpec
 	for i := range cases {
-		shared = append(shared, sharedAccount(fmt.Sprintf("%04d", i+1)))
+		specs = append(specs, checking(fmt.Sprintf("%04d", i+1)))
 	}
-	link := e.linkBank(u, newInstitutionID(), shared...)
+	link := e.linkAtPlaid(u, e.newPlaidInstitution(false), specs...)
 	for i, c := range cases {
 		e.processorTokens.force(link, link.Accounts[i], c.token)
 	}
@@ -1098,7 +1112,9 @@ func testSandbox_Refusals(t *testing.T, e *sandboxEnv) {
 	for i, c := range cases {
 		id := link.Accounts[i].ID
 		before := len(e.sent("payment-methods"))
+		reads := e.plaidCalls.linkReads()
 		resp, err := e.enableAsApp(u, id)
+		require.Equal(t, reads+c.reads, e.plaidCalls.linkReads(), "%s: reads of the link", c.name)
 		record := e.record(u, id)
 		require.NotNil(t, record, c.name)
 		require.Nil(t, record.EnablingUntil, c.name)

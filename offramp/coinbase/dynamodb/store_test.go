@@ -144,6 +144,7 @@ func TestOfframpCoinbase_DynamoDBDueAttributes(t *testing.T) {
 	enabled, err := s.FinishEnable(ctx, user, id, taken.Version, &coinbase.EnableOutcome{
 		PaymentMethodID: "paymentMethod_" + uuid.NewString(),
 		ItemID:          "item" + uuid.NewString(),
+		PlaidAccountID:  "acct_" + uuid.NewString(),
 		Ach:             coinbase.AchVersion{VersionID: "ach-2026-12", AgreedAt: now},
 	}, now)
 	require.NoError(t, err)
@@ -229,6 +230,7 @@ func TestOfframpCoinbase_DynamoDBReadsAreConsistent(t *testing.T) {
 		enabled, err = s.FinishEnable(ctx, user, id, taken.Version, &coinbase.EnableOutcome{
 			PaymentMethodID: "paymentMethod_" + uuid.NewString(),
 			ItemID:          "item" + uuid.NewString(),
+			PlaidAccountID:  "acct_" + uuid.NewString(),
 			Ach:             coinbase.AchVersion{VersionID: "ach-2026-12", AgreedAt: now},
 		}, now)
 		return err
@@ -374,6 +376,7 @@ func TestOfframpCoinbase_DynamoDBConflicts(t *testing.T) {
 			account, err = s.FinishEnable(ctx, user, id, taken.Version, &coinbase.EnableOutcome{
 				PaymentMethodID: "paymentMethod_" + uuid.NewString(),
 				ItemID:          "item" + uuid.NewString(),
+				PlaidAccountID:  "acct_" + uuid.NewString(),
 				Ach:             coinbase.AchVersion{VersionID: "ach-2026-12", AgreedAt: now},
 			}, now)
 			return err
@@ -540,6 +543,7 @@ func TestOfframpCoinbase_DynamoDBNudgedWhileWriting(t *testing.T) {
 		got, err := s.FinishEnable(ctx, user, id, taken.Version, &coinbase.EnableOutcome{
 			PaymentMethodID: "paymentMethod_" + uuid.NewString(),
 			ItemID:          "item" + uuid.NewString(),
+			PlaidAccountID:  "acct_" + uuid.NewString(),
 			Ach:             coinbase.AchVersion{VersionID: "ach-2026-12", AgreedAt: now},
 		}, now)
 		require.True(t, ran())
@@ -661,6 +665,7 @@ func TestOfframpCoinbase_DynamoDBAchAttributes(t *testing.T) {
 	_, err = s.FinishEnable(ctx, user, id, taken.Version, &coinbase.EnableOutcome{
 		PaymentMethodID: "paymentMethod_" + uuid.NewString(),
 		ItemID:          "item" + uuid.NewString(),
+		PlaidAccountID:  "acct_" + uuid.NewString(),
 		Ach:             ach.Version(),
 	}, now)
 	require.NoError(t, err)
@@ -711,8 +716,9 @@ func TestOfframpCoinbase_DynamoDBAchAttributes(t *testing.T) {
 
 // TestOfframpCoinbase_DynamoDBRelinkAttributes checks that an account whose
 // bank must be linked again is kept with its state as it is and the Plaid
-// connection it cannot be enabled on: with no payment method when an enable
-// found it so, and with the one it had when an update moved it there.
+// connection and account ID it cannot be enabled with: with no payment method
+// when an enable found it so, and with the one it had when an update moved it
+// there.
 func TestOfframpCoinbase_DynamoDBRelinkAttributes(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -734,15 +740,28 @@ func TestOfframpCoinbase_DynamoDBRelinkAttributes(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, avS("relink_required"), item[attrState])
 		require.Equal(t, avS(a.ItemID), item[attrItemID])
+		require.Equal(t, avS(a.PlaidAccountID), item[attrPlaidAccountID])
 		return item
 	}
 
-	spent := finish(&coinbase.EnableOutcome{RelinkRequired: true, ItemID: "item" + uuid.NewString()})
+	spent := finish(&coinbase.EnableOutcome{RelinkRequired: true, ItemID: "item" + uuid.NewString(), PlaidAccountID: "acct_" + uuid.NewString()})
 	require.NotContains(t, stored(spent), attrPaymentMethodID)
+
+	// Refused then, with no payment method, it keeps neither the connection
+	// nor the Plaid account ID.
+	taken, err := s.TakeEnableLease(ctx, user, spent.ID, spent.LinkID, now, now.Add(time.Minute))
+	require.NoError(t, err)
+	_, err = s.FinishEnable(ctx, user, spent.ID, taken.Version, &coinbase.EnableOutcome{RefusedBy: coinbase.RefusedByCoinbase, Refusal: "processor_token_rejected"}, now)
+	require.NoError(t, err)
+	item, err := s.get(ctx, accountKey(user, spent.ID))
+	require.NoError(t, err)
+	require.NotContains(t, item, attrItemID)
+	require.NotContains(t, item, attrPlaidAccountID)
 
 	enabled := finish(&coinbase.EnableOutcome{
 		PaymentMethodID: "paymentMethod_" + uuid.NewString(),
 		ItemID:          "item" + uuid.NewString(),
+		PlaidAccountID:  "acct_" + uuid.NewString(),
 		Ach:             coinbase.AchVersion{VersionID: "ach-2026-12", AgreedAt: now},
 	})
 	update := enabled.Clone()

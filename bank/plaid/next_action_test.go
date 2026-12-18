@@ -79,6 +79,40 @@ func TestNextAction(t *testing.T) {
 	}
 }
 
+// TestBankLink_HasProblem checks that a link has a problem exactly when Plaid
+// reported one with its connection or its bank, as a processor token's
+// ErrLinkNeedsAction is judged, and not for what else its next action says.
+func TestBankLink_HasProblem(t *testing.T) {
+	itemError := func(code string) *plaid.ItemError {
+		return &plaid.ItemError{ErrorType: plaid.ErrorTypeItemError, ErrorCode: code}
+	}
+	bankError := func(code string) *plaid.ItemError {
+		return &plaid.ItemError{ErrorType: plaid.ErrorTypeInstitutionError, ErrorCode: code}
+	}
+	ended := now.Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		link BankLink
+		want bool
+	}{
+		"healthy":            {BankLink{}, false},
+		"sign in again":      {BankLink{ItemError: itemError(plaid.CodeItemLoginRequired)}, true},
+		"permission revoked": {BankLink{ItemError: &plaid.ItemError{ErrorType: plaid.ErrorTypeInvalidInput, ErrorCode: plaid.CodeUserPermissionRevoked}}, true},
+		"unknown item error": {BankLink{ItemError: itemError("SOMETHING_NEW")}, true},
+		"not supported":      {BankLink{ItemError: itemError(plaid.CodeItemNotSupported)}, true},
+		"bank down":          {BankLink{ItemError: bankError(plaid.CodeInstitutionDown)}, true},
+		"bank dropped":       {BankLink{ItemError: bankError(plaid.CodeInstitutionNoLongerSupported)}, true},
+
+		"item error about a product": {BankLink{ItemError: itemError(plaid.CodeProductNotReady)}, false},
+		"item error of no accounts":  {BankLink{ItemError: itemError(plaid.CodeNoAccounts)}, false},
+		"unreachable":                {BankLink{Unreachable: true}, false},
+		"consent ended":              {BankLink{ConsentExpiresAt: &ended}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.link.HasProblem())
+		})
+	}
+}
+
 func TestRelinkBy(t *testing.T) {
 	sooner, later := now.Add(time.Hour), now.Add(2*time.Hour)
 	for _, tc := range []struct{ consent, disconnect, want *time.Time }{

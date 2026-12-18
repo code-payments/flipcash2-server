@@ -94,8 +94,9 @@ var (
 // webhooks and the sweep name the transfer, which is also what keeps a
 // transfer one payout's.
 //
-// Only Coinbase's IDs, Plaid's Item IDs and Flipcash's own records are kept,
-// and what Coinbase requires of a user's request after the request is over:
+// Only Coinbase's IDs, Plaid's Item and account IDs and Flipcash's own
+// records are kept, and what Coinbase requires of a user's request after the
+// request is over:
 //
 //   - a user keeps the IP address and user agent of the request they last
 //     agreed to an ACH authorization in, with that agreement (User.Ach),
@@ -114,11 +115,12 @@ var (
 // token of any kind, or anything a user submitted to verify their identity, is
 // ever stored, and nothing a provider says in words: a refusal is kept as a
 // short code (BankAccount.Refusal). A bank account keeps the Plaid Item its
-// payment method was made on, or, for one whose bank must be linked again, the
-// Item it cannot be enabled on (BankAccount.ItemID), an identifier bank
-// linking keeps in plain text too. A bank account's name and bank are bank
-// linking's, and are copied only onto a payout, as they were when it was
-// started, so that it still shows them once the bank is removed.
+// payment method was made on, and Plaid's ID of the account there, or, for
+// one whose bank must be linked again, those it cannot be enabled with
+// (BankAccount.ItemID and PlaidAccountID), identifiers bank linking keeps in
+// plain text too. A bank account's name and bank are bank linking's, and are
+// copied only onto a payout, as they were when it was started, so that it
+// still shows them once the bank is removed.
 //
 // A user's Coinbase account and deposit address are set once and never change:
 // a deposit address is not rotated. It is set as soon as Coinbase makes it,

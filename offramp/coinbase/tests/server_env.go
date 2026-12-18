@@ -445,10 +445,20 @@ func (e *serverEnv) finish(u testUser, link *bankplaid.BankLink, id bankplaid.Ac
 }
 
 // enableOn records the account as enabled with a payment method made on the
-// connection itemID, and returns its record.
+// connection itemID, under the Plaid account ID the link holds for it (see
+// plaidAccountIDOf), and returns its record.
 func (e *serverEnv) enableOn(u testUser, link *bankplaid.BankLink, id bankplaid.AccountID, itemID string) *coinbase.BankAccount {
 	e.t.Helper()
-	return e.finish(u, link, id, &coinbase.EnableOutcome{PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: itemID, Ach: versionAt(0)})
+	return e.finish(u, link, id, &coinbase.EnableOutcome{PaymentMethodID: newCoinbaseID("paymentMethod"), ItemID: itemID, PlaidAccountID: plaidAccountIDOf(link, id), Ach: versionAt(0)})
+}
+
+// plaidAccountIDOf is Plaid's ID of the account the link holds with the ID,
+// or a new one for an account it does not hold.
+func plaidAccountIDOf(link *bankplaid.BankLink, id bankplaid.AccountID) string {
+	if account := heldAccount(link, id); account != nil {
+		return account.PlaidAccountID
+	}
+	return newPlaidAccountID()
 }
 
 // refuse records the account as refused by Coinbase, and returns its record.
@@ -458,11 +468,12 @@ func (e *serverEnv) refuse(u testUser, link *bankplaid.BankLink, id bankplaid.Ac
 }
 
 // relinkOnItem records the account as to be linked again, not to be enabled
-// on the connection itemID, with no payment method of it, as an enable that
+// on the connection itemID under the Plaid account ID the link holds for it
+// (see plaidAccountIDOf), with no payment method of it, as an enable that
 // finds the account's processor token spent does, and returns its record.
 func (e *serverEnv) relinkOnItem(u testUser, link *bankplaid.BankLink, id bankplaid.AccountID, itemID string) *coinbase.BankAccount {
 	e.t.Helper()
-	return e.finish(u, link, id, relinkOn(itemID))
+	return e.finish(u, link, id, relinkOn(itemID, plaidAccountIDOf(link, id)))
 }
 
 // setState moves the account's record to state, keeping its payment method,
@@ -602,6 +613,13 @@ func (s *failingBanks) GetLinks(ctx context.Context, userID *commonpb.UserId) ([
 		return nil, errInjected
 	}
 	return s.Store.GetLinks(ctx, userID)
+}
+
+func (s *failingBanks) GetLink(ctx context.Context, userID *commonpb.UserId, id bankplaid.LinkID) (*bankplaid.BankLink, error) {
+	if s.failures.take("GetLink") {
+		return nil, errInjected
+	}
+	return s.Store.GetLink(ctx, userID, id)
 }
 
 // failingKyc is the KYC store the server reads users' Coinbase customers
@@ -872,7 +890,8 @@ func (e *serverEnv) newPlaidInstitution(tan bool) string {
 //
 // The processor token for Coinbase of each account Plaid makes one for is
 // asked for here first, as the server is given the same one later, and is
-// registered at Coinbase's fake as one it accepts (see registerToken).
+// registered at Coinbase's fake as one it accepts (see registerToken), when
+// there is a fake: an env against Coinbase's Sandbox has none.
 func (e *serverEnv) linkAtPlaid(u testUser, institutionID string, specs ...plaidtest.AccountSpec) *bankplaid.BankLink {
 	e.t.Helper()
 	publicToken, itemID := e.plaid.CreatePublicToken(plaidtest.ItemSpec{InstitutionID: institutionID, Accounts: specs})
@@ -900,7 +919,9 @@ func (e *serverEnv) linkAtPlaid(u testUser, institutionID string, specs ...plaid
 		}
 		require.NoError(e.t, err)
 		e.tokens.add(token)
-		e.payments.RegisterProcessorToken(token, paymentstest.ProcessorToken{})
+		if e.payments != nil {
+			e.payments.RegisterProcessorToken(token, paymentstest.ProcessorToken{})
+		}
 	}
 
 	key := bankplaid.IdempotencyKey(uuid.New())
@@ -934,6 +955,76 @@ func (e *serverEnv) tokenOf(link *bankplaid.BankLink, account *bankplaid.BankAcc
 	}
 	e.t.Fatalf("no processor token for account %s", account.ID)
 	return ""
+}
+
+// renumber has Plaid give the account another ID on the link's connection, as
+// Plaid may at a bank with tokenized account numbers, and has bank linking
+// read the link, which keeps the account's ID, matched by its persistent one
+// (see bankplaid.ReconcileAccounts). The processor token of the new ID is
+// accepted at Coinbase's fake (acceptToken). It returns the link as it then
+// stands, and the account on it.
+func (e *serverEnv) renumber(u testUser, link *bankplaid.BankLink, account *bankplaid.BankAccount) (*bankplaid.BankLink, *bankplaid.BankAccount) {
+	e.t.Helper()
+	plaidAccountID := e.plaid.ChangeAccountID(link.ItemID, account.PlaidAccountID)
+	read, err := e.links.ReadLink(e.ctx, u.id, link.ID)
+	require.NoError(e.t, err)
+	require.False(e.t, read.Unreachable)
+	require.Equal(e.t, link.ItemID, read.ItemID)
+	held := heldAccount(read, account.ID)
+	require.NotNil(e.t, held, "the account keeps its ID")
+	require.Equal(e.t, plaidAccountID, held.PlaidAccountID)
+	e.acceptToken(u, read, held)
+	return read, held
+}
+
+// heldAccount is the account the link holds with the ID, nil for none.
+func heldAccount(link *bankplaid.BankLink, id bankplaid.AccountID) *bankplaid.BankAccount {
+	for _, account := range link.Accounts {
+		if account.ID == id {
+			return account
+		}
+	}
+	return nil
+}
+
+// acceptToken asks Plaid's fake for the processor token for Coinbase of the
+// account on the link's connection, under the Plaid account ID it has there,
+// as the server is given the same one later, and registers it at Coinbase's
+// fake as one it accepts.
+func (e *serverEnv) acceptToken(u testUser, link *bankplaid.BankLink, account *bankplaid.BankAccount) {
+	e.t.Helper()
+	connection, err := e.banks.GetConnection(e.ctx, link.ItemID)
+	require.NoError(e.t, err)
+	accessToken, err := e.cipher.Decrypt(e.ctx, bankplaid.TokenOwner{UserID: u.id, ItemID: link.ItemID}, connection.AccessToken)
+	require.NoError(e.t, err)
+	token, err := e.plaidAPI.CreateProcessorToken(e.ctx, accessToken, account.PlaidAccountID, coinbaseProcessor)
+	require.NoError(e.t, err)
+	e.tokens.add(token)
+	e.payments.RegisterProcessorToken(token, paymentstest.ProcessorToken{})
+}
+
+// rejectedWhile enables the account, whose processor token Coinbase's fake
+// is made to reject, with change made while the payment method's request is
+// on its way: after the token was made, and before the server reads the link
+// again. It returns the answer.
+func (e *serverEnv) rejectedWhile(u testUser, link *bankplaid.BankLink, account *bankplaid.BankAccount, change func()) (*offrampcoinbasepb.EnableBankAccountResponse, error) {
+	e.t.Helper()
+	e.registerToken(link, account, paymentstest.TokenRejected)
+	reached, release := e.wire.hold(http.MethodPost, "payment-methods")
+	var (
+		resp *offrampcoinbasepb.EnableBankAccountResponse
+		err  error
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err = e.enableBank(u, account.ID)
+	}()
+	awaitHeld(e.t, reached, done)
+	change()
+	release()
+	<-done
+	return resp, err
 }
 
 // registerToken has Coinbase's fake make of the account's processor token
@@ -1020,13 +1111,18 @@ func (e *serverEnv) requireNoLease(u testUser, id bankplaid.AccountID) {
 
 // requireEnabledOn requires the account to be recorded as enabled, with a
 // payment method made on the connection itemID under the agreement version,
-// and returns its record.
+// and, while the account's link is still on that connection, under the Plaid
+// account ID the account has there, and returns its record.
 func (e *serverEnv) requireEnabledOn(u testUser, id bankplaid.AccountID, itemID string) *coinbase.BankAccount {
 	e.t.Helper()
 	record := e.record(u, id)
 	require.NotNil(e.t, record)
 	require.Equal(e.t, coinbase.BankAccountEnabled, record.State)
 	require.Equal(e.t, itemID, record.ItemID)
+	require.NotEmpty(e.t, record.PlaidAccountID)
+	if link, account, err := e.links.GetAccount(e.ctx, u.id, id); err == nil && link.ItemID == itemID {
+		require.Equal(e.t, account.PlaidAccountID, record.PlaidAccountID)
+	}
 	require.NotEmpty(e.t, record.PaymentMethodID)
 	require.Nil(e.t, record.EnablingUntil)
 	require.NotNil(e.t, record.Ach)
@@ -1139,12 +1235,14 @@ func (e *serverEnv) paymentMethods(u testUser) []cdppayments.PaymentMethod {
 }
 
 // countingPlaid is Plaid's client under the server's Links, which counts the
-// processor tokens asked of it, and the processors they were for.
+// processor tokens asked of it, and the processors they were for, and the
+// reads of links' accounts, which every read of a link makes.
 type countingPlaid struct {
 	plaid.API
 
 	mu         sync.Mutex
 	processors []string
+	reads      int
 }
 
 func (p *countingPlaid) CreateProcessorToken(ctx context.Context, accessToken, accountID, processor string) (string, error) {
@@ -1154,16 +1252,30 @@ func (p *countingPlaid) CreateProcessorToken(ctx context.Context, accessToken, a
 	return p.API.CreateProcessorToken(ctx, accessToken, accountID, processor)
 }
 
+func (p *countingPlaid) GetAccounts(ctx context.Context, accessToken string) (*plaid.Accounts, error) {
+	p.mu.Lock()
+	p.reads++
+	p.mu.Unlock()
+	return p.API.GetAccounts(ctx, accessToken)
+}
+
 func (p *countingPlaid) reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.processors = nil
+	p.processors, p.reads = nil, 0
 }
 
 func (p *countingPlaid) asked() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Clone(p.processors)
+}
+
+// linkReads is the number of reads of links' accounts made of Plaid.
+func (p *countingPlaid) linkReads() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads
 }
 
 // sensitive is a set of values none of which may be logged.

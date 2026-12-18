@@ -638,7 +638,7 @@ func TestFake_AmountsAndFees(t *testing.T) {
 }
 
 // A withdrawal of USDC is priced for certain only while the account holds as
-// many US dollars, and one of an exact amount runs only then.
+// many US dollars, and one of an exact amount has no source amount until then.
 func TestFake_EstimatedQuote(t *testing.T) {
 	fake, client, clock := newFake(t)
 	ctx := context.Background()
@@ -671,27 +671,39 @@ func TestFake_EstimatedQuote(t *testing.T) {
 	assert.Equal(t, "20", exact.TargetAmount)
 	assert.Empty(t, exact.SourceAmount)
 	assert.Empty(t, exact.SourceAsset)
-	assert.Equal(t, &payments.Estimate{ExchangeRate: rate, Fees: fees, EstimatedAt: clock.now}, exact.Estimate)
-	_, err = client.ExecuteTransfer(ctx, uuid.NewString(), exact.ID, testIP)
-	requireType(t, err, 500, "internal_server_error")
+	exactEstimate := &payments.Estimate{ExchangeRate: rate, Fees: fees, EstimatedAt: clock.now}
+	assert.Equal(t, exactEstimate, exact.Estimate)
 
-	// At once it fails too, for good under that key, and leaves a quote.
-	input.Execute = true
-	key := uuid.NewString()
-	_, refused := client.CreateWithdrawal(ctx, key, input)
-	requireType(t, refused, 500, "internal_server_error")
-	page, err := client.ListTransfers(ctx, payments.TransferFilter{AccountID: accountID, Status: payments.TransferStatusQuoted})
+	// It is executed all the same, and the amount leaves with the fees on top.
+	exact, err = client.ExecuteTransfer(ctx, uuid.NewString(), exact.ID, testIP)
 	require.NoError(t, err)
-	assert.Len(t, page.Transfers, 2)
-	assert.Equal(t, "80", fake.Balance(accountID, payments.AssetUSDC), "nothing moved")
+	assert.Equal(t, payments.TransferStatusProcessing, exact.Status)
+	assert.Empty(t, exact.SourceAmount, "not until it completes")
+	assert.Equal(t, "59.5", fake.Balance(accountID, payments.AssetUSDC))
+	require.True(t, fake.CompleteTransfer(exact.ID))
+	exact, err = client.GetTransfer(ctx, exact.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "20.5", exact.SourceAmount)
+	assert.Equal(t, payments.AssetUSDC, exact.SourceAsset)
+	assert.Equal(t, "20", exact.TargetAmount)
+	assert.Equal(t, fees, exact.Fees)
+	assert.Equal(t, exactEstimate, exact.Estimate, "the estimate stays as it was")
 
+	// At once too.
+	input.Execute = true
+	atOnce, err := client.CreateWithdrawal(ctx, uuid.NewString(), input)
+	require.NoError(t, err)
+	assert.Equal(t, payments.TransferStatusProcessing, atOnce.Status)
+	assert.Equal(t, exactEstimate, atOnce.Estimate)
+	assert.Equal(t, "39", fake.Balance(accountID, payments.AssetUSDC))
+
+	// With as many US dollars there it is priced, and still takes USDC.
 	fake.SetBalance(accountID, payments.AssetUSD, "20")
-	_, err = client.CreateWithdrawal(ctx, key, input)
-	assert.Equal(t, refused, err)
 	transfer, err = client.CreateWithdrawal(ctx, uuid.NewString(), input)
 	require.NoError(t, err)
 	assert.Equal(t, "20.5", transfer.SourceAmount)
 	assert.Nil(t, transfer.Estimate)
+	assert.Equal(t, "18.5", fake.Balance(accountID, payments.AssetUSDC))
 	assert.Equal(t, "20", fake.Balance(accountID, payments.AssetUSD), "the dollars stay")
 }
 

@@ -333,7 +333,7 @@ func mainPath(t *testing.T, w world) []observation {
 		o.see(step, transfer, err)
 	}
 	for _, deposit := range []struct{ name, address, amount string }{
-		{"first deposit", first.Address, "60.00"}, {"second deposit", second.Address, "40.00"},
+		{"first deposit", first.Address, "60.00"}, {"second deposit", second.Address, "70.00"},
 	} {
 		id := w.deposit(deposit.address, deposit.amount)
 		w.settle(id)
@@ -366,22 +366,31 @@ func mainPath(t *testing.T, w world) []observation {
 	o.see("read an unknown transfer", nil, err)
 	seeBalances("balances after a withdrawal")
 
-	// One of an exact amount at the bank, which Coinbase cannot price while the
-	// account holds no US dollars.
-	exact, err := withdraw(uuid.NewString(), method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, false)
-	require.NoError(t, err)
-	o.name(exact.ID, "exact withdrawal")
-	o.see("quote an exact amount", exact, err)
-	atOnceKey := uuid.NewString()
+	// Withdrawals of an exact amount at the bank, which Coinbase cannot price
+	// while the account holds no US dollars, so that their quotes have only an
+	// estimate. It executes them all the same, later or at once.
+	quoteExact := func(name string) *payments.Transfer {
+		t.Helper()
+		quote, err := withdraw(uuid.NewString(), method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, false)
+		require.NoError(t, err)
+		o.name(quote.ID, name)
+		return quote
+	}
+	exact := quoteExact("exact withdrawal")
+	o.see("quote an exact amount", exact, nil)
+	kept := quoteExact("exact quote kept") // until there are dollars
 	_, err = client.ExecuteTransfer(ctx, uuid.NewString(), exact.ID, testIP)
-	o.see("execute an exact amount", nil, err)
-	seeTransfer("an exact amount that failed", "exact withdrawal", exact.ID)
-	_, atOnceErr := withdraw(atOnceKey, method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, true)
-	o.see("withdraw an exact amount at once", nil, atOnceErr)
+	require.NoError(t, err)
+	o.see("executed an exact amount", w.settle(exact.ID), nil)
+	atOnceKey := uuid.NewString()
+	atOnce, err := withdraw(atOnceKey, method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, true)
+	require.NoError(t, err)
+	o.name(atOnce.ID, "exact withdrawal at once")
+	o.see("withdraw an exact amount at once", w.settle(atOnce.ID), nil)
 	page, err := client.ListTransfers(ctx, payments.TransferFilter{AccountID: account.ID})
 	require.NoError(t, err)
-	o.see("transfers after exact amounts that failed", page.Transfers, nil)
-	seeBalances("balances after exact amounts that failed")
+	o.see("transfers after exact amounts", page.Transfers, nil)
+	seeBalances("balances after exact amounts")
 
 	// One that comes back, as US dollars, and is found by listing alone.
 	before := quote.CreatedAt
@@ -428,15 +437,20 @@ func mainPath(t *testing.T, w world) []observation {
 		o.name(quote.ID, priced.step)
 		o.see(priced.step, quote, err)
 	}
-	_, err = client.ExecuteTransfer(ctx, uuid.NewString(), exact.ID, testIP)
-	o.see("execute the exact amount quoted before there were dollars", nil, err)
-	_, err = withdraw(atOnceKey, method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, true)
-	o.seeAgain("withdraw the exact amount at once, again under its key", atOnceErr, err)
+	_, err = client.ExecuteTransfer(ctx, uuid.NewString(), kept.ID, testIP)
+	require.NoError(t, err)
+	o.see("execute the exact amount quoted before there were dollars", w.settle(kept.ID), nil)
+	// Sent again under its key, the exact withdrawal made at once is answered
+	// with the transfer it made, not judged afresh as one the dollars now
+	// cover, and is not paid twice.
+	transfer, err = withdraw(atOnceKey, method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, true)
+	require.NoError(t, err)
+	o.see("withdraw the exact amount at once, again under its key", map[string]bool{"the same transfer": transfer.ID == atOnce.ID}, nil)
 	transfer, err = withdraw(uuid.NewString(), method.ID, payments.AssetUSDC, "10.00", payments.AmountTypeTarget, true)
 	require.NoError(t, err)
 	o.name(transfer.ID, "exact withdrawal the dollars cover")
 	o.see("withdraw an exact amount the dollars cover at once", w.settle(transfer.ID), nil)
-	seeBalances("balances after an exact withdrawal")
+	seeBalances("balances after exact withdrawals with dollars there")
 
 	// US dollars, to the bank and to a wallet, and USDC to a wallet.
 	transfer, err = withdraw(uuid.NewString(), method.ID, payments.AssetUSD, "5.00", payments.AmountTypeSource, true)

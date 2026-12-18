@@ -44,8 +44,8 @@
 //     exists the token is 409 already_exists, and once it was deleted 503
 //     service_unavailable, every time. Another customer may use it too.
 //   - A refused account, transfer or execute is remembered under its
-//     idempotency key, a 500 too. A refused payment method is not, and the
-//     same request is judged afresh.
+//     idempotency key. A refused payment method is not, and the same request
+//     is judged afresh.
 //   - A payment method read with another customer's ID is a 404. A deleted one
 //     is still read by its ID, inactive and with its link status as it was,
 //     and is in no list. Deleting it again succeeds, and deleting one of
@@ -55,9 +55,9 @@
 //     gets the amount and the fees are taken on top.
 //   - A transfer is priced for certain, except a withdrawal of USDC from an
 //     account that holds fewer US dollars than it comes to. That has an
-//     estimate in place of the final values until it completes. If its amount
-//     is the target's, executing it is 500 internal_server_error every time,
-//     whether at once or later, and it is left a quote.
+//     estimate in place of the final values until it completes, and is
+//     executed all the same, at once or later, even if its amount is the
+//     target's. It takes USDC, and leaves any US dollars alone.
 //   - No transfer says what its fees are (SetFees gives them).
 //   - The money must be there for a quote too, which reserves none of it. Too
 //     little of it, too many decimal places, and a payment method that is

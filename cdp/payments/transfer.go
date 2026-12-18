@@ -41,10 +41,12 @@ const (
 	// AmountTypeTarget: the target receives exactly the amount, in its own
 	// asset, and the fees leave the Coinbase account on top of it.
 	//
-	// It does not do for a withdrawal of USDC. The Sandbox prices one only
-	// while the account holds as many US dollars too, which it then leaves
-	// alone. Otherwise the quote has no SourceAmount, and every attempt to
-	// execute it is answered with a 500. What production does is not known.
+	// The Sandbox prices a withdrawal of USDC of this type only while the
+	// account holds as many US dollars too, which it then leaves alone.
+	// Otherwise the quote has no SourceAmount, so what will leave the account
+	// is known only once the withdrawal completes, and Coinbase executes it
+	// all the same. Until 17 December 2026 the Sandbox answered every attempt
+	// to execute one with a 500 instead. What production does is not known.
 	AmountTypeTarget AmountType = "target"
 )
 
@@ -117,8 +119,9 @@ type Transfer struct {
 	Source TransferParty  `json:"source"`
 	Target TransferParty  `json:"target"`
 
-	// SourceAmount is what leaves the source; empty, as is SourceAsset, on an
-	// estimated quote of an AmountTypeTarget.
+	// SourceAmount is what leaves the source. On an estimated quote of an
+	// AmountTypeTarget it is empty, as is SourceAsset, until the transfer
+	// completes.
 	SourceAmount string `json:"sourceAmount"`
 	SourceAsset  Asset  `json:"sourceAsset"`
 	// TargetAmount is what the target receives; empty when not final.

@@ -306,15 +306,16 @@ func (s *Server) createTransfer(body []byte) response {
 		return *refusal
 	}
 	s.transfers = append(s.transfers, t)
-	if *req.Execute && !s.execute(t) {
-		return s.api.Failure(http.StatusInternalServerError)
+	if *req.Execute {
+		s.execute(t)
 	}
 	return jsonResponse(http.StatusOK, t.toWire())
 }
 
 // priceable reports whether a transfer gets its final values at once. A
 // withdrawal of USDC does only if the account holds as many US dollars
-// already, though it takes none of them.
+// already, though it takes none of them. One that does not is executed all
+// the same.
 func (s *Server) priceable(t *transfer) bool {
 	return t.source.asset == payments.AssetUSD || t.target.paymentMethodID == "" ||
 		s.findAccount(t.source.accountID).balances[payments.AssetUSD] >= t.targetMicros
@@ -346,17 +347,12 @@ func (s *Server) checkSource(t *transfer) *response {
 	return &refusal
 }
 
-// execute starts a transfer, or reports that Coinbase cannot: it fails to
-// execute one for an exact amount that it could not price.
-func (s *Server) execute(t *transfer) bool {
-	if t.targetNamed && t.estimated {
-		return false
-	}
+// execute starts a transfer whose source has been checked.
+func (s *Server) execute(t *transfer) {
 	s.findAccount(t.source.accountID).add(t.source.asset, -t.sourceMicros)
 	t.status = payments.TransferStatusProcessing
 	t.executedAt = s.now()
 	t.updatedAt = t.executedAt
-	return true
 }
 
 func (s *Server) executeTransfer(id string, body []byte) response {
@@ -381,9 +377,7 @@ func (s *Server) executeTransfer(id string, body []byte) response {
 		if refusal := s.checkSource(t); refusal != nil {
 			return *refusal
 		}
-		if !s.execute(t) {
-			return s.api.Failure(http.StatusInternalServerError)
-		}
+		s.execute(t)
 	}
 	return jsonResponse(http.StatusOK, t.toWire())
 }

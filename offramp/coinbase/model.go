@@ -192,10 +192,17 @@ type User struct {
 	// DepositAddress is the Solana address at Coinbase that credits the
 	// account, as Coinbase gives it: base58 of 32 bytes, an owner address and
 	// not a token account. DepositAddressID is Coinbase's ID for it. Both are
-	// empty until it is made, and once set they never change (see
-	// Store.SetDepositAddress).
+	// empty until it is made, are set as soon as it is, active or not, and
+	// once set they never change (see Store.SetDepositAddress).
 	DepositAddress   string
 	DepositAddressID string
+
+	// DepositAddressActive is whether Coinbase has said the deposit address
+	// is active, the one status in which money sent to it is sure to be
+	// credited; false while there is none. Once set it never goes back (see
+	// Store.MarkDepositAddressActive). Only an active address is shown to the
+	// user, or paid to (see Store.CreatePayout).
+	DepositAddressActive bool
 
 	// Ach is the ACH authorization the user last agreed to, with the IP
 	// address and user agent they agreed from, which enabling a bank account
@@ -258,11 +265,14 @@ func (u *User) SetCoinbaseAccount(accountID string) (*User, bool, error) {
 	return nil, false, ErrAlreadySet
 }
 
-// SetDepositAddress returns u with its deposit address set, and whether that
-// changes it: it does once, and the same address and ID again change nothing.
-// Any other is ErrAlreadySet. It is ErrNoCoinbaseAccount for a user whose
-// Coinbase account is not set, since the address is that account's.
-func (u *User) SetDepositAddress(address, addressID string) (*User, bool, error) {
+// SetDepositAddress returns u with its deposit address set, active or not,
+// and whether that changes it: it does once. The same address and ID again
+// change nothing, unless they come active while u's is not active yet, which
+// marks it active as MarkDepositAddressActive does: an address is never
+// marked not active again. Any other address is ErrAlreadySet. It is
+// ErrNoCoinbaseAccount for a user whose Coinbase account is not set, since the
+// address is that account's.
+func (u *User) SetDepositAddress(address, addressID string, active bool) (*User, bool, error) {
 	if !isSolanaAddress(address) {
 		return nil, false, fmt.Errorf("%w: deposit address is not a solana address", ErrInvalidRecord)
 	}
@@ -272,15 +282,34 @@ func (u *User) SetDepositAddress(address, addressID string) (*User, bool, error)
 	switch {
 	case u.CoinbaseAccountID == "":
 		return nil, false, ErrNoCoinbaseAccount
-	case u.DepositAddress == address && u.DepositAddressID == addressID:
-		return u.Clone(), false, nil
 	case u.DepositAddress == "" && u.DepositAddressID == "":
 		out := u.Clone()
-		out.DepositAddress, out.DepositAddressID = address, addressID
+		out.DepositAddress, out.DepositAddressID, out.DepositAddressActive = address, addressID, active
 		out.Version++
 		return out, true, nil
+	case u.DepositAddress != address || u.DepositAddressID != addressID:
+		return nil, false, ErrAlreadySet
+	case active:
+		return u.MarkDepositAddressActive(address, addressID)
 	}
-	return nil, false, ErrAlreadySet
+	return u.Clone(), false, nil
+}
+
+// MarkDepositAddressActive returns u with its deposit address marked active,
+// and whether that changes it: it does once, and again changes nothing. It is
+// ErrDepositAddressMismatch for an address or ID that is not u's, or when u
+// has none.
+func (u *User) MarkDepositAddressActive(address, addressID string) (*User, bool, error) {
+	if u.DepositAddress == "" || u.DepositAddress != address || u.DepositAddressID != addressID {
+		return nil, false, ErrDepositAddressMismatch
+	}
+	if u.DepositAddressActive {
+		return u.Clone(), false, nil
+	}
+	out := u.Clone()
+	out.DepositAddressActive = true
+	out.Version++
+	return out, true, nil
 }
 
 // Clone returns a deep copy of u, or nil for a nil u.
@@ -381,15 +410,11 @@ type BankAccount struct {
 	// is not kept here.
 	Ach *AchVersion
 
-	// EnableAttempt counts the times the enabling lease was taken, from 1. It
-	// is what makes each attempt's requests to Coinbase its own (see
-	// Store.TakeEnableLease): no two attempts on one record share one. A
-	// record deleted and taken again counts from 1 again, which reuses no
-	// key in practice: it is deleted once its bank is removed, and bank
-	// linking never reuses an account ID, so one taken again after that is
-	// an orphan, of an account the user no longer has, which the account
-	// upkeep deletes. EnablingUntil is when the lease of the enable under way
-	// ends; nil when none is under way.
+	// EnableAttempt counts the times the enabling lease was taken, from 1,
+	// which tells an enable whether the lease is still its own (see
+	// Store.TakeEnableLease). A record deleted and taken again counts from 1
+	// again. EnablingUntil is when the lease of the enable under way ends;
+	// nil when none is under way.
 	EnableAttempt uint64
 	EnablingUntil *time.Time
 

@@ -29,8 +29,9 @@ import (
 //	pk = "user#<user ID hex>", every record of a user in one partition, with sk
 //	one of:
 //
-//	  #user                the coinbase.User: coinbase_account_id,
-//	                       deposit_address and deposit_address_id (S),
+//	  #user                the coinbase.User: coinbase_account_id (S),
+//	                       deposit_address and deposit_address_id (S) and
+//	                       deposit_address_active (BOOL), all three or none,
 //	                       ach_version_id (S), ach_agreed_at,
 //	                       ach_ip_address and ach_user_agent (S, as given),
 //	                       all four or none, and version.
@@ -87,7 +88,8 @@ import (
 // that neither a nudge nor a claim, which move no version, is lost to it.
 // What must agree is written in one TransactWriteItems: the user and the
 // lookup of their Coinbase account; a new payout, its swap's lookup, and a
-// check that its deposit address is the user's; a payout and the lookups of
+// check that its deposit address is the user's, and active; a payout and the
+// lookups of
 // the transfers an update gives it, at most four. A claim is one conditional
 // UpdateItem, whose condition is the whole decision, and a nudge one
 // UpdateItem conditioned on the nudges and due time it read.
@@ -135,13 +137,14 @@ const (
 	attrDueAt    = "due_at"    // N, nanos (GSI range)
 
 	// Users
-	attrCoinbaseAccountID = "coinbase_account_id" // S
-	attrDepositAddress    = "deposit_address"     // S, on a payout too
-	attrDepositAddressID  = "deposit_address_id"  // S
-	attrAchVersionID      = "ach_version_id"      // S, on a bank account too
-	attrAchAgreedAt       = "ach_agreed_at"       // N, on a bank account too
-	attrAchIPAddress      = "ach_ip_address"      // S, on a user only
-	attrAchUserAgent      = "ach_user_agent"      // S, on a user only
+	attrCoinbaseAccountID = "coinbase_account_id"    // S
+	attrDepositAddress    = "deposit_address"        // S, on a payout too
+	attrDepositAddressID  = "deposit_address_id"     // S
+	attrDepositActive     = "deposit_address_active" // BOOL
+	attrAchVersionID      = "ach_version_id"         // S, on a bank account too
+	attrAchAgreedAt       = "ach_agreed_at"          // N, on a bank account too
+	attrAchIPAddress      = "ach_ip_address"         // S, on a user only
+	attrAchUserAgent      = "ach_user_agent"         // S, on a user only
 
 	// Bank accounts
 	attrLinkID          = "bank_link_id"      // B, on a payout too
@@ -288,9 +291,15 @@ func (s *store) RecordAchAgreement(ctx context.Context, userID *commonpb.UserId,
 	})
 }
 
-func (s *store) SetDepositAddress(ctx context.Context, userID *commonpb.UserId, address, addressID string) (*coinbase.User, error) {
+func (s *store) SetDepositAddress(ctx context.Context, userID *commonpb.UserId, address, addressID string, active bool) (*coinbase.User, error) {
 	return s.changeUser(ctx, "set deposit address", userID, func(u *coinbase.User) (*coinbase.User, bool, error) {
-		return u.SetDepositAddress(address, addressID)
+		return u.SetDepositAddress(address, addressID, active)
+	})
+}
+
+func (s *store) MarkDepositAddressActive(ctx context.Context, userID *commonpb.UserId, address, addressID string) (*coinbase.User, error) {
+	return s.changeUser(ctx, "mark deposit address active", userID, func(u *coinbase.User) (*coinbase.User, bool, error) {
+		return u.MarkDepositAddressActive(address, addressID)
 	})
 }
 
@@ -506,14 +515,17 @@ func (s *store) CreatePayout(ctx context.Context, payout *coinbase.Payout) (*coi
 				ConditionExpression:      aws.String("attribute_not_exists(#pk)"),
 				ExpressionAttributeNames: map[string]string{"#pk": attrPK},
 			}},
-			// The user's deposit address never changes once set, so it is
-			// checked here rather than read.
+			// The user's deposit address never changes once set, nor stops
+			// being active, so it is checked here rather than read.
 			types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
-				TableName:                 aws.String(s.table),
-				Key:                       ownerKey,
-				ConditionExpression:       aws.String("#address = :address"),
-				ExpressionAttributeNames:  map[string]string{"#address": attrDepositAddress},
-				ExpressionAttributeValues: map[string]types.AttributeValue{":address": avS(created.DepositAddress)},
+				TableName:                aws.String(s.table),
+				Key:                      ownerKey,
+				ConditionExpression:      aws.String("#address = :address AND #active = :active"),
+				ExpressionAttributeNames: map[string]string{"#address": attrDepositAddress, "#active": attrDepositActive},
+				ExpressionAttributeValues: map[string]types.AttributeValue{
+					":address": avS(created.DepositAddress),
+					":active":  avBool(true),
+				},
 			}},
 		)
 		if lost == nil {
@@ -551,7 +563,7 @@ func (s *store) CreatePayout(ctx context.Context, payout *coinbase.Payout) (*coi
 		if err != nil {
 			return result{}, err
 		}
-		if owner.DepositAddress != created.DepositAddress {
+		if owner.DepositAddress != created.DepositAddress || !owner.DepositAddressActive {
 			return result{}, coinbase.ErrDepositAddressMismatch
 		}
 		return result{}, lost
@@ -1109,8 +1121,11 @@ func userItem(u *coinbase.User) map[string]types.AttributeValue {
 		attrVersion: avUint(u.Version),
 	})
 	setS(item, attrCoinbaseAccountID, u.CoinbaseAccountID)
-	setS(item, attrDepositAddress, u.DepositAddress)
-	setS(item, attrDepositAddressID, u.DepositAddressID)
+	if u.DepositAddress != "" {
+		item[attrDepositAddress] = avS(u.DepositAddress)
+		item[attrDepositAddressID] = avS(u.DepositAddressID)
+		item[attrDepositActive] = avBool(u.DepositAddressActive)
+	}
 	setAchAgreement(item, u.Ach)
 	return item
 }
@@ -1120,11 +1135,10 @@ func userFromItem(item map[string]types.AttributeValue) (*coinbase.User, error) 
 	u := &coinbase.User{
 		UserID:            d.user(),
 		CoinbaseAccountID: d.optionalStr(attrCoinbaseAccountID),
-		DepositAddress:    d.optionalStr(attrDepositAddress),
-		DepositAddressID:  d.optionalStr(attrDepositAddressID),
 		Ach:               d.achAgreement(),
 		Version:           d.uint(attrVersion),
 	}
+	u.DepositAddress, u.DepositAddressID, u.DepositAddressActive = d.depositAddress()
 	if d.err != nil {
 		return nil, fmt.Errorf("stored offramp user: %w", d.err)
 	}
@@ -1384,6 +1398,13 @@ func (d *decoder) bytes(attr string) []byte {
 	return nil
 }
 
+func (d *decoder) boolean(attr string) bool {
+	if av, ok := attribute[*types.AttributeValueMemberBOOL](d, attr); ok {
+		return av.Value
+	}
+	return false
+}
+
 func (d *decoder) number(attr string) string {
 	if av, ok := attribute[*types.AttributeValueMemberN](d, attr); ok {
 		return av.Value
@@ -1451,6 +1472,15 @@ func (d *decoder) achAgreement() *coinbase.AchAgreement {
 		IPAddress: d.str(attrAchIPAddress),
 		UserAgent: d.str(attrAchUserAgent),
 	}
+}
+
+// depositAddress reads a user's deposit address, its ID and whether it is
+// active: all three there, or none.
+func (d *decoder) depositAddress() (address, id string, active bool) {
+	if !d.allOrNone(attrDepositAddress, attrDepositAddressID, attrDepositActive) {
+		return "", "", false
+	}
+	return d.optionalStr(attrDepositAddress), d.optionalStr(attrDepositAddressID), d.boolean(attrDepositActive)
 }
 
 // achVersion reads what a bank account keeps of an ACH agreement: its two
@@ -1521,8 +1551,9 @@ func (d *decoder) user() *commonpb.UserId {
 	return &commonpb.UserId{Value: id[:]}
 }
 
-func avS(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
-func avB(v []byte) types.AttributeValue { return &types.AttributeValueMemberB{Value: v} }
+func avS(v string) types.AttributeValue  { return &types.AttributeValueMemberS{Value: v} }
+func avB(v []byte) types.AttributeValue  { return &types.AttributeValueMemberB{Value: v} }
+func avBool(v bool) types.AttributeValue { return &types.AttributeValueMemberBOOL{Value: v} }
 func avUint(v uint64) types.AttributeValue {
 	return &types.AttributeValueMemberN{Value: strconv.FormatUint(v, 10)}
 }

@@ -202,8 +202,13 @@ func TestOfframpCoinbase_DynamoDBReadsAreConsistent(t *testing.T) {
 	})
 	_, err := s.SetCoinbaseAccount(ctx, user, account)
 	require.NoError(t, err)
+	addressID := "depositDestination_" + uuid.NewString()
 	asked(&gets, func() error {
-		_, err := s.SetDepositAddress(ctx, user, addressOf(user), "depositDestination_"+uuid.NewString())
+		_, err := s.SetDepositAddress(ctx, user, addressOf(user), addressID, false)
+		return err
+	})
+	asked(&gets, func() error {
+		_, err := s.MarkDepositAddressActive(ctx, user, addressOf(user), addressID)
 		return err
 	})
 	asked(&gets, func() error { _, err := s.GetUser(ctx, user); return err })
@@ -348,7 +353,11 @@ func TestOfframpCoinbase_DynamoDBConflicts(t *testing.T) {
 			return err
 		}},
 		{"set deposit address", func() error {
-			_, err := s.SetDepositAddress(ctx, user, addressOf(user), "depositDestination_"+uuid.NewString())
+			_, err := s.SetDepositAddress(ctx, user, addressOf(user), "depositDestination_"+hex.EncodeToString(user.Value), false)
+			return err
+		}},
+		{"mark deposit address active", func() error {
+			_, err := s.MarkDepositAddressActive(ctx, user, addressOf(user), "depositDestination_"+hex.EncodeToString(user.Value))
 			return err
 		}},
 		{"take enable lease", func() error {
@@ -700,6 +709,55 @@ func TestOfframpCoinbase_DynamoDBAchAttributes(t *testing.T) {
 	}
 }
 
+// TestOfframpCoinbase_DynamoDBDepositAddressAttributes checks that a user's
+// deposit address is kept as three flat attributes, whether it is active a
+// boolean, there exactly when the address is, and read only all together.
+func TestOfframpCoinbase_DynamoDBDepositAddressAttributes(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	user := model.MustGenerateUserID()
+	addressID := "depositDestination_" + hex.EncodeToString(user.Value)
+
+	_, err := s.SetCoinbaseAccount(ctx, user, "account_"+hex.EncodeToString(user.Value))
+	require.NoError(t, err)
+	item, err := s.get(ctx, userKey(user))
+	require.NoError(t, err)
+	for _, attr := range []string{attrDepositAddress, attrDepositAddressID, attrDepositActive} {
+		require.NotContains(t, item, attr)
+	}
+	_, err = s.SetDepositAddress(ctx, user, addressOf(user), addressID, false)
+	require.NoError(t, err)
+	item, err = s.get(ctx, userKey(user))
+	require.NoError(t, err)
+	require.Equal(t, avS(addressOf(user)), item[attrDepositAddress])
+	require.Equal(t, avS(addressID), item[attrDepositAddressID])
+	require.Equal(t, avBool(false), item[attrDepositActive])
+
+	_, err = s.MarkDepositAddressActive(ctx, user, addressOf(user), addressID)
+	require.NoError(t, err)
+	item, err = s.get(ctx, userKey(user))
+	require.NoError(t, err)
+	require.Equal(t, avBool(true), item[attrDepositActive])
+
+	// A user missing any one of the three cannot be read.
+	for _, attr := range []string{attrDepositAddress, attrDepositAddressID, attrDepositActive} {
+		broken := model.MustGenerateUserID()
+		_, err := s.SetCoinbaseAccount(ctx, broken, "account_"+hex.EncodeToString(broken.Value))
+		require.NoError(t, err)
+		_, err = s.SetDepositAddress(ctx, broken, addressOf(broken), "depositDestination_"+hex.EncodeToString(broken.Value), true)
+		require.NoError(t, err)
+		_, err = testEnv.Client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:                aws.String(testTable),
+			Key:                      userKey(broken),
+			UpdateExpression:         aws.String("REMOVE #attr"),
+			ExpressionAttributeNames: map[string]string{"#attr": attr},
+		})
+		require.NoError(t, err)
+		_, err = s.GetUser(ctx, broken)
+		require.ErrorContains(t, err, attrDepositActive, attr)
+	}
+}
+
 // newTestStore provisions the table and returns a store on it, which is reset
 // when the test ends.
 func newTestStore(t *testing.T) *store {
@@ -833,13 +891,14 @@ func mustCreate(t *testing.T, s coinbase.Store, user *commonpb.UserId, startedAt
 }
 
 // setUp records the user with a Coinbase account and the deposit address
-// that is theirs in these tests (addressOf), as many times as it is called.
+// that is theirs in these tests (addressOf), active, as many times as it is
+// called.
 func setUp(t *testing.T, s coinbase.Store, user *commonpb.UserId) {
 	t.Helper()
 	ctx := context.Background()
 	_, err := s.SetCoinbaseAccount(ctx, user, "account_"+hex.EncodeToString(user.Value))
 	require.NoError(t, err)
-	_, err = s.SetDepositAddress(ctx, user, addressOf(user), "depositDestination_"+hex.EncodeToString(user.Value))
+	_, err = s.SetDepositAddress(ctx, user, addressOf(user), "depositDestination_"+hex.EncodeToString(user.Value), true)
 	require.NoError(t, err)
 }
 

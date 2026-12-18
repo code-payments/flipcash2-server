@@ -39,6 +39,7 @@ func RunStoreTests(t *testing.T, s coinbase.Store, teardown func()) {
 		{"CoinbaseAccount", testStore_CoinbaseAccount},
 		{"ConcurrentCoinbaseAccounts", testStore_ConcurrentCoinbaseAccounts},
 		{"DepositAddress", testStore_DepositAddress},
+		{"ConcurrentDepositAddresses", testStore_ConcurrentDepositAddresses},
 		{"UserAndBankAccounts", testStore_UserAndBankAccounts},
 
 		{"EnableLease", testStore_EnableLease},
@@ -205,16 +206,21 @@ func mustEnable(t *testing.T, s coinbase.Store, user *commonpb.UserId, now time.
 }
 
 // mustSetUp records the user with the Coinbase account and deposit address
-// that are theirs in these tests (coinbaseAccountOf, addressOf), as many
-// times as it is called.
+// that are theirs in these tests (coinbaseAccountOf, addressOf,
+// addressIDOf), the address active, as many times as it is called.
 func mustSetUp(t *testing.T, s coinbase.Store, user *commonpb.UserId) *coinbase.User {
 	t.Helper()
 	ctx := context.Background()
 	_, err := s.SetCoinbaseAccount(ctx, user, coinbaseAccountOf(user))
 	require.NoError(t, err)
-	u, err := s.SetDepositAddress(ctx, user, addressOf(user), "depositDestination_"+hex.EncodeToString(user.Value))
+	u, err := s.SetDepositAddress(ctx, user, addressOf(user), addressIDOf(user), true)
 	require.NoError(t, err)
 	return u
+}
+
+// addressIDOf is Coinbase's ID of the user's deposit address in these tests.
+func addressIDOf(user *commonpb.UserId) string {
+	return "depositDestination_" + hex.EncodeToString(user.Value)
 }
 
 // coinbaseAccountOf is the user's Coinbase account in these tests.
@@ -461,7 +467,10 @@ func testStore_NothingStored(t *testing.T, s coinbase.Store) {
 	_, err = s.FinishSweep(ctx, 0, base)
 	require.ErrorIs(t, err, coinbase.ErrStale)
 
-	// Reading made nothing.
+	_, err = s.MarkDepositAddressActive(ctx, user, addressOf(user), addressIDOf(user))
+	require.ErrorIs(t, err, coinbase.ErrDepositAddressMismatch)
+
+	// Reading, and refusing, made nothing.
 	_, err = s.GetUser(ctx, user)
 	require.ErrorIs(t, err, coinbase.ErrUserNotFound)
 	_, err = s.GetBankAccount(ctx, user, id)
@@ -508,15 +517,19 @@ func testStore_RefusesInvalidInput(t *testing.T, s coinbase.Store) {
 		_, err := s.SetCoinbaseAccount(ctx, user, id)
 		require.ErrorIs(t, err, coinbase.ErrInvalidRecord, "%q", id)
 	}
-	_, err = s.SetDepositAddress(ctx, short, newAddress(), newCoinbaseID("depositDestination"))
+	_, err = s.SetDepositAddress(ctx, short, newAddress(), newCoinbaseID("depositDestination"), true)
+	require.ErrorIs(t, err, coinbase.ErrInvalidRecord)
+	_, err = s.MarkDepositAddressActive(ctx, short, newAddress(), newCoinbaseID("depositDestination"))
 	require.ErrorIs(t, err, coinbase.ErrInvalidRecord)
 	for name, address := range map[string][2]string{
 		"not base58": {"0OIl", newCoinbaseID("depositDestination")},
 		"short":      {base58.Encode(make([]byte, 31)), newCoinbaseID("depositDestination")},
 		"no id":      {newAddress(), ""},
 	} {
-		_, err := s.SetDepositAddress(ctx, user, address[0], address[1])
-		require.ErrorIs(t, err, coinbase.ErrInvalidRecord, name)
+		for _, active := range []bool{false, true} {
+			_, err := s.SetDepositAddress(ctx, user, address[0], address[1], active)
+			require.ErrorIs(t, err, coinbase.ErrInvalidRecord, name)
+		}
 	}
 	_, err = s.GetUser(ctx, user)
 	require.ErrorIs(t, err, coinbase.ErrUserNotFound)
@@ -838,18 +851,21 @@ func testStore_DepositAddress(t *testing.T, s coinbase.Store) {
 	user := model.MustGenerateUserID()
 	address, addressID := newAddress(), newCoinbaseID("depositDestination")
 
-	// Not before the Coinbase account.
-	_, err := s.SetDepositAddress(ctx, user, address, addressID)
+	// Not before the Coinbase account, and none to mark active.
+	_, err := s.SetDepositAddress(ctx, user, address, addressID, true)
 	require.ErrorIs(t, err, coinbase.ErrNoCoinbaseAccount)
 	_, err = s.RecordAchAgreement(ctx, user, achAt(0))
 	require.NoError(t, err)
-	_, err = s.SetDepositAddress(ctx, user, address, addressID)
+	_, err = s.SetDepositAddress(ctx, user, address, addressID, false)
 	require.ErrorIs(t, err, coinbase.ErrNoCoinbaseAccount)
-
 	account := newCoinbaseID("account")
 	_, err = s.SetCoinbaseAccount(ctx, user, account)
 	require.NoError(t, err)
-	got, err := s.SetDepositAddress(ctx, user, address, addressID)
+	_, err = s.MarkDepositAddressActive(ctx, user, address, addressID)
+	require.ErrorIs(t, err, coinbase.ErrDepositAddressMismatch)
+
+	// Set as Coinbase made it, not active yet.
+	got, err := s.SetDepositAddress(ctx, user, address, addressID, false)
 	require.NoError(t, err)
 	want := &coinbase.User{
 		UserID:            user,
@@ -862,19 +878,127 @@ func testStore_DepositAddress(t *testing.T, s coinbase.Store) {
 	requireUser(t, want, got)
 	requireStoredUser(t, s, want)
 
-	// The same again changes nothing, and any other is refused.
-	got, err = s.SetDepositAddress(ctx, user, address, addressID)
+	// The same again changes nothing, and any other is refused, set or
+	// marked active.
+	got, err = s.SetDepositAddress(ctx, user, address, addressID, false)
 	require.NoError(t, err)
 	requireUser(t, want, got)
-	for name, other := range map[string][2]string{
+	others := map[string][2]string{
 		"address": {newAddress(), addressID},
 		"id":      {address, newCoinbaseID("depositDestination")},
 		"both":    {newAddress(), newCoinbaseID("depositDestination")},
-	} {
-		_, err := s.SetDepositAddress(ctx, user, other[0], other[1])
-		require.ErrorIs(t, err, coinbase.ErrAlreadySet, name)
+	}
+	for name, other := range others {
+		for _, active := range []bool{false, true} {
+			_, err := s.SetDepositAddress(ctx, user, other[0], other[1], active)
+			require.ErrorIs(t, err, coinbase.ErrAlreadySet, name)
+		}
+		_, err := s.MarkDepositAddressActive(ctx, user, other[0], other[1])
+		require.ErrorIs(t, err, coinbase.ErrDepositAddressMismatch, name)
 	}
 	requireStoredUser(t, s, want)
+
+	// Marked active once: marked again, or set again either way, it changes
+	// nothing, its version included, and is never marked not active.
+	got, err = s.MarkDepositAddressActive(ctx, user, address, addressID)
+	require.NoError(t, err)
+	want.DepositAddressActive, want.Version = true, 4
+	requireUser(t, want, got)
+	requireStoredUser(t, s, want)
+	got, err = s.MarkDepositAddressActive(ctx, user, address, addressID)
+	require.NoError(t, err)
+	requireUser(t, want, got)
+	for _, active := range []bool{false, true} {
+		got, err = s.SetDepositAddress(ctx, user, address, addressID, active)
+		require.NoError(t, err)
+		requireUser(t, want, got)
+	}
+	for name, other := range others {
+		_, err := s.MarkDepositAddressActive(ctx, user, other[0], other[1])
+		require.ErrorIs(t, err, coinbase.ErrDepositAddressMismatch, name)
+	}
+	requireStoredUser(t, s, want)
+
+	// Set active from the start, or set again active once it was not: it is
+	// active, each a change of one version.
+	for name, sets := range map[string][]bool{"at once": {true}, "later": {false, true}} {
+		other := model.MustGenerateUserID()
+		otherAccount := newCoinbaseID("account")
+		_, err := s.SetCoinbaseAccount(ctx, other, otherAccount)
+		require.NoError(t, err, name)
+		otherAddress, otherID := newAddress(), newCoinbaseID("depositDestination")
+		for _, active := range sets {
+			_, err := s.SetDepositAddress(ctx, other, otherAddress, otherID, active)
+			require.NoError(t, err, name)
+		}
+		requireStoredUser(t, s, &coinbase.User{
+			UserID:               other,
+			CoinbaseAccountID:    otherAccount,
+			DepositAddress:       otherAddress,
+			DepositAddressID:     otherID,
+			DepositAddressActive: true,
+			Version:              uint64(1 + len(sets)),
+		})
+	}
+}
+
+// testStore_ConcurrentDepositAddresses checks that of addresses set at once
+// one is the user's, and that an address marked active at once, by marks and
+// by sets, is marked once.
+func testStore_ConcurrentDepositAddresses(t *testing.T, s coinbase.Store) {
+	ctx := context.Background()
+
+	user := model.MustGenerateUserID()
+	_, err := s.SetCoinbaseAccount(ctx, user, newCoinbaseID("account"))
+	require.NoError(t, err)
+	addresses := make([][2]string, 8)
+	errs := make([]error, len(addresses))
+	var fs []func()
+	for i := range addresses {
+		addresses[i] = [2]string{newAddress(), newCoinbaseID("depositDestination")}
+		fs = append(fs, func() { _, errs[i] = s.SetDepositAddress(ctx, user, addresses[i][0], addresses[i][1], i%2 == 0) })
+	}
+	together(fs...)
+	stored, err := s.GetUser(ctx, user)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), stored.Version)
+	set := 0
+	for i, err := range errs {
+		if addresses[i][0] != stored.DepositAddress {
+			require.ErrorIs(t, err, coinbase.ErrAlreadySet)
+			continue
+		}
+		set++
+		require.NoError(t, err)
+		require.Equal(t, addresses[i][1], stored.DepositAddressID)
+		require.Equal(t, i%2 == 0, stored.DepositAddressActive)
+	}
+	require.Equal(t, 1, set)
+
+	other := model.MustGenerateUserID()
+	_, err = s.SetCoinbaseAccount(ctx, other, newCoinbaseID("account"))
+	require.NoError(t, err)
+	address, addressID := newAddress(), newCoinbaseID("depositDestination")
+	_, err = s.SetDepositAddress(ctx, other, address, addressID, false)
+	require.NoError(t, err)
+	fs = nil
+	for i := range errs {
+		fs = append(fs, func() {
+			if i%2 == 0 {
+				_, errs[i] = s.MarkDepositAddressActive(ctx, other, address, addressID)
+			} else {
+				_, errs[i] = s.SetDepositAddress(ctx, other, address, addressID, true)
+			}
+		})
+	}
+	together(fs...)
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	stored, err = s.GetUser(ctx, other)
+	require.NoError(t, err)
+	require.True(t, stored.DepositAddressActive)
+	require.Equal(t, uint64(3), stored.Version)
 }
 
 func testStore_UserAndBankAccounts(t *testing.T, s coinbase.Store) {
@@ -1361,7 +1485,7 @@ func testStore_CreatePayout(t *testing.T, s coinbase.Store) {
 }
 
 // testStore_CreatePayoutDepositAddress checks that a payout is created only
-// with its user's deposit address.
+// with its user's deposit address, and only once that is active.
 func testStore_CreatePayoutDepositAddress(t *testing.T, s coinbase.Store) {
 	ctx := context.Background()
 	user := model.MustGenerateUserID()
@@ -1385,6 +1509,9 @@ func testStore_CreatePayoutDepositAddress(t *testing.T, s coinbase.Store) {
 	_, err := s.SetCoinbaseAccount(ctx, user, coinbaseAccountOf(user))
 	require.NoError(t, err)
 	refused("no address")
+	_, err = s.SetDepositAddress(ctx, user, addressOf(user), addressIDOf(user), false)
+	require.NoError(t, err)
+	refused("address not active")
 	mustSetUp(t, s, user)
 	refused("another address")
 
@@ -2434,6 +2561,8 @@ func testStore_UsersAreIsolated(t *testing.T, s coinbase.Store) {
 	// Nothing of a's is b's to read or change.
 	_, err := s.GetUser(ctx, b)
 	require.ErrorIs(t, err, coinbase.ErrUserNotFound)
+	_, err = s.MarkDepositAddressActive(ctx, b, userA.DepositAddress, userA.DepositAddressID)
+	require.ErrorIs(t, err, coinbase.ErrDepositAddressMismatch)
 	u, accounts, err := s.GetUserAndBankAccounts(ctx, b)
 	require.NoError(t, err)
 	require.Nil(t, u)

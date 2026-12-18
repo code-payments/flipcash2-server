@@ -162,7 +162,21 @@ func (m *memory) SetCoinbaseAccount(_ context.Context, userID *commonpb.UserId, 
 	return out.Clone(), nil
 }
 
-func (m *memory) SetDepositAddress(_ context.Context, userID *commonpb.UserId, address, addressID string) (*coinbase.User, error) {
+func (m *memory) SetDepositAddress(_ context.Context, userID *commonpb.UserId, address, addressID string, active bool) (*coinbase.User, error) {
+	return m.changeUser(userID, func(u *coinbase.User) (*coinbase.User, bool, error) {
+		return u.SetDepositAddress(address, addressID, active)
+	})
+}
+
+func (m *memory) MarkDepositAddressActive(_ context.Context, userID *commonpb.UserId, address, addressID string) (*coinbase.User, error) {
+	return m.changeUser(userID, func(u *coinbase.User) (*coinbase.User, bool, error) {
+		return u.MarkDepositAddressActive(address, addressID)
+	})
+}
+
+// changeUser replaces the user's record with what change makes of it, or of a
+// new one for a user with none, when change says it changed.
+func (m *memory) changeUser(userID *commonpb.UserId, change func(*coinbase.User) (*coinbase.User, bool, error)) (*coinbase.User, error) {
 	if err := coinbase.ValidateUserID(userID); err != nil {
 		return nil, err
 	}
@@ -171,7 +185,7 @@ func (m *memory) SetDepositAddress(_ context.Context, userID *commonpb.UserId, a
 	defer m.Unlock()
 
 	u := m.user(userID)
-	out, changed, err := u.recordOf(userID).SetDepositAddress(address, addressID)
+	out, changed, err := change(u.recordOf(userID))
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +302,7 @@ func (m *memory) CreatePayout(_ context.Context, payout *coinbase.Payout) (*coin
 		return m.users[claim.user].payouts[claim.id].Clone(), false, nil
 	}
 	u := m.user(payout.UserID)
-	if u.record == nil || u.record.DepositAddress != payout.DepositAddress {
+	if u.record == nil || u.record.DepositAddress != payout.DepositAddress || !u.record.DepositAddressActive {
 		return nil, false, coinbase.ErrDepositAddressMismatch
 	}
 	if _, ok := u.payouts[payout.ID]; ok {

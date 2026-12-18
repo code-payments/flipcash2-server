@@ -307,6 +307,60 @@ func TestFake_DepositAddresses(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestFake_DepositAddressReadiness checks an account not ready for deposit
+// addresses, whose refusal is remembered under its key, and addresses that
+// start, and are moved, in a status other than active.
+func TestFake_DepositAddressReadiness(t *testing.T) {
+	fake, client, clock := newFake(t)
+	ctx := context.Background()
+	create := func(key, accountID string) (*payments.DepositAddress, error) {
+		return client.CreateDepositAddress(ctx, key, &payments.DepositAddressInput{AccountID: accountID, RequesterIPAddress: testIP})
+	}
+
+	fake.SetNewAccountsReady(false)
+	accountID := newAccount(t, fake, client, testCustomerID, nil)
+	fake.SetNewAccountsReady(true)
+	readyID := newAccount(t, fake, client, testCustomerID, nil)
+	key := uuid.NewString()
+	_, err := create(key, accountID)
+	requireType(t, err, http.StatusConflict, payments.ErrorTypeAccountNotReady)
+	ready, err := create(uuid.NewString(), readyID)
+	require.NoError(t, err)
+	assert.Equal(t, payments.DepositAddressStatusActive, ready.Status)
+
+	require.True(t, fake.SetAccountReady(accountID, true))
+	assert.False(t, fake.SetAccountReady(testAccountID, true))
+	_, err = create(key, accountID)
+	requireType(t, err, http.StatusConflict, payments.ErrorTypeAccountNotReady)
+	first, err := create(uuid.NewString(), accountID)
+	require.NoError(t, err, "a new key is judged afresh")
+	assert.Equal(t, payments.DepositAddressStatusActive, first.Status)
+
+	fake.SetNewDepositAddressStatus(payments.DepositAddressStatusPending)
+	pending, err := create(uuid.NewString(), accountID)
+	require.NoError(t, err)
+	assert.Equal(t, payments.DepositAddressStatusPending, pending.Status)
+	fake.SetNewDepositAddressStatus(payments.DepositAddressStatusActive)
+	got, err := client.GetDepositAddress(ctx, accountID, pending.ID)
+	require.NoError(t, err)
+	assert.Equal(t, pending, got)
+
+	clock.now = clock.now.Add(time.Minute)
+	require.True(t, fake.SetDepositAddressStatus(pending.ID, payments.DepositAddressStatusActive))
+	require.True(t, fake.SetDepositAddressStatus(first.ID, payments.DepositAddressStatusInactive))
+	assert.False(t, fake.SetDepositAddressStatus(testDepositAddressID, payments.DepositAddressStatusActive))
+	got, err = client.GetDepositAddress(ctx, accountID, pending.ID)
+	require.NoError(t, err)
+	assert.Equal(t, payments.DepositAddressStatusActive, got.Status)
+	assert.True(t, clock.now.Equal(got.UpdatedAt), "updated at %v", got.UpdatedAt)
+	assert.True(t, pending.CreatedAt.Equal(got.CreatedAt))
+	addresses, err := client.ListDepositAddresses(ctx, accountID)
+	require.NoError(t, err)
+	require.Len(t, addresses, 2)
+	assert.Equal(t, []payments.DepositAddressStatus{payments.DepositAddressStatusActive, payments.DepositAddressStatusInactive},
+		[]payments.DepositAddressStatus{addresses[0].Status, addresses[1].Status})
+}
+
 func TestFake_PaymentMethodRefusals(t *testing.T) {
 	fake, client, _ := newFake(t)
 	ctx := context.Background()

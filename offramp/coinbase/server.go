@@ -4,21 +4,24 @@
 // what payouts need in a Store, whose comment says what is kept and how it
 // changes.
 //
-// So far the server answers GetPayoutOptions, AuthorizeAch, GetPayoutStatus
-// and ListPayouts, which read what is recorded and record a user's agreement
-// to the ACH authorization. Nothing here calls Coinbase or Plaid yet:
-// EnableBankAccount and StartPayout, which will, answer UNIMPLEMENTED (see
-// "Not built").
+// So far the server answers GetPayoutOptions, AuthorizeAch, EnableBankAccount,
+// GetPayoutStatus and ListPayouts: it reads what is recorded, records a user's
+// agreement to the ACH authorization, and registers a user's bank accounts
+// with Coinbase. StartPayout answers UNIMPLEMENTED (see "Not built").
 //
 // # Who may use it
 //
-// GetPayoutOptions and AuthorizeAch are behind a staff gate for now
-// (staffOnly), and answer DENIED to a caller who is not staff. It is
+// GetPayoutOptions, AuthorizeAch and EnableBankAccount are behind a staff gate
+// for now (staffOnly), and answer DENIED to a caller who is not staff. It is
 // transitional while the feature is built, as bank linking's is, and is removed
-// by deleting its checks. Nothing else answers DENIED: neither RPC reads the
-// caller's verification or asks Coinbase anything, since GetPayoutOptions does
-// not say whether the caller is verified (GetKycState does), and AuthorizeAch
-// only records what the user agreed to. GetPayoutStatus and ListPayouts check
+// by deleting its checks. EnableBankAccount also answers DENIED to a caller
+// Coinbase has blocked (see "Enabling a bank account"). GetPayoutOptions and
+// AuthorizeAch answer DENIED for nothing else: neither reads the caller's
+// verification or asks Coinbase where the caller stands, since
+// GetPayoutOptions does not say whether the caller is verified (GetKycState
+// does), and AuthorizeAch only records what the user agreed to.
+// GetPayoutOptions asks Coinbase only whether a deposit address not active yet
+// is now (see "Payout options"). GetPayoutStatus and ListPayouts check
 // nothing, and never answer DENIED: a user can always follow the payouts they
 // started.
 //
@@ -44,15 +47,36 @@
 //     the account itself.
 //
 // A record of an account that no link holds any more is not listed: the
-// account upkeep, not built yet, deletes it. The deposit address is the
-// user's, unset until it is made. The ACH authorization and the limits are the
-// server's Config.
+// account upkeep, not built yet, deletes it. The ACH authorization and the
+// limits are the server's Config.
+//
+// The deposit address is the user's (see "The user's Coinbase account"), and
+// is shown only once it is active, the one status in which money sent to it
+// is sure to be credited: it is unset while none is recorded, and while the
+// one recorded is not active yet, even when an account is ENABLED. While it
+// is recorded not active, the options read that one address again from
+// Coinbase by its ID (payments.Client.GetDepositAddress), within
+// depositAddressReadTimeout (2 seconds), after the reads above, since it
+// needs the user's record. Once Coinbase says it is active it is recorded so
+// (Store.MarkDepositAddressActive) and shown, and from then on Coinbase is not
+// asked again. The read needs no IP address, and nothing is made here.
+//
+// Nothing that goes wrong with the address fails the options: it is left
+// unset, as it is while Coinbase holds it pending, and the app gets the
+// options again later. A read that fails or runs out of time, or a failure to
+// record the address active, is logged as a warning, Coinbase's errors by
+// their status, type and correlation ID alone; so is an address Coinbase
+// holds inactive, which it never made ready. Nothing replaces such an address
+// for now (see "Not built"), so the user can make no payout until one does.
+//
+// EnableBankAccount answers OK with the options made the same way, so its
+// answer too reads again a deposit address recorded not active.
 //
 // # The ACH authorization
 //
 // The server holds one version of the text (Config.AchAuthorization). Its
 // VersionID is both what the app is shown and sends back in AuthorizeAch, and
-// what enabling a bank account will send Coinbase as the version of the
+// what enabling a bank account sends Coinbase as the version of the
 // agreement. A new text comes with a new version ID, and the two are changed
 // together, in the parent's configuration: no text is in this repository.
 //
@@ -84,6 +108,213 @@
 // moment, so an app may be told OUTDATED by one server for the version another
 // showed it. It gets the options again, as after any OUTDATED.
 //
+// # Enabling a bank account
+//
+// EnableBankAccount registers one of the caller's linked accounts with
+// Coinbase as a payment method, which is what a payout pays. It answers in the
+// order EnableBankAccountResponse fixes, and asks Plaid and Coinbase about the
+// account only once each answer that needs neither is ruled out:
+//
+//  1. DENIED for a caller who is not staff.
+//  2. The caller's status with Coinbase for PRODUCT_OFFRAMP, read from
+//     Coinbase each time (kyccoinbase.StatusReader), as linking a bank reads
+//     it (package bank/plaid): DENIED when BLOCKED, KYC_REQUIRED when anything
+//     but VERIFIED. A status that cannot be read fails the RPC.
+//  3. NOT_FOUND for an account the caller has not linked, as Flipcash holds
+//     their links (bankplaid.Links.GetAccount), with no call to Plaid.
+//  4. The account's status, worked out as GetPayoutOptions works it out
+//     (accountState): OK, with the caller's options, for one ENABLED, and
+//     BANK_LINK_NEEDS_ACTION for one NEEDS_REPAIR, with nothing asked of Plaid
+//     or Coinbase and nothing written. One NOT_ENABLED or REFUSED goes on: an
+//     account refused may be tried again.
+//  5. AUTHORIZATION_REQUIRED unless the caller's latest ACH agreement
+//     (User.Ach) is of the version the server holds, compared exactly.
+//
+// The rest is done under the account's enabling lease (Store.TakeEnableLease),
+// so that one enable of an account at a time asks Plaid and Coinbase about it,
+// as making a processor token requires. An enable that finds the lease held
+// fails with Aborted, logged as information: another enable of the account is
+// under way, and the client retries after a gRPC error, as it does after any,
+// by when the account is usually settled. Once taken, the account's status is
+// worked out again from the record the take returned, so an enable that read
+// the account before another settled it answers as step 4 does, and goes no
+// further.
+//
+// The lease lasts enableLease (3 minutes), more than the work under it can
+// take: that is bounded by enableTimeout (2 minutes), each call within its
+// client's own timeout, and recording its outcome or letting go of the lease
+// by finishTimeout (15 seconds). From the lease on, the enable goes on whether
+// or not the client waits for it, so that what Coinbase makes is recorded. A
+// lease whose holder died runs out by itself: until then the account answers
+// Aborted. So does an account whose take landed but whose answer was lost (see
+// Store.TakeEnableLease).
+//
+// Under the lease:
+//
+//  1. The user's account at Coinbase and its deposit address, each made once
+//     per user (see "The user's Coinbase account"). An account Coinbase is not
+//     ready to make the address for fails the RPC with Unavailable.
+//  2. A processor token for the account, from Plaid's coinbase processor
+//     (bankplaid.Links.CreateProcessorToken), on the connection its link runs
+//     on now: NOT_FOUND when Plaid reports the account or its link gone, which
+//     bank linking removes first; BANK_LINK_NEEDS_ACTION when Plaid reports a
+//     problem with the link or its bank, which bank linking records on the
+//     link, the account's status unchanged; and ACCOUNT_REFUSED when Plaid
+//     will not let Coinbase reach the account, recorded as refused by Plaid
+//     with the code refusalNoProcessorToken. Any other failure fails the RPC.
+//  3. A payment method (payments.Client.CreatePaymentMethod) for the
+//     customer, from the token, with the ACH authorization the user's latest
+//     agreement records: its version, when they agreed, and the IP address and
+//     user agent of the request they agreed in, as kept, never anything of
+//     this request.
+//
+// What Coinbase answers the payment method with:
+//
+//   - the payment method: recorded as the account's (Store.FinishEnable),
+//     with the Item the token was made on, and the version of the agreement,
+//     and answered OK with the caller's options (see "Payout options"), which
+//     show the account ENABLED, and the deposit address once it is active. A
+//     payment method Coinbase makes is expected to be active.
+//     Should one not be, it is recorded and answered all the same, as the
+//     account's, so that it is not left an orphan; the account is made due at
+//     once (Store.NudgeBankAccount, best effort) for the account upkeep, which
+//     deals with a payment method Coinbase cannot use as with any other; and
+//     it is logged as a warning;
+//   - account_verification_failed, processor_token_rejected or
+//     unsupported_account: the account is recorded as refused by Coinbase,
+//     with the error type as the code, and answered ACCOUNT_REFUSED;
+//   - customer_not_authorized: KYC_REQUIRED, with nothing recorded. Coinbase no
+//     longer holds the user verified, whatever their status said a moment
+//     before;
+//   - link_provider_not_enabled_for_entity or invalid_request: a fault of the
+//     deployment or of this server. The RPC fails, with nothing recorded;
+//   - any other failure: the RPC fails, with nothing recorded. One that may
+//     pass (cdp.IsRetryable) is first tried again, with the same key and
+//     token, which Coinbase answers as one request, up to
+//     maxPaymentMethodTries (3) in all, 250 and then 500 milliseconds apart.
+//
+// Every answer that records nothing lets go of the lease
+// (Store.ReleaseEnableLease); one that records something lets go of it in the
+// same write. Either is tried again when the account changed under the lease
+// (ErrStale), as Store.FinishEnable says: the account is read again, and the
+// lease ended at its version while it is still the enable's, or taken as
+// ended when an earlier try that seemed to fail did end it. When recording an
+// outcome fails for good, the RPC fails, and the lease runs out by itself;
+// when letting go of the lease does, it is logged, and the answer stands.
+//
+// # The user's Coinbase account
+//
+// A user's account at Coinbase, which their payouts pass through, and its
+// deposit address are made by the first enable that finds them not recorded,
+// once per user, whichever of their bank accounts it enables. Both are made
+// with the IP address of that enable's request, resolved and vetted as
+// AuthorizeAch's (see "The ACH authorization"), before the lease is taken, and
+// only when one of them is missing. Neither address is kept (see Store).
+//
+// The account is the customer's at Coinbase with the user's account name
+// (accountName): "offramp-" and their user ID in hex, which is theirs alone,
+// since Coinbase allows a name to only one of Flipcash's accounts. It names
+// the user to Coinbase, which knows who its customer is already, and lets
+// support find the account from the user ID. An enable first lists the customer's accounts
+// (payments.Client.ListAccounts) and takes the one with that name, made by an
+// earlier enable that did not record it, and otherwise creates it under a new
+// random key. The name, not the key, keeps the user to one account: of the
+// enables of every account the user shared, which the app makes at once after
+// a bank is linked, each may try to create it, and all but the first are
+// refused the name (already_exists) and list the accounts again, as is an
+// enable whose earlier try made the account but lost the answer. It is then
+// recorded (Store.SetCoinbaseAccount), and never changes. Coinbase answers
+// KYC_REQUIRED's customer_not_authorized here too, with nothing recorded.
+//
+// The key is new each time because Coinbase remembers a refusal under its key
+// for as long as it keeps the key, 24 hours: under a key kept for the user,
+// an account refused customer_not_authorized, as when Coinbase stops holding
+// the user verified just after their status was read, would be refused again
+// until then, even once they are verified again. A new key also judges each
+// create on its own request, where Coinbase takes a key sent again only with
+// the same request, the IP address included.
+//
+// The deposit address is recorded (Store.SetDepositAddress) as soon as
+// Coinbase makes it, active or not, by the first enable that finds none
+// recorded, and never changes. That enable lists the account's deposit
+// addresses (payments.Client.ListDepositAddresses), which an earlier enable
+// whose answer was lost, or one under way, may have made, and takes the oldest
+// active one, or the oldest when none is active. An account with none gets one
+// (payments.Client.CreateDepositAddress) under the key of the minute (see
+// "Idempotency keys"): the enables of the user's accounts at once, as the app
+// makes them after a bank is linked, share the key and make one address. One
+// of them sent from another IP address is refused the key (idempotency_error),
+// and takes the address listed then. Two enables either side of a minute's end
+// may make two addresses: the one recorded first stands, the other enable
+// takes it (ErrAlreadySet), and the other address is never used.
+//
+// An address is recorded whatever its status, so that an ENABLED account
+// always has one recorded, and the enable goes on with one not active yet,
+// since a payment method does not need it: the address is shown, and payouts
+// can be made to it, only once it is active (see "Payout options"). Under the
+// lease an enable does not read again an address recorded not active: the
+// options it answers with do, as GetPayoutOptions' do, and the lease is better
+// let go of at once.
+//
+// An account Coinbase is not ready to make an address for yet
+// (account_not_ready), as a brand-new one may be, fails the RPC with
+// Unavailable, logged as information, with nothing recorded of the bank
+// account and its lease let go of; the Coinbase account stays recorded. The
+// client tries again, as after any gRPC error, and once a minute has passed
+// asks under a new key, which Coinbase judges afresh. Any other failure of the
+// address fails the RPC.
+//
+// # Idempotency keys
+//
+// Every key sent Coinbase but the account's, which is random (see "The user's
+// Coinbase account"), is the first 16 bytes of SHA-256 of a domain of its own,
+// a zero byte and fixed-length parts, stamped as a version 4 UUID, which is the
+// form Coinbase takes (idempotencyKey):
+//
+//   - for the deposit address, the user ID and the minute by the server's
+//     clock, the Unix time divided by 60, as 8 bytes big-endian
+//     (depositAddressKey). Enables at the same time so share the key and make
+//     one address, and the key changes every minute, so that a refusal
+//     Coinbase remembers under it, such as account_not_ready, is forgotten
+//     within a minute, where under a key kept for the user it would be
+//     remembered for as long as Coinbase keeps the key, 24 hours;
+//   - for the payment method, the bank account's ID, the Plaid Item its
+//     processor token was made on, hashed, and the time of the user's
+//     agreement sent with it, as 8 bytes of Unix nanoseconds
+//     (paymentMethodKey). Those fix the request: Plaid gives the same token
+//     for an account on one Item each time, and the agreement's time stands
+//     for the whole of it, version, IP address and user agent, since a
+//     user's agreement is replaced only by a later one, whole (see
+//     Store.RecordAchAgreement). So every try of the same request, in one
+//     enable or a later one, is sent under the same key, and one whose
+//     answer was lost gets from Coinbase the payment method it made; and a
+//     request that differs, on a new Item or with a new agreement, has a key
+//     of its own, as Coinbase requires.
+//
+// # Orphan payment methods
+//
+// A payment method whose request failed may have been made all the same
+// (payments.MayHaveCreatedPaymentMethod), and one made may fail to be
+// recorded. The enable does not look for it among the customer's payment
+// methods, which name no bank account: the next enable of the account sends
+// the same request under the same key, and Coinbase answers it with the
+// payment method it made, which is then recorded (see "Idempotency keys").
+//
+// That fails only when the request has changed since, because the user agreed
+// to the ACH authorization again, or when Coinbase no longer keeps the key.
+// Coinbase then refuses the token, which makes one payment method only, as
+// already_exists: the payment method is an orphan, which payouts never use,
+// since they pay only the payment method recorded, and the account cannot be
+// enabled until its bank is linked again, on a new Item, with a new token. The
+// enable logs a warning and fails the RPC.
+//
+// The account upkeep, not built yet, is to delete orphans, but only those of
+// a token that is dead already: of an account no longer linked, or linked
+// again on another Item. It never deletes a payment method made from the
+// token of the Item an account is linked on now, recorded or not: Coinbase
+// refuses a token whose payment method was deleted for good, so that account
+// could never be enabled again on that Item.
+//
 // # Payouts
 //
 // GetPayoutStatus returns one of the caller's payouts by its ID, and answers
@@ -97,6 +328,12 @@
 // InvalidArgument. A token names only a position among the caller's own
 // payouts, so one made for another user shows nothing of theirs.
 //
+// StartPayout, not built yet, is to accept a swap only to the user's deposit
+// address once it is active, which is the only one they are shown, and to
+// answer INVALID_SOURCE otherwise. The store enforces it, whatever the RPC
+// checks: CreatePayout refuses a payout to any address but the user's active
+// one (ErrDepositAddressMismatch).
+//
 // A payout is shown with what the API names (payoutProto): the bank account
 // and bank as they were when it was started, its status, and its amounts in US
 // dollars, each only once known. Where the worker is with it (Payout.Step),
@@ -106,28 +343,43 @@
 // # Failures
 //
 // Every failure of an RPC is Internal and logged as a warning, with the
-// caller's user ID and, where there is one, the payout's ID. A caller who
-// stopped waiting gets their context's status instead.
+// caller's user ID and, where there is one, the payout's or the bank account's
+// ID, but for an enabling lease held, which is Aborted (see "Enabling a bank
+// account"), and a Coinbase account not ready for a deposit address, which is
+// Unavailable (see "The user's Coinbase account"); both are logged as
+// information. A caller who stopped waiting gets their context's status
+// instead.
+//
+// What Coinbase answered is logged by its status, error type and correlation
+// ID alone (cdp.Error), never by its message, which may quote what was sent.
+// No processor token, IP address or user agent is ever logged.
 //
 // # Not built
 //
-//   - EnableBankAccount and StartPayout, which answer UNIMPLEMENTED, and so
-//     the user's Coinbase account and deposit address, which the first enable
-//     is to make.
+//   - StartPayout, which answers UNIMPLEMENTED.
 //   - The worker that pays payouts and sends money back, Coinbase's webhooks,
 //     the sweep of its transfers, and the account upkeep, which is to delete
-//     the records of accounts no longer linked and check those that need
-//     repair. Nor is the server a LinkObserver of its Links yet.
+//     the records of accounts no longer linked and orphan payment methods,
+//     and check those that need repair. Nor is the server a LinkObserver of
+//     its Links yet.
+//   - Replacing a deposit address Coinbase holds inactive, which the store
+//     does not allow (see Store).
 //   - Rate limiting of the RPCs.
 //
 // # Wiring
 //
 // The parent application creates the table (dynamodb.CreateTables), and
 // registers the service with NewServer on the same bankplaid.Links the Bank
-// service is built on, the IPResolver that fits its ingress, as for the Kyc
-// service (client.ResolveIPAddr behind OCP's gRPC app), and a Config from its
-// own configuration: the ACH authorization's version ID and text, and the
-// limits. NewServer refuses a Config that is not valid (Config.Validate).
+// service is built on; a kyccoinbase.StatusReader and the kyccoinbase.Store
+// the Kyc service is built on; a payments.Client of the same Coinbase project
+// as the Kyc service's customers.Client, under a CDP API key that never leaves
+// the server, never the one ThirdParty.GetJwt signs with, whose http.Client
+// times a call out well within enableTimeout; the IPResolver that fits its
+// ingress, as for the Kyc service (client.ResolveIPAddr behind OCP's gRPC
+// app); and a Config from its own configuration: the ACH authorization's
+// version ID and text, and the limits. NewServer refuses a Config that is not
+// valid (Config.Validate). Plaid's coinbase processor must be enabled for
+// Flipcash at Plaid, and Plaid processor tokens at Coinbase.
 //
 // The server logs no IP address or user agent, and what runs in front of it
 // must not either: nothing may log a request's metadata for this service,
@@ -144,9 +396,7 @@ import (
 	"unicode/utf8"
 
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
@@ -155,10 +405,10 @@ import (
 	"github.com/code-payments/flipcash2-server/account"
 	"github.com/code-payments/flipcash2-server/auth"
 	bankplaid "github.com/code-payments/flipcash2-server/bank/plaid"
+	"github.com/code-payments/flipcash2-server/cdp/payments"
 	kyccoinbase "github.com/code-payments/flipcash2-server/kyc/coinbase"
 	"github.com/code-payments/flipcash2-server/model"
 	ocp_client "github.com/code-payments/ocp-server/grpc/client"
-	ocp_metrics "github.com/code-payments/ocp-server/metrics"
 )
 
 const (
@@ -232,7 +482,8 @@ func validateConfigText(name, text string, maxLength int) error {
 // ServerOption configures a Server at construction.
 type ServerOption func(*Server)
 
-// WithClock sets the clock that stamps ACH agreements. For tests.
+// WithClock sets the clock that stamps ACH agreements and times enabling
+// leases. For tests.
 func WithClock(now func() time.Time) ServerOption {
 	return func(s *Server) { s.now = now }
 }
@@ -246,7 +497,15 @@ type Server struct {
 
 	store       Store
 	links       *bankplaid.Links
+	kyc         *kyccoinbase.StatusReader
+	kycStore    kyccoinbase.Store
+	payments    *payments.Client
 	requesterIP ocp_client.IPResolver
+
+	// processorTokens is where EnableBankAccount gets processor tokens: the
+	// links' CreateProcessorToken for Plaid's coinbase processor, unless
+	// WithProcessorTokenSource says otherwise.
+	processorTokens ProcessorTokenSource
 
 	config Config
 	now    func() time.Time
@@ -256,15 +515,19 @@ type Server struct {
 
 // NewServer returns an Offramp server, or an error for a config that is not
 // valid. Every argument is required: accounts is what the staff gate reads,
-// links are the Links the Bank service is built on, and requesterIP resolves
-// the end user's address behind each request. See "Wiring" in the package
-// comment.
+// links are the Links the Bank service is built on, kyc and kycStore are a
+// StatusReader and the store the Kyc service is built on, cdpPayments is a
+// client for Coinbase's payment APIs, and requesterIP resolves the end user's
+// address behind each request. See "Wiring" in the package comment.
 func NewServer(
 	log *zap.Logger,
 	authz auth.Authorizer,
 	accounts account.Store,
 	store Store,
 	links *bankplaid.Links,
+	kyc *kyccoinbase.StatusReader,
+	kycStore kyccoinbase.Store,
+	cdpPayments *payments.Client,
 	requesterIP ocp_client.IPResolver,
 	config Config,
 	opts ...ServerOption,
@@ -278,160 +541,20 @@ func NewServer(
 		accounts:    accounts,
 		store:       store,
 		links:       links,
+		kyc:         kyc,
+		kycStore:    kycStore,
+		payments:    cdpPayments,
 		requesterIP: requesterIP,
-		config:      config.clone(),
-		now:         time.Now,
+		processorTokens: func(ctx context.Context, userID *commonpb.UserId, accountID bankplaid.AccountID) (*bankplaid.ProcessorToken, error) {
+			return links.CreateProcessorToken(ctx, userID, accountID, coinbaseProcessor)
+		},
+		config: config.clone(),
+		now:    time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s, nil
-}
-
-// GetPayoutOptions returns the caller's payout options (see "Payout options"
-// in the package comment).
-func (s *Server) GetPayoutOptions(ctx context.Context, req *offrampcoinbasepb.GetPayoutOptionsRequest) (*offrampcoinbasepb.GetPayoutOptionsResponse, error) {
-	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
-	if err != nil {
-		return nil, err
-	}
-	log := s.requestLog(userID)
-
-	if allowed, err := s.staffOnly(ctx, userID); err != nil {
-		return nil, s.failed(ctx, log, "get payout options", err)
-	} else if !allowed {
-		return &offrampcoinbasepb.GetPayoutOptionsResponse{Result: offrampcoinbasepb.GetPayoutOptionsResponse_DENIED}, nil
-	}
-
-	options, err := s.payoutOptions(ctx, userID)
-	if err != nil {
-		return nil, s.failed(ctx, log, "get payout options", err)
-	}
-	return &offrampcoinbasepb.GetPayoutOptionsResponse{PayoutOptions: options}, nil
-}
-
-// payoutOptions returns the user's options as Flipcash holds them now.
-func (s *Server) payoutOptions(ctx context.Context, userID *commonpb.UserId) (*offrampcoinbasepb.PayoutOptions, error) {
-	var (
-		user    *User
-		records []*BankAccount
-		links   []*bankplaid.BankLink
-	)
-	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() (err error) {
-		user, records, err = s.store.GetUserAndBankAccounts(ocp_metrics.NewGoroutineContext(gctx), userID)
-		if err != nil {
-			return fmt.Errorf("getting offramp records: %w", err)
-		}
-		return nil
-	})
-	g.Go(func() (err error) {
-		links, err = s.links.GetLinks(ocp_metrics.NewGoroutineContext(gctx), userID)
-		return err
-	})
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-
-	byID := make(map[bankplaid.AccountID]*BankAccount, len(records))
-	for _, record := range records {
-		byID[record.ID] = record
-	}
-	options := &offrampcoinbasepb.PayoutOptions{
-		BankAccounts:     []*offrampcoinbasepb.PayoutAccount{},
-		AchAuthorization: s.config.AchAuthorization.toProto(),
-		MinAmount:        optionalUSDProto(s.config.MinPayoutCents),
-		MaxAmount:        optionalUSDProto(s.config.MaxPayoutCents),
-	}
-	for _, link := range links {
-		for _, account := range link.Accounts {
-			options.BankAccounts = append(options.BankAccounts, payoutAccountProto(link, account, accountState(byID[account.ID], link)))
-		}
-	}
-	if user != nil && user.DepositAddress != "" {
-		address, err := depositAddressProto(user.DepositAddress)
-		if err != nil {
-			return nil, err
-		}
-		options.DepositAddress = address
-	}
-	return options, nil
-}
-
-// accountState is where one of a user's linked accounts stands for payouts,
-// from its record here, nil for none, and the link it is on as Flipcash holds
-// it (see "Payout options" in the package comment). It is the one place that
-// is decided, for whatever shows an account's status or checks it.
-func accountState(record *BankAccount, link *bankplaid.BankLink) BankAccountState {
-	if record == nil {
-		return BankAccountNotEnabled
-	}
-	switch record.State {
-	case BankAccountEnabled, BankAccountNeedsRepair:
-		if record.ItemID != link.ItemID {
-			return BankAccountNotEnabled
-		}
-	}
-	return record.State
-}
-
-// AuthorizeAch records that the caller agreed to the ACH authorization (see
-// "The ACH authorization" in the package comment).
-func (s *Server) AuthorizeAch(ctx context.Context, req *offrampcoinbasepb.AuthorizeAchRequest) (*offrampcoinbasepb.AuthorizeAchResponse, error) {
-	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
-	if err != nil {
-		return nil, err
-	}
-	log := s.requestLog(userID)
-
-	if allowed, err := s.staffOnly(ctx, userID); err != nil {
-		return nil, s.failed(ctx, log, "record ach agreement", err)
-	} else if !allowed {
-		return &offrampcoinbasepb.AuthorizeAchResponse{Result: offrampcoinbasepb.AuthorizeAchResponse_DENIED}, nil
-	}
-
-	if req.VersionId != s.config.AchAuthorization.VersionID {
-		return &offrampcoinbasepb.AuthorizeAchResponse{Result: offrampcoinbasepb.AuthorizeAchResponse_OUTDATED}, nil
-	}
-
-	userAgent, err := requestUserAgent(ctx)
-	if err != nil {
-		log.Warn("Request has no user agent to keep with an ach agreement", zap.Error(err))
-		return nil, status.Error(codes.InvalidArgument, "request has no user agent that can be kept")
-	}
-	ip, err := s.resolveRequesterIP(ctx, log)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = s.store.RecordAchAgreement(ctx, userID, AchAgreement{
-		VersionID: req.VersionId,
-		AgreedAt:  s.now(),
-		IPAddress: ip.Unmap().String(),
-		UserAgent: userAgent,
-	})
-	if err != nil {
-		return nil, s.failed(ctx, log, "record ach agreement", err)
-	}
-	return &offrampcoinbasepb.AuthorizeAchResponse{}, nil
-}
-
-// requestUserAgent returns the user agent of the request ctx is of, as it
-// came: its one user-agent metadata value, if the store can keep it (see
-// AchAgreement.UserAgent). The error says what is wrong, and never holds the
-// value.
-func requestUserAgent(ctx context.Context) (string, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	values := md.Get(ocp_client.UserAgentHeaderName)
-	switch {
-	case len(values) == 0:
-		return "", errors.New("no user agent")
-	case len(values) > 1:
-		return "", errors.New("more than one user agent")
-	case !validUserAgent(values[0]):
-		return "", fmt.Errorf("user agent is blank, over %d bytes or not utf-8", MaxUserAgentLength)
-	}
-	return values[0], nil
 }
 
 // resolveRequesterIP resolves the end user's address and checks it may be
@@ -448,70 +571,6 @@ func (s *Server) resolveRequesterIP(ctx context.Context, log *zap.Logger) (netip
 		return netip.Addr{}, status.Error(codes.Internal, "failed to resolve requester ip address")
 	}
 	return ip, nil
-}
-
-// GetPayoutStatus returns one of the caller's payouts (see "Payouts" in the
-// package comment).
-func (s *Server) GetPayoutStatus(ctx context.Context, req *offrampcoinbasepb.GetPayoutStatusRequest) (*offrampcoinbasepb.GetPayoutStatusResponse, error) {
-	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
-	if err != nil {
-		return nil, err
-	}
-	id := PayoutID(req.Id.Value)
-	log := s.requestLog(userID).With(zap.Stringer("payout_id", id))
-
-	payout, err := s.store.GetPayout(ctx, userID, id)
-	if errors.Is(err, ErrPayoutNotFound) {
-		return &offrampcoinbasepb.GetPayoutStatusResponse{Result: offrampcoinbasepb.GetPayoutStatusResponse_NOT_FOUND}, nil
-	} else if err != nil {
-		return nil, s.failed(ctx, log, "get payout", err)
-	}
-	return &offrampcoinbasepb.GetPayoutStatusResponse{Payout: payoutProto(payout)}, nil
-}
-
-// ListPayouts returns a page of the caller's payouts, the latest started
-// first (see "Payouts" in the package comment).
-func (s *Server) ListPayouts(ctx context.Context, req *offrampcoinbasepb.ListPayoutsRequest) (*offrampcoinbasepb.ListPayoutsResponse, error) {
-	userID, err := s.authz.Authorize(ctx, req, &req.Auth)
-	if err != nil {
-		return nil, err
-	}
-	log := s.requestLog(userID)
-
-	limit := maxPageSize
-	if pageSize := req.GetQueryOptions().GetPageSize(); pageSize > 0 && int(pageSize) < limit {
-		limit = int(pageSize)
-	}
-	var cursor *PayoutID
-	if token := req.GetQueryOptions().GetPagingToken(); token != nil {
-		id, ok := decodePagingToken(token)
-		if !ok {
-			return nil, status.Error(codes.InvalidArgument, "invalid paging token")
-		}
-		cursor = &id
-	}
-
-	// One more than the page, for an exact has_more.
-	payouts, err := s.store.ListPayouts(ctx, userID, cursor, limit+1)
-	if err != nil {
-		return nil, s.failed(ctx, log, "list payouts", err)
-	}
-	hasMore := len(payouts) > limit
-	if hasMore {
-		payouts = payouts[:limit]
-	}
-
-	resp := &offrampcoinbasepb.ListPayoutsResponse{
-		Payouts: make([]*offrampcoinbasepb.Payout, 0, len(payouts)),
-		HasMore: hasMore,
-	}
-	for _, payout := range payouts {
-		resp.Payouts = append(resp.Payouts, payoutProto(payout))
-	}
-	if hasMore {
-		resp.PagingToken = encodePagingToken(payouts[len(payouts)-1].ID)
-	}
-	return resp, nil
 }
 
 // requestLog is the logger for one request.

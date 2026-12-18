@@ -49,9 +49,12 @@ var (
 	// started a payout with the swap.
 	ErrSwapClaimed = errors.New("swap is another user's payout's")
 
-	// ErrDepositAddressMismatch is returned by CreatePayout when the payout's
-	// deposit address is not the one recorded for its user, or none is.
-	ErrDepositAddressMismatch = errors.New("payout deposit address is not the user's")
+	// ErrDepositAddressMismatch is returned when a deposit address named is
+	// not the user's: by CreatePayout when the payout's is not the active one
+	// recorded for its user, which includes one recorded but not active yet,
+	// and by MarkDepositAddressActive when it is not the one recorded, or none
+	// is.
+	ErrDepositAddressMismatch = errors.New("deposit address is not the user's")
 
 	// ErrTransferInUse is returned by UpdatePayout when another payout has
 	// recorded a transfer the update gives the payout.
@@ -73,7 +76,8 @@ var (
 // Four kinds of record. Three are a user's:
 //
 //   - a User: the user's Coinbase account and deposit address, once made, and
-//     the ACH authorization they last agreed to;
+//     whether the address is active yet, and the ACH authorization they last
+//     agreed to;
 //   - a BankAccount: where one of their linked bank accounts stands for
 //     payouts, from the first time it is enabled;
 //   - a Payout: one payment to a bank account, from the moment it is
@@ -116,9 +120,11 @@ var (
 // it still shows them once the bank is removed.
 //
 // A user's Coinbase account and deposit address are set once and never change:
-// a deposit address is not rotated. Should Coinbase ever stop crediting one,
-// moving a user to another is a change to this design, not something the
-// store allows.
+// a deposit address is not rotated. It is set as soon as Coinbase makes it,
+// active or not, and is marked active once, when Coinbase says it is, which
+// never goes back. Should Coinbase ever stop crediting one, or never make one
+// active, moving a user to another is a change to this design, not something
+// the store allows.
 //
 // # Versions
 //
@@ -210,10 +216,22 @@ type Store interface {
 	SetCoinbaseAccount(ctx context.Context, userID *commonpb.UserId, accountID string) (*User, error)
 
 	// SetDepositAddress sets the user's deposit address and its Coinbase ID,
-	// and returns the user as they then stand. It is set once, as the
-	// Coinbase account is, and ErrAlreadySet otherwise. It is
-	// ErrNoCoinbaseAccount for a user whose Coinbase account is not set.
-	SetDepositAddress(ctx context.Context, userID *commonpb.UserId, address, addressID string) (*User, error)
+	// active or not, and returns the user as they then stand. It is set once,
+	// as the Coinbase account is: the same address and ID again change
+	// nothing, so a call repeated returns the user as the first left them,
+	// unless they come active while the one recorded is not active yet, which
+	// marks it active as MarkDepositAddressActive does. Any other address is
+	// ErrAlreadySet. It is ErrNoCoinbaseAccount for a user whose Coinbase
+	// account is not set.
+	SetDepositAddress(ctx context.Context, userID *commonpb.UserId, address, addressID string, active bool) (*User, error)
+
+	// MarkDepositAddressActive records that the user's deposit address is
+	// active, once Coinbase says so, and returns the user as they then stand.
+	// It is marked once: again changes nothing, its version included, so a
+	// call repeated returns the user as the first left them. It is never
+	// marked not active again. ErrDepositAddressMismatch is returned when the
+	// address or its ID is not the one recorded for the user, or none is.
+	MarkDepositAddressActive(ctx context.Context, userID *commonpb.UserId, address, addressID string) (*User, error)
 
 	// GetBankAccount returns what is recorded for the user's bank account, or
 	// ErrBankAccountNotFound.
@@ -226,12 +244,10 @@ type Store interface {
 	//
 	// Of those who ask at once only one gets it, and ErrLeaseHeld is returned
 	// while a lease taken before has not ended by now. Taking it counts a new
-	// attempt (BankAccount.EnableAttempt), which the enable uses in its
-	// idempotency keys at Coinbase, so that no two attempts on the record
-	// share one; a record deleted and taken again counts from 1 again, which
-	// that comment says reuses no key in practice. The version returned is
-	// the holder's: it ends the lease with FinishEnable or ReleaseEnableLease,
-	// at that version, or lets it run out.
+	// attempt (BankAccount.EnableAttempt), by which an enable tells that the
+	// lease is still its own; a record deleted and taken again counts from 1
+	// again. The version returned is the holder's: it ends the lease with
+	// FinishEnable or ReleaseEnableLease, at that version, or lets it run out.
 	//
 	// A call repeated after its lease was taken is ErrLeaseHeld, and the lease
 	// is lost to the caller until it ends.
@@ -271,8 +287,9 @@ type Store interface {
 	// CreatePayout records a payout just started (see Payout.Created), and
 	// returns it as it then stands, and true. In the same write its swap is
 	// recorded as its source, and its deposit address checked against the
-	// user's: ErrDepositAddressMismatch is returned when it is not the one
-	// recorded for the user, or none is.
+	// user's: ErrDepositAddressMismatch is returned unless it is the one
+	// recorded for the user and that is active, so no payout is made to an
+	// address Coinbase has not said credits the user.
 	//
 	// A swap is the source of one payout only. When the user has started a
 	// payout with it already, nothing is written, and that payout is returned

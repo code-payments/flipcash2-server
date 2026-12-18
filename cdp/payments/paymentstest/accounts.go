@@ -45,6 +45,8 @@ type account struct {
 	createdAt  time.Time
 	// balances is nil until the account has held something.
 	balances map[payments.Asset]int64
+	// notReady is set while the account refuses deposit addresses.
+	notReady bool
 }
 
 func (a *account) add(asset payments.Asset, micros int64) {
@@ -58,7 +60,53 @@ type depositAddress struct {
 	id        string
 	accountID string
 	address   string
+	status    payments.DepositAddressStatus
 	createdAt time.Time
+	updatedAt time.Time
+}
+
+// SetNewAccountsReady sets whether accounts made from now on are ready for
+// deposit addresses at once, as they are unless a test says otherwise. One
+// that is not refuses them with 409 account_not_ready until SetAccountReady.
+func (s *Server) SetNewAccountsReady(ready bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.newAccountsNotReady = !ready
+}
+
+// SetAccountReady sets whether an account is ready for deposit addresses, as
+// Coinbase sets one up, and reports whether there is such an account.
+func (s *Server) SetAccountReady(accountID string, ready bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.findAccount(accountID)
+	if a == nil {
+		return false
+	}
+	a.notReady = !ready
+	return true
+}
+
+// SetNewDepositAddressStatus sets the status deposit addresses made from now
+// on start in, active unless a test says otherwise.
+func (s *Server) SetNewDepositAddressStatus(status payments.DepositAddressStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.newDepositAddressStatus = status
+}
+
+// SetDepositAddressStatus moves a deposit address to status, as Coinbase
+// would, and reports whether there is such an address.
+func (s *Server) SetDepositAddressStatus(id string, status payments.DepositAddressStatus) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.depositAddresses {
+		if d.id == id {
+			d.status, d.updatedAt = status, s.now()
+			return true
+		}
+	}
+	return false
 }
 
 // SetBalance sets what an account holds of an asset. It panics if there is no
@@ -149,6 +197,7 @@ func (s *Server) createAccount(body []byte) response {
 		customerID: *req.Owner,
 		name:       *req.Name,
 		createdAt:  s.now(),
+		notReady:   s.newAccountsNotReady,
 	}
 	s.accounts = append(s.accounts, a)
 	return jsonResponse(http.StatusOK, a.toWire())
@@ -251,11 +300,22 @@ func (s *Server) createDepositAddress(body []byte) response {
 	if problem := req.Compliance.problem(); problem != "" {
 		return s.invalidRequest(problem)
 	}
-	if s.findAccount(*req.AccountID) == nil {
+	a := s.findAccount(*req.AccountID)
+	if a == nil {
 		return s.invalidRequest("The account does not exist.")
 	}
+	if a.notReady {
+		return s.api.Error(http.StatusConflict, "account_not_ready", "The account is not ready yet.")
+	}
 	id := numberedID("depositDestination", len(s.depositAddresses)+1)
-	d := &depositAddress{id: id, accountID: *req.AccountID, address: fakeBase58(id), createdAt: s.now()}
+	d := &depositAddress{
+		id:        id,
+		accountID: *req.AccountID,
+		address:   fakeBase58(id),
+		status:    s.newDepositAddressStatus,
+		createdAt: s.now(),
+		updatedAt: s.now(),
+	}
 	s.depositAddresses = append(s.depositAddresses, d)
 	return jsonResponse(http.StatusCreated, d.toWire())
 }
@@ -310,8 +370,8 @@ func (d *depositAddress) toWire() wireDepositAddress {
 		AccountID: d.accountID,
 		Type:      "crypto",
 		Crypto:    map[string]string{"network": "solana", "address": d.address},
-		Status:    "active",
+		Status:    string(d.status),
 		CreatedAt: stamp(d.createdAt),
-		UpdatedAt: stamp(d.createdAt),
+		UpdatedAt: stamp(d.updatedAt),
 	}
 }

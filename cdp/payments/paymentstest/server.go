@@ -7,8 +7,9 @@
 // RegisterProcessorToken), the code under test creates accounts, deposit
 // addresses, payment methods and transfers, and the test moves them on as a
 // depositor, Coinbase, the bank or the clock would: Deposit, SetBalance,
-// Deactivate, Reactivate, Terminate, CompleteTransfer, FailTransfer,
-// ReturnWithdrawal, ExpireQuote, DeleteCustomer. Nothing moves on its own.
+// SetAccountReady, SetDepositAddressStatus, Deactivate, Reactivate,
+// Terminate, CompleteTransfer, FailTransfer, ReturnWithdrawal, ExpireQuote,
+// DeleteCustomer. Nothing moves on its own.
 // The fake is deterministic: IDs come from counters, time from an injectable
 // clock.
 //
@@ -86,6 +87,11 @@
 //   - A refused deposit address is remembered under its idempotency key too.
 //     Keys are scoped to the method and path and remembered for the fake's
 //     lifetime. Injected failures are not recorded under one.
+//   - An account is ready for deposit addresses at once, and an address is
+//     active from the start, unless a test says otherwise
+//     (SetNewAccountsReady, SetNewDepositAddressStatus). An account not ready
+//     refuses one as 409 account_not_ready. A deposit is credited whatever the
+//     address's status.
 //   - A quote that expired has failed with generic_failure, and executing it
 //     is transfer_quote_expired. Executing a transfer that failed otherwise is
 //     400 invalid_request. Other refusals of a transfer are 400 with the type
@@ -160,6 +166,10 @@ type Server struct {
 	notEnabled bool
 	failures   []failure
 	requests   int
+	// newAccountsNotReady and newDepositAddressStatus are what accounts and
+	// deposit addresses start as.
+	newAccountsNotReady     bool
+	newDepositAddressStatus payments.DepositAddressStatus
 }
 
 // failure is one request answered statusCode, before or after it is applied.
@@ -181,10 +191,11 @@ func WithClock(now func() time.Time) Option {
 // NewServer starts a fake. Close it when done.
 func NewServer(opts ...Option) *Server {
 	s := &Server{
-		now:       time.Now,
-		api:       cdptest.NewAPI(KeyID, "paymentstest fake cdp api key"),
-		customers: make(map[string]bool),
-		tokens:    make(map[string]ProcessorToken),
+		now:                     time.Now,
+		api:                     cdptest.NewAPI(KeyID, "paymentstest fake cdp api key"),
+		customers:               make(map[string]bool),
+		tokens:                  make(map[string]ProcessorToken),
+		newDepositAddressStatus: payments.DepositAddressStatusActive,
 	}
 	for _, opt := range opts {
 		opt(s)

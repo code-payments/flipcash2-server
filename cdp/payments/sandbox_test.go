@@ -2,18 +2,10 @@
 
 // The cdpsandbox tag runs the client against Coinbase's CDP Sandbox, and
 // checks that the fake (paymentstest) agrees with it step for step. It needs
-// two files:
+// a CDP Sandbox secret API key file (the JSON the CDP portal downloads, with
+// `id` and `privateKey`), named by CDP_SANDBOX_KEY_FILE:
 //
-//   - CDP_SANDBOX_KEY_FILE names a CDP Sandbox secret API key file (the JSON
-//     the CDP portal downloads, with `id` and `privateKey`).
-//   - CDP_SANDBOX_PAYMENTS_FIXTURES names a JSON file of the values Coinbase
-//     reserves to force outcomes in its Sandbox (sandboxFixtures). They are
-//     in the documentation it gave Flipcash and not in its public one, so
-//     they are not in this repository.
-//
-// Then:
-//
-//	go test -tags cdpsandbox -count=1 -v -run Sandbox ./cdp/payments/
+//	CDP_SANDBOX_KEY_FILE=/path/to/cdp_api_key.json go test -tags cdpsandbox -count=1 -v -run Sandbox ./cdp/payments/
 //
 // It submits only Coinbase's test values and obviously fake data, and moves
 // no real money. Every customer it creates is deleted, pass or fail, and their
@@ -24,7 +16,6 @@ package payments_test
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
@@ -44,28 +35,29 @@ import (
 // sandboxWait is how long the Sandbox gets to finish what it does on its own.
 const sandboxWait = 90 * time.Second
 
-// sandboxFixtures are the values Coinbase reserves in its Sandbox.
-type sandboxFixtures struct {
-	// AgreementVersionID is the one agreement version it accepts.
-	AgreementVersionID string `json:"agreementVersionId"`
-	// ReturningPaymentMethodID is a payment method that any customer can
-	// withdraw to, and that returns every withdrawal.
-	ReturningPaymentMethodID string `json:"returningPaymentMethodId"`
-	// The processor tokens that force an outcome.
-	Tokens struct {
-		VerificationFailed string `json:"verificationFailed"`
-		Rejected           string `json:"rejected"`
-		Unsupported        string `json:"unsupported"`
-		Unavailable        string `json:"unavailable"`
-		RateLimited        string `json:"rateLimited"`
-		AlreadyExists      string `json:"alreadyExists"`
-		InternalError      string `json:"internalError"`
-		Invalid            string `json:"invalid"`
-		// Terminated makes a payment method whose bank connection is
-		// terminated seconds later.
-		Terminated string `json:"terminated"`
-	} `json:"processorTokens"`
-}
+// The values Coinbase reserves in its Sandbox.
+const (
+	// sandboxAgreementVersionID is the one agreement version it accepts.
+	sandboxAgreementVersionID = "2026-ach-test"
+	// sandboxReturningPaymentMethodID is a payment method that any customer
+	// can withdraw to, and that returns every withdrawal.
+	sandboxReturningPaymentMethodID = "paymentMethod_55555555-5555-5555-5555-555555555555"
+)
+
+// The processor tokens that force an outcome when a payment method is created.
+const (
+	sandboxTokenVerificationFailed = "processor-sandbox-cd000000-0000-4000-8000-000000000001"
+	sandboxTokenRejected           = "processor-sandbox-cd000000-0000-4000-8000-000000000002"
+	sandboxTokenUnsupported        = "processor-sandbox-cd000000-0000-4000-8000-000000000003"
+	sandboxTokenUnavailable        = "processor-sandbox-cd000000-0000-4000-8000-000000000004"
+	sandboxTokenRateLimited        = "processor-sandbox-cd000000-0000-4000-8000-000000000005"
+	sandboxTokenAlreadyExists      = "processor-sandbox-cd000000-0000-4000-8000-000000000006"
+	sandboxTokenInternalError      = "processor-sandbox-cd000000-0000-4000-8000-000000000007"
+	sandboxTokenInvalid            = "processor-sandbox-cd000000-0000-4000-8000-000000000008"
+	// sandboxTokenTerminated makes a payment method whose bank connection is
+	// terminated seconds later.
+	sandboxTokenTerminated = "processor-sandbox-cd000000-0000-4000-8000-000000000102"
+)
 
 // sandbox is everything the tests need of the Sandbox.
 type sandbox struct {
@@ -73,26 +65,20 @@ type sandbox struct {
 	client    *payments.Client
 	customers *customers.Client
 	// fake is the Sandbox's own endpoints, which move its play money.
-	fake     *cdp.Client
-	fixtures sandboxFixtures
+	fake *cdp.Client
 }
 
 func newSandbox(t *testing.T) *sandbox {
-	read := func(variable string) []byte {
-		path := os.Getenv(variable)
-		if path == "" {
-			t.Fatalf("%s is not set: see the top of this file", variable)
-		}
-		data, err := os.ReadFile(path)
-		require.NoError(t, err, variable)
-		return data
+	path := os.Getenv("CDP_SANDBOX_KEY_FILE")
+	if path == "" {
+		t.Fatal("CDP_SANDBOX_KEY_FILE is not set: see the top of this file")
 	}
-	key, err := cdp.ParseAPIKeyJSON(read("CDP_SANDBOX_KEY_FILE"))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	key, err := cdp.ParseAPIKeyJSON(data)
 	require.NoError(t, err)
 
 	s := &sandbox{t: t}
-	require.NoError(t, json.Unmarshal(read("CDP_SANDBOX_PAYMENTS_FIXTURES"), &s.fixtures))
-	require.NotEmpty(t, s.fixtures.AgreementVersionID)
 	httpClient := &http.Client{Timeout: 40 * time.Second}
 	s.client, err = payments.NewClient(httpClient, cdp.SandboxBaseURL, key.ID, key.PrivateKey)
 	require.NoError(t, err)
@@ -204,7 +190,7 @@ func (s *sandbox) settle(transferID string) *payments.Transfer {
 
 func (s *sandbox) paymentMethodInput(customerID, token string) *payments.PaymentMethodInput {
 	input := fakeInput(customerID, token)
-	input.AchAuthorization.AgreementVersionID = s.fixtures.AgreementVersionID
+	input.AchAuthorization.AgreementVersionID = sandboxAgreementVersionID
 	input.AchAuthorization.AcceptedAt = time.Now().Add(-time.Minute)
 	return input
 }
@@ -219,13 +205,13 @@ func TestMainPath_SandboxAgreesWithFake(t *testing.T) {
 		client:             s.client,
 		customerID:         customerID,
 		otherCustomerID:    otherCustomerID,
-		agreementVersionID: s.fixtures.AgreementVersionID,
+		agreementVersionID: sandboxAgreementVersionID,
 		newToken:           s.newToken,
 		deposit:            s.deposit,
 		settle:             s.settle,
 		withdrawReturned: func(input *payments.WithdrawalInput) string {
 			returning := *input
-			returning.PaymentMethodID = s.fixtures.ReturningPaymentMethodID
+			returning.PaymentMethodID = sandboxReturningPaymentMethodID
 			transfer, err := s.client.CreateWithdrawal(context.Background(), uuid.NewString(), &returning)
 			require.NoError(t, err)
 			s.settle(transfer.ID)
@@ -252,21 +238,20 @@ func TestSandbox_PaymentMethodRefusals(t *testing.T) {
 	requireType(t, err, 400, cdp.ErrorTypeInvalidRequest) // nothing is known of them yet
 	s.verify(customerID)
 
-	tokens := s.fixtures.Tokens
 	for _, tc := range []struct {
 		name, token       string
 		status            int
 		errorType         cdp.ErrorType
 		retryable, unsure bool
 	}{
-		{"verification failed", tokens.VerificationFailed, 422, payments.ErrorTypeAccountVerificationFailed, false, false},
-		{"rejected", tokens.Rejected, 422, payments.ErrorTypeProcessorTokenRejected, false, false},
-		{"unsupported", tokens.Unsupported, 422, payments.ErrorTypeUnsupportedAccount, false, false},
-		{"invalid", tokens.Invalid, 400, cdp.ErrorTypeInvalidRequest, false, false},
-		{"rate limited", tokens.RateLimited, 429, cdp.ErrorTypeRateLimitExceeded, true, false},
-		{"already exists", tokens.AlreadyExists, 409, cdp.ErrorTypeAlreadyExists, false, true},
-		{"unavailable", tokens.Unavailable, 503, cdp.ErrorTypeServiceUnavailable, true, true},
-		{"internal error", tokens.InternalError, 500, "internal_server_error", true, true},
+		{"verification failed", sandboxTokenVerificationFailed, 422, payments.ErrorTypeAccountVerificationFailed, false, false},
+		{"rejected", sandboxTokenRejected, 422, payments.ErrorTypeProcessorTokenRejected, false, false},
+		{"unsupported", sandboxTokenUnsupported, 422, payments.ErrorTypeUnsupportedAccount, false, false},
+		{"invalid", sandboxTokenInvalid, 400, cdp.ErrorTypeInvalidRequest, false, false},
+		{"rate limited", sandboxTokenRateLimited, 429, cdp.ErrorTypeRateLimitExceeded, true, false},
+		{"already exists", sandboxTokenAlreadyExists, 409, cdp.ErrorTypeAlreadyExists, false, true},
+		{"unavailable", sandboxTokenUnavailable, 503, cdp.ErrorTypeServiceUnavailable, true, true},
+		{"internal error", sandboxTokenInternalError, 500, "internal_server_error", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NotEmpty(t, tc.token)
@@ -308,7 +293,7 @@ func TestSandbox_TerminatedPaymentMethod(t *testing.T) {
 	require.NoError(t, err)
 	s.settle(s.deposit(address.Address, "5"))
 
-	input := s.paymentMethodInput(customerID, s.fixtures.Tokens.Terminated)
+	input := s.paymentMethodInput(customerID, sandboxTokenTerminated)
 	method, err := s.client.CreatePaymentMethod(ctx, uuid.NewString(), input)
 	require.NoError(t, err)
 	assert.True(t, method.Active)

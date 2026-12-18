@@ -79,6 +79,7 @@ Let chat determine encryption. Keep ciphertext opaque except in [team-created pr
 Preserve the team's write-only role and payment restrictions. Keep its signing key separate from the group derivation secret. Maintain [cryptographic compatibility](flipcashteam/crypto.go) for existing groups. Never expose secret material.
 
 Never persist or log raw secrets, bearer tokens or identity submissions. Follow the [KYC specification](kyc/coinbase/server.go) for validation, logging and credential separation. Disable KYC request logging and keep submissions out of errors. Sign Coinbase requests for apps only on exact [allowlist](thirdparty/coinbase.go) matches.
+
 At the [edge proxy](edge/doc.go), sanitize all headers trusted by backends. Never log bodies, header values or client addresses there.
 
 Preserve registration, antispam and moderation safeguards. Verify [moderation attestations](moderation/validator.go) against the intended content and its use. Keep legacy exceptions narrowly scoped.

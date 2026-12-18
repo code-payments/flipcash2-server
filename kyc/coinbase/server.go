@@ -117,7 +117,7 @@
 // a parent that must state its own number.
 //
 // The server refuses any address no end user connects from
-// (validRequesterIP: private, loopback, link-local, multicast, unspecified,
+// (ValidRequesterIP: private, loopback, link-local, multicast, unspecified,
 // carrier-grade NAT, NAT64 and the other special-purpose ranges it names;
 // the documentation ranges, which tests send, are accepted): such an address
 // means it was read from the wrong hop, and a wrong signal must fail loudly
@@ -143,6 +143,10 @@
 // What else only a verified user may do asks StatusReader, which reads the
 // same state with none of the detail: linking a bank account does (package
 // bank/plaid).
+//
+// What else sends Coinbase a requester's IP address vets it with
+// ValidRequesterIP, as this server does: the payout service does (package
+// offramp/coinbase).
 //
 // # Wiring
 //
@@ -653,7 +657,7 @@ func (s *Server) resolveRequesterIP(ctx context.Context, log *zap.Logger) (netip
 		log.Warn("Failed to resolve requester ip address; check the resolver against the ingress", zap.Error(err))
 		return netip.Addr{}, status.Error(codes.Internal, "failed to resolve requester ip address")
 	}
-	if !validRequesterIP(ip) {
+	if !ValidRequesterIP(ip) {
 		log.Warn("Requester ip address is not one an end user connects from; check the resolver against the ingress")
 		return netip.Addr{}, status.Error(codes.Internal, "failed to resolve requester ip address")
 	}

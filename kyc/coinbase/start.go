@@ -70,7 +70,7 @@ var nonUserPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64, a translator's address for an IPv4 host
 }
 
-// validRequesterIP reports whether addr may be sent to Coinbase as the end
+// ValidRequesterIP reports whether addr may be sent to Coinbase as the end
 // user's IP address: valid, and, after Unmap, a global unicast address with
 // no IPv6 zone that is not private, loopback, link-local or unspecified, and
 // is in none of nonUserPrefixes: "this network" (0.0.0.0/8), carrier-grade
@@ -89,7 +89,7 @@ var nonUserPrefixes = []netip.Prefix{
 // 2001:db8::/32) are accepted. Tests and Sandbox runs send addresses from
 // them, and no proxy writes one for a real connection, so accepting them lets
 // no wrong signal from a real request through.
-func validRequesterIP(addr netip.Addr) bool {
+func ValidRequesterIP(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	if !addr.IsValid() ||
 		addr.Zone() != "" ||

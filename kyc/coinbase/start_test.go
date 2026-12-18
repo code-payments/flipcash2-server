@@ -148,8 +148,8 @@ func TestValidRequesterIP(t *testing.T) {
 		{"255.255.255.255", false},
 	} {
 		t.Run(tc.addr, func(t *testing.T) {
-			require.Equal(t, tc.ok, validRequesterIP(netip.MustParseAddr(tc.addr)))
+			require.Equal(t, tc.ok, ValidRequesterIP(netip.MustParseAddr(tc.addr)))
 		})
 	}
-	require.False(t, validRequesterIP(netip.Addr{}))
+	require.False(t, ValidRequesterIP(netip.Addr{}))
 }

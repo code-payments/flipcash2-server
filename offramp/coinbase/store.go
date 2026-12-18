@@ -1,6 +1,72 @@
-// Package coinbase pays a user's own money out to their bank account in the
-// United States through Coinbase (see flipcash.offramp.coinbase.v1). So far it
-// holds the storage of payouts: what is kept, and how it changes.
+package coinbase
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
+
+	bankplaid "github.com/code-payments/flipcash2-server/bank/plaid"
+)
+
+var (
+	// ErrUserNotFound is returned when nothing is recorded for the user, or no
+	// user has the Coinbase account named.
+	ErrUserNotFound = errors.New("offramp user not found")
+
+	// ErrBankAccountNotFound is returned when nothing is recorded for the
+	// user's bank account.
+	ErrBankAccountNotFound = errors.New("offramp bank account not found")
+
+	// ErrPayoutNotFound is returned when the user has no such payout, or no
+	// payout has the swap or transfer named.
+	ErrPayoutNotFound = errors.New("payout not found")
+
+	// ErrStale is returned, and nothing is written, by a write that names the
+	// version it read a record at, when the record has changed since. A write
+	// that needs the record to hold a lease at that version is refused so too
+	// when it holds none.
+	ErrStale = errors.New("offramp record changed since it was read")
+
+	// ErrAlreadySet is returned when the user's Coinbase account or deposit
+	// address is set already, to another.
+	ErrAlreadySet = errors.New("set already to another")
+
+	// ErrNoCoinbaseAccount is returned by SetDepositAddress for a user whose
+	// Coinbase account is not set.
+	ErrNoCoinbaseAccount = errors.New("user has no coinbase account")
+
+	// ErrCoinbaseAccountInUse is returned by SetCoinbaseAccount when another
+	// user has the account.
+	ErrCoinbaseAccountInUse = errors.New("coinbase account is another user's")
+
+	// ErrLeaseHeld is returned by TakeEnableLease while another enable holds
+	// the account's lease.
+	ErrLeaseHeld = errors.New("bank account is being enabled")
+
+	// ErrSwapClaimed is returned by CreatePayout when another user has
+	// started a payout with the swap.
+	ErrSwapClaimed = errors.New("swap is another user's payout's")
+
+	// ErrDepositAddressMismatch is returned by CreatePayout when the payout's
+	// deposit address is not the one recorded for its user, or none is.
+	ErrDepositAddressMismatch = errors.New("payout deposit address is not the user's")
+
+	// ErrTransferInUse is returned by UpdatePayout when another payout has
+	// recorded a transfer the update gives the payout.
+	ErrTransferInUse = errors.New("transfer is another payout's")
+
+	// ErrNotDue is returned by ClaimPayout and ClaimBankAccount for a record
+	// that is not due, or not there.
+	ErrNotDue = errors.New("not due")
+
+	// ErrSweepHeld is returned by TakeSweep while another sweep holds the
+	// lease.
+	ErrSweepHeld = errors.New("transfer sweep under way")
+)
+
+// Store keeps what payouts need of a user: what is kept, and how it changes.
 //
 // # What is kept
 //
@@ -106,75 +172,6 @@
 // Every read is strongly consistent but the due listings, and every write
 // atomic: all of it lands or none. Records returned are the caller's to keep
 // and change. Times are kept to the nanosecond.
-package coinbase
-
-import (
-	"context"
-	"errors"
-	"time"
-
-	commonpb "github.com/code-payments/flipcash2-protobuf-api/generated/go/common/v1"
-
-	bankplaid "github.com/code-payments/flipcash2-server/bank/plaid"
-)
-
-var (
-	// ErrUserNotFound is returned when nothing is recorded for the user, or no
-	// user has the Coinbase account named.
-	ErrUserNotFound = errors.New("offramp user not found")
-
-	// ErrBankAccountNotFound is returned when nothing is recorded for the
-	// user's bank account.
-	ErrBankAccountNotFound = errors.New("offramp bank account not found")
-
-	// ErrPayoutNotFound is returned when the user has no such payout, or no
-	// payout has the swap or transfer named.
-	ErrPayoutNotFound = errors.New("payout not found")
-
-	// ErrStale is returned, and nothing is written, by a write that names the
-	// version it read a record at, when the record has changed since. A write
-	// that needs the record to hold a lease at that version is refused so too
-	// when it holds none.
-	ErrStale = errors.New("offramp record changed since it was read")
-
-	// ErrAlreadySet is returned when the user's Coinbase account or deposit
-	// address is set already, to another.
-	ErrAlreadySet = errors.New("set already to another")
-
-	// ErrNoCoinbaseAccount is returned by SetDepositAddress for a user whose
-	// Coinbase account is not set.
-	ErrNoCoinbaseAccount = errors.New("user has no coinbase account")
-
-	// ErrCoinbaseAccountInUse is returned by SetCoinbaseAccount when another
-	// user has the account.
-	ErrCoinbaseAccountInUse = errors.New("coinbase account is another user's")
-
-	// ErrLeaseHeld is returned by TakeEnableLease while another enable holds
-	// the account's lease.
-	ErrLeaseHeld = errors.New("bank account is being enabled")
-
-	// ErrSwapClaimed is returned by CreatePayout when another user has
-	// started a payout with the swap.
-	ErrSwapClaimed = errors.New("swap is another user's payout's")
-
-	// ErrDepositAddressMismatch is returned by CreatePayout when the payout's
-	// deposit address is not the one recorded for its user, or none is.
-	ErrDepositAddressMismatch = errors.New("payout deposit address is not the user's")
-
-	// ErrTransferInUse is returned by UpdatePayout when another payout has
-	// recorded a transfer the update gives the payout.
-	ErrTransferInUse = errors.New("transfer is another payout's")
-
-	// ErrNotDue is returned by ClaimPayout and ClaimBankAccount for a record
-	// that is not due, or not there.
-	ErrNotDue = errors.New("not due")
-
-	// ErrSweepHeld is returned by TakeSweep while another sweep holds the
-	// lease.
-	ErrSweepHeld = errors.New("transfer sweep under way")
-)
-
-// Store keeps what payouts need of a user (see the package comment).
 //
 // Every write that is refused writes nothing. After an error that does not say
 // what happened (a timeout, say), the same call may be repeated, and each
@@ -348,11 +345,11 @@ type Store interface {
 
 	// NudgePayout makes one of the user's payouts due at at, unless it is due
 	// earlier already, putting it back into the queue if it had left it, and
-	// counts the nudge (see "The due queue" in the package comment). Nothing
-	// else about it changes, its version included. ErrPayoutNotFound is
-	// returned when there is no such payout. A call repeated counts the
-	// nudge twice, which is harmless: an update made from a read before
-	// either keeps the earlier due time all the same.
+	// counts the nudge (see "The due queue" on Store). Nothing else about it
+	// changes, its version included. ErrPayoutNotFound is returned when there
+	// is no such payout. A call repeated counts the nudge twice, which is
+	// harmless: an update made from a read before either keeps the earlier due
+	// time all the same.
 	NudgePayout(ctx context.Context, userID *commonpb.UserId, id PayoutID, at time.Time) error
 
 	// NudgeBankAccount is NudgePayout for bank accounts, and is

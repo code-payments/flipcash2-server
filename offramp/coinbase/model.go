@@ -146,7 +146,7 @@ func (a AchAgreement) Validate() error {
 	switch {
 	case !isIPAddress(a.IPAddress):
 		return fmt.Errorf("%w: ach agreement ip address is not an ip address", ErrInvalidRecord)
-	case strings.TrimSpace(a.UserAgent) == "" || len(a.UserAgent) > MaxUserAgentLength || !utf8.ValidString(a.UserAgent):
+	case !validUserAgent(a.UserAgent):
 		return fmt.Errorf("%w: ach agreement user agent must be 1 to %d bytes of utf-8, not blank", ErrInvalidRecord, MaxUserAgentLength)
 	}
 	return nil
@@ -1300,6 +1300,14 @@ func validateItemID(id string) error {
 		return fmt.Errorf("%w: plaid item id is empty or over %d bytes of utf-8", ErrInvalidRecord, MaxItemIDLength)
 	}
 	return nil
+}
+
+// validUserAgent reports whether userAgent can be kept with an ACH agreement
+// (see AchAgreement.UserAgent): not blank, UTF-8, and at most
+// MaxUserAgentLength bytes. One that is not is refused, never trimmed or cut
+// short to fit.
+func validUserAgent(userAgent string) bool {
+	return strings.TrimSpace(userAgent) != "" && len(userAgent) <= MaxUserAgentLength && utf8.ValidString(userAgent)
 }
 
 // isIPAddress reports whether address is an IP address the payments client

@@ -102,6 +102,7 @@ type serverEnv struct {
 	authz       auth.Authorizer
 	requesterIP *testResolver
 	userAgents  *userAgents
+	handling    *handling
 	clock       *testClock
 	log         *zap.Logger
 	logs        *observer.ObservedLogs
@@ -165,6 +166,7 @@ func newServerEnv(t *testing.T, deps serverDeps) *serverEnv {
 		tokens:      &sensitive{},
 		requesterIP: &testResolver{addr: defaultRequesterIP},
 		userAgents:  &userAgents{},
+		handling:    &handling{},
 		clock:       clock,
 		log:         log,
 		logs:        logs,
@@ -201,7 +203,7 @@ func (e *serverEnv) newServer(config coinbase.Config, opts ...coinbase.ServerOpt
 		&failingStore{Store: e.store, failures: e.failures},
 		e.links,
 		kyccoinbase.NewStatusReader(e.kycStore, e.customers.Client()),
-		e.kycStore,
+		&failingKyc{Store: e.kycStore, failures: e.failures},
 		e.cdp,
 		e.requesterIP.resolve,
 		config,
@@ -216,6 +218,7 @@ func (e *serverEnv) serve(config coinbase.Config, opts ...coinbase.ServerOption)
 	require.NoError(e.t, err)
 	cc := testutil.RunGRPCServer(e.t, e.log,
 		testutil.WithService(func(s *grpc.Server) { offrampcoinbasepb.RegisterOfframpServer(s, server) }),
+		testutil.WithUnaryServerInterceptor(e.handling.intercept),
 		testutil.WithUnaryServerInterceptor(e.userAgents.intercept),
 	)
 	return offrampcoinbasepb.NewOfframpClient(cc)
@@ -454,6 +457,14 @@ func (e *serverEnv) refuse(u testUser, link *bankplaid.BankLink, id bankplaid.Ac
 	return e.finish(u, link, id, refusedBy(coinbase.RefusedByCoinbase, "account_refused"))
 }
 
+// relinkOnItem records the account as to be linked again, not to be enabled
+// on the connection itemID, with no payment method of it, as an enable that
+// finds the account's processor token spent does, and returns its record.
+func (e *serverEnv) relinkOnItem(u testUser, link *bankplaid.BankLink, id bankplaid.AccountID, itemID string) *coinbase.BankAccount {
+	e.t.Helper()
+	return e.finish(u, link, id, relinkOn(itemID))
+}
+
 // setState moves the account's record to state, keeping its payment method,
 // as the worker does.
 func (e *serverEnv) setState(record *coinbase.BankAccount, state coinbase.BankAccountState) *coinbase.BankAccount {
@@ -488,8 +499,9 @@ func requireCode(t *testing.T, want codes.Code, err error) {
 	require.Equal(t, want, status.Code(err), "%v", err)
 }
 
-// failures makes the next calls of a method of the server's store, or of bank
-// linking's, fail, and runs what a test says before the next call of one.
+// failures makes the next calls of a method of the server's store, of bank
+// linking's, or of the KYC store the server reads customers from, fail, and
+// runs what a test says before the next call of one.
 type failures struct {
 	mu     sync.Mutex
 	next   map[string]int
@@ -590,6 +602,21 @@ func (s *failingBanks) GetLinks(ctx context.Context, userID *commonpb.UserId) ([
 		return nil, errInjected
 	}
 	return s.Store.GetLinks(ctx, userID)
+}
+
+// failingKyc is the KYC store the server reads users' Coinbase customers
+// from, which fails as its failures say. The status reader the server is
+// given reads the store as it is.
+type failingKyc struct {
+	kyccoinbase.Store
+	failures *failures
+}
+
+func (s *failingKyc) GetCustomer(ctx context.Context, userID *commonpb.UserId) (*kyccoinbase.CustomerRecord, error) {
+	if s.failures.take("GetCustomer") {
+		return nil, errInjected
+	}
+	return s.Store.GetCustomer(ctx, userID)
 }
 
 // testResolver is the requester IP resolver the servers are given: it gives
@@ -695,6 +722,25 @@ func (u *userAgents) intercept(ctx context.Context, req any, _ *grpc.UnaryServer
 		ctx = metadata.NewIncomingContext(ctx, md)
 	}
 	return handler(ctx, req)
+}
+
+// handling is an interceptor that counts the RPCs the env's servers are
+// serving, so that a test whose client stopped waiting for one can wait for
+// the server to be done with it.
+type handling struct {
+	wg sync.WaitGroup
+}
+
+func (h *handling) intercept(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	h.wg.Add(1)
+	defer h.wg.Done()
+	return handler(ctx, req)
+}
+
+// wait waits for every RPC the servers are serving to be done. No RPC may
+// start meanwhile.
+func (h *handling) wait() {
+	h.wg.Wait()
 }
 
 // requireNothingSensitiveLogged requires that nothing logged holds an IP
@@ -900,11 +946,17 @@ func (e *serverEnv) registerToken(link *bankplaid.BankLink, account *bankplaid.B
 // The RPC, as a client calls it.
 
 func (e *serverEnv) enableBankOn(client offrampcoinbasepb.OfframpClient, u testUser, id bankplaid.AccountID) (*offrampcoinbasepb.EnableBankAccountResponse, error) {
+	return e.enableBankWithin(e.ctx, client, u, id)
+}
+
+// enableBankWithin is enableBankOn with ctx as the client's context, which the
+// client may cancel, or give a deadline.
+func (e *serverEnv) enableBankWithin(ctx context.Context, client offrampcoinbasepb.OfframpClient, u testUser, id bankplaid.AccountID) (*offrampcoinbasepb.EnableBankAccountResponse, error) {
 	req := &offrampcoinbasepb.EnableBankAccountRequest{BankAccountId: &bankplaidpb.BankAccountId{Value: id[:]}}
 	if err := u.keyPair.Auth(req, &req.Auth); err != nil {
 		return nil, err
 	}
-	return client.EnableBankAccount(e.ctx, req)
+	return client.EnableBankAccount(ctx, req)
 }
 
 func (e *serverEnv) enableBank(u testUser, id bankplaid.AccountID) (*offrampcoinbasepb.EnableBankAccountResponse, error) {
@@ -920,6 +972,19 @@ func (e *serverEnv) requireEnable(u testUser, id bankplaid.AccountID, want offra
 	require.Equal(e.t, want.String(), resp.Result.String())
 	require.Equal(e.t, want == offrampcoinbasepb.EnableBankAccountResponse_OK, resp.PayoutOptions != nil)
 	return resp
+}
+
+// requireStatus requires the user's options to list the account, among
+// others, with the status.
+func (e *serverEnv) requireStatus(u testUser, id bankplaid.AccountID, want offrampcoinbasepb.PayoutAccount_Status) {
+	e.t.Helper()
+	for _, account := range e.mustGetOptions(u).BankAccounts {
+		if bytes.Equal(account.BankAccount.Id.Value, id[:]) {
+			require.Equal(e.t, want.String(), account.Status.String())
+			return
+		}
+	}
+	e.t.Fatalf("bank account %s not listed", id)
 }
 
 // record is what is recorded of the user's bank account, nil for nothing.
@@ -1373,6 +1438,7 @@ func (s *failingStore) FinishEnable(ctx context.Context, userID *commonpb.UserId
 }
 
 func (s *failingStore) MarkDepositAddressActive(ctx context.Context, userID *commonpb.UserId, address, addressID string) (*coinbase.User, error) {
+	s.failures.runBefore("MarkDepositAddressActive")
 	if s.failures.take("MarkDepositAddressActive") {
 		return nil, errInjected
 	}
@@ -1391,4 +1457,27 @@ func (s *failingStore) ReleaseEnableLease(ctx context.Context, userID *commonpb.
 		return nil, errInjected
 	}
 	return s.Store.ReleaseEnableLease(ctx, userID, id, version, now)
+}
+
+func (s *failingStore) SetDepositAddress(ctx context.Context, userID *commonpb.UserId, address, addressID string, active bool) (*coinbase.User, error) {
+	if s.failures.take("SetDepositAddress") {
+		return nil, errInjected
+	}
+	return s.Store.SetDepositAddress(ctx, userID, address, addressID, active)
+}
+
+// GetBankAccount is the server's read of an account again, when ending its
+// lease met ErrStale.
+func (s *failingStore) GetBankAccount(ctx context.Context, userID *commonpb.UserId, id bankplaid.AccountID) (*coinbase.BankAccount, error) {
+	if s.failures.take("GetBankAccount") {
+		return nil, errInjected
+	}
+	return s.Store.GetBankAccount(ctx, userID, id)
+}
+
+func (s *failingStore) NudgeBankAccount(ctx context.Context, userID *commonpb.UserId, id bankplaid.AccountID, at time.Time) error {
+	if s.failures.take("NudgeBankAccount") {
+		return errInjected
+	}
+	return s.Store.NudgeBankAccount(ctx, userID, id, at)
 }

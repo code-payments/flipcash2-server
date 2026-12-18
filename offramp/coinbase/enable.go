@@ -69,14 +69,19 @@ const (
 	paymentMethodKeyDomain  = "flipcash-offramp-coinbase-payment-method-key-v1"
 )
 
-// errAccountNotReady is wrapped, with what Coinbase answered, by an enable's
-// error when the user's Coinbase account is not ready for a deposit address
-// yet (see "The user's Coinbase account" in the package comment).
-var errAccountNotReady = errors.New("coinbase account is not ready for a deposit address")
+// errDepositAddressNotReady is wrapped, with what Coinbase answered, by an
+// enable's error when the user's deposit address cannot be had yet: their
+// Coinbase account is not ready for one, or another enable is making it under
+// the same key (see "The user's Coinbase account" in the package comment).
+var errDepositAddressNotReady = errors.New("deposit address cannot be had yet")
 
 // ProcessorTokenSource makes a processor token that lets Coinbase reach one of
 // a user's linked bank accounts, as bankplaid.Links.CreateProcessorToken does
-// for Plaid's coinbase processor, whose errors it returns too.
+// for Plaid's coinbase processor, whose errors it returns too. Like Plaid, it
+// gives the same token for an account each time while its ItemID is the same:
+// the payment method's idempotency key stands for the token by the Item (see
+// "Idempotency keys" in the package comment), and Coinbase refuses a key sent
+// again with another token in the request.
 type ProcessorTokenSource func(ctx context.Context, userID *commonpb.UserId, accountID bankplaid.AccountID) (*bankplaid.ProcessorToken, error)
 
 // WithProcessorTokenSource has EnableBankAccount get its processor tokens from
@@ -169,9 +174,9 @@ func (s *Server) EnableBankAccount(ctx context.Context, req *offrampcoinbasepb.E
 	} else if err := s.finishEnable(ending, attempt, done.outcome); err != nil {
 		return nil, s.failed(ctx, attempt.log, "record bank account enable", err)
 	}
-	if errors.Is(err, errAccountNotReady) {
-		attempt.log.Info("Coinbase account is not ready for a deposit address yet; the client tries again", zap.Error(err))
-		return nil, status.Error(codes.Unavailable, "coinbase account is not ready yet")
+	if errors.Is(err, errDepositAddressNotReady) {
+		attempt.log.Info("Deposit address cannot be had yet; the client tries again", zap.Error(err))
+		return nil, status.Error(codes.Unavailable, "deposit address is not ready yet")
 	} else if err != nil {
 		return nil, s.failed(ctx, attempt.log, "enable bank account", err)
 	}
@@ -253,6 +258,8 @@ func settledAnswer(state BankAccountState) (offrampcoinbasepb.EnableBankAccountR
 		return offrampcoinbasepb.EnableBankAccountResponse_OK, true
 	case BankAccountNeedsRepair:
 		return offrampcoinbasepb.EnableBankAccountResponse_BANK_LINK_NEEDS_ACTION, true
+	case BankAccountRelinkRequired:
+		return offrampcoinbasepb.EnableBankAccountResponse_RELINK_REQUIRED, true
 	}
 	return 0, false
 }
@@ -353,9 +360,14 @@ func (s *Server) enable(ctx context.Context, a *enableAttempt) (enableDone, erro
 		return enableDone{}, fmt.Errorf("coinbase refused the payment method request, a fault of the deployment or the server: %w", err)
 	case cdp.HasType(err, cdp.ErrorTypeAlreadyExists):
 		// The token made a payment method that was never recorded, under
-		// another key (see "Orphan payment methods" in the package comment).
-		a.log.Warn("Coinbase already has a payment method from the bank account's token, which was never recorded; the account cannot be enabled until its bank is linked again", zap.Error(err))
-		return enableDone{}, fmt.Errorf("creating payment method, which coinbase made under another key: %w", err)
+		// another key (see "Orphan payment methods" in the package comment):
+		// the account cannot be enabled on the token's connection.
+		a.log.Warn("Coinbase already has a payment method from the bank account's token, which was never recorded; the account is recorded as to be linked again",
+			zap.String("item_id", token.ItemID), zap.Error(err))
+		return enableDone{
+			result:  offrampcoinbasepb.EnableBankAccountResponse_RELINK_REQUIRED,
+			outcome: &EnableOutcome{RelinkRequired: true, ItemID: token.ItemID},
+		}, nil
 	case payments.MayHaveCreatedPaymentMethod(err):
 		return enableDone{}, fmt.Errorf("creating payment method, which coinbase may have made all the same (see \"Orphan payment methods\"): %w", err)
 	}
@@ -381,7 +393,7 @@ func coinbaseRefusal(err error) string {
 // deposit address, both recorded, the address whether or not it is active yet
 // (see "The user's Coinbase account" in the package comment). It is
 // KYC_REQUIRED when Coinbase does not hold the user verified for an account,
-// errAccountNotReady when Coinbase will not make the address yet, and
+// errDepositAddressNotReady when the address cannot be had yet, and
 // otherwise OK.
 func (s *Server) setUpCoinbase(ctx context.Context, a *enableAttempt) (offrampcoinbasepb.EnableBankAccountResponse_Result, error) {
 	user := a.user
@@ -453,7 +465,7 @@ func (s *Server) findCoinbaseAccount(ctx context.Context, customerID, name strin
 // setUpDepositAddress records a deposit address of the user's Coinbase
 // account, whatever its status: one the account has, made by an earlier
 // enable that did not record it or by one under way, or else a new one. It is
-// errAccountNotReady when Coinbase will not make one yet.
+// errDepositAddressNotReady when it cannot be had yet.
 func (s *Server) setUpDepositAddress(ctx context.Context, a *enableAttempt, coinbaseAccountID string) error {
 	address, err := s.findDepositAddress(ctx, coinbaseAccountID)
 	if err != nil {
@@ -479,18 +491,15 @@ func (s *Server) setUpDepositAddress(ctx context.Context, a *enableAttempt, coin
 	return nil
 }
 
-// findDepositAddress returns the oldest active of the deposit addresses of the
-// user's Coinbase account, or the oldest when none is active, or nil when it
-// has none.
+// findDepositAddress returns the deposit address of the user's Coinbase
+// account to record (usableAddress), or nil when it has none that may be
+// used.
 func (s *Server) findDepositAddress(ctx context.Context, coinbaseAccountID string) (*payments.DepositAddress, error) {
 	addresses, err := s.payments.ListDepositAddresses(ctx, coinbaseAccountID)
 	if err != nil {
 		return nil, fmt.Errorf("listing deposit addresses: %w", err)
 	}
-	if len(addresses) == 0 {
-		return nil, nil
-	}
-	return oldestActive(addresses), nil
+	return usableAddress(addresses), nil
 }
 
 // createDepositAddress has Coinbase make a deposit address for the user's
@@ -505,26 +514,32 @@ func (s *Server) createDepositAddress(ctx context.Context, a *enableAttempt, coi
 	case err == nil:
 		return address, nil
 	case cdp.HasType(err, payments.ErrorTypeAccountNotReady):
-		return nil, fmt.Errorf("%w: %w", errAccountNotReady, err)
+		return nil, fmt.Errorf("%w: coinbase account is not ready: %w", errDepositAddressNotReady, err)
 	case cdp.HasType(err, cdp.ErrorTypeIdempotency):
 		// Made under the key by another enable of the same minute, from
-		// another IP address.
-		if found, listErr := s.findDepositAddress(ctx, coinbaseAccountID); listErr != nil || found != nil {
+		// another IP address, or being made, or refused it.
+		found, listErr := s.findDepositAddress(ctx, coinbaseAccountID)
+		if listErr != nil || found != nil {
 			return found, listErr
 		}
+		return nil, fmt.Errorf("%w: another enable holds the key: %w", errDepositAddressNotReady, err)
 	}
 	return nil, fmt.Errorf("creating deposit address: %w", err)
 }
 
-// oldestActive returns the oldest active address of addresses, which are
-// newest first, or the oldest of them when none is active.
-func oldestActive(addresses []payments.DepositAddress) *payments.DepositAddress {
-	for i := len(addresses) - 1; i >= 0; i-- {
-		if addresses[i].Status == payments.DepositAddressStatusActive {
-			return &addresses[i]
+// usableAddress returns, of addresses, which are newest first, the oldest
+// active one, or else the oldest pending one, or nil when every one is
+// inactive, or of a status this server does not know: such an address may
+// never be ready, and is never recorded.
+func usableAddress(addresses []payments.DepositAddress) *payments.DepositAddress {
+	for _, status := range []payments.DepositAddressStatus{payments.DepositAddressStatusActive, payments.DepositAddressStatusPending} {
+		for i := len(addresses) - 1; i >= 0; i-- {
+			if addresses[i].Status == status {
+				return &addresses[i]
+			}
 		}
 	}
-	return &addresses[len(addresses)-1]
+	return nil
 }
 
 // createPaymentMethod asks Coinbase for a payment method for the account the

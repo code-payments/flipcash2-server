@@ -59,8 +59,8 @@ const (
 
 // MayHaveCreatedPaymentMethod reports whether, after a CreatePaymentMethod
 // that failed with err, the payment method may exist all the same. When it
-// does, the caller reads the customer's payment methods
-// (ListPaymentMethods): what it asked for may be there.
+// does, the caller sends the same request again under the same key, which
+// gets the payment method if it was made (see CreatePaymentMethod).
 //
 // It is true unless Coinbase refused the request, or the client did before
 // sending it. So it is true where cdp.IsRetryable is not, for a call the

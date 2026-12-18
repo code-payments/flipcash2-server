@@ -332,7 +332,8 @@ type BankAccountState string
 
 const (
 	// BankAccountNotEnabled has to be enabled before payouts can be made to
-	// it: it never was, or no longer is.
+	// it: it never was, or no longer is. It keeps no payment method (see
+	// "Linking the bank again" in the package comment).
 	BankAccountNotEnabled BankAccountState = "not_enabled"
 	// BankAccountEnabled can be paid, through its PaymentMethodID.
 	BankAccountEnabled BankAccountState = "enabled"
@@ -341,11 +342,16 @@ const (
 	// BankAccountNeedsRepair has a payment method Coinbase can no longer use
 	// for now.
 	BankAccountNeedsRepair BankAccountState = "needs_repair"
+	// BankAccountRelinkRequired cannot be enabled on the Plaid connection of
+	// its ItemID, ever: Coinbase can never use its payment method from there,
+	// or that connection's processor token made a payment method that was
+	// never recorded. Its bank has to be linked again, on a new connection.
+	BankAccountRelinkRequired BankAccountState = "relink_required"
 )
 
 func (s BankAccountState) valid() bool {
 	switch s {
-	case BankAccountNotEnabled, BankAccountEnabled, BankAccountRefused, BankAccountNeedsRepair:
+	case BankAccountNotEnabled, BankAccountEnabled, BankAccountRefused, BankAccountNeedsRepair, BankAccountRelinkRequired:
 		return true
 	}
 	return false
@@ -377,23 +383,33 @@ type BankAccount struct {
 
 	// PaymentMethodID is Coinbase's payment method for the account, from the
 	// last time it was enabled; empty when it never was. It is set while the
-	// account is BankAccountEnabled or BankAccountNeedsRepair, and may be kept
-	// after.
+	// account is BankAccountEnabled or BankAccountNeedsRepair, may be kept
+	// while it is BankAccountRefused or BankAccountRelinkRequired, and is
+	// never kept while it is BankAccountNotEnabled.
 	PaymentMethodID string
 
 	// ItemID is the Plaid connection (Item) the payment method was made on:
 	// the bankplaid.ProcessorToken.ItemID of the enable that made it. It is
-	// set exactly while PaymentMethodID is, and goes with it: an enable sets
-	// both, a later one replaces both, a refusal keeps both, and only an
-	// update dropping the payment method drops it, which it must.
+	// set while PaymentMethodID is, and goes with it: an enable sets both, a
+	// later one replaces both, a refusal keeps both, and only an update
+	// dropping the payment method drops it, which it must.
+	//
+	// The one other account that has it is BankAccountRelinkRequired, which
+	// always does, with or without a payment method: the connection the
+	// account cannot be enabled on, whose processor token made a payment
+	// method Coinbase can never use, or one never recorded. A payment method
+	// such an account keeps was made there, so an enable that finds it must be
+	// linked again from another connection drops the one it had, and a
+	// refusal of one with no payment method drops the connection.
 	//
 	// It is what tells that the account must be enabled again after its link
 	// moved to another connection, as a link carried over does while keeping
 	// its ID: the payment method was made with a token of the old connection.
 	// A reader compares it with the link's current bankplaid.BankLink.ItemID;
 	// an enabled account whose ItemID is not the link's is to be enabled
-	// again before it is paid. An Item ID is an identifier, not a secret, and
-	// is kept in plain text as bank linking keeps it.
+	// again before it is paid, and so is one that had to be linked again. An
+	// Item ID is an identifier, not a secret, and is kept in plain text as
+	// bank linking keeps it.
 	ItemID string
 
 	// RefusedBy and Refusal are set exactly while the account is
@@ -467,8 +483,10 @@ func (a *BankAccount) Validate() error {
 		return fmt.Errorf("%w: bank account state %q", ErrInvalidRecord, a.State)
 	case (a.State == BankAccountEnabled || a.State == BankAccountNeedsRepair) && a.PaymentMethodID == "":
 		return fmt.Errorf("%w: bank account %s has no payment method", ErrInvalidRecord, a.State)
-	case (a.PaymentMethodID == "") != (a.ItemID == ""):
-		return fmt.Errorf("%w: a bank account has a plaid item id exactly while it has a payment method", ErrInvalidRecord)
+	case a.State == BankAccountNotEnabled && a.PaymentMethodID != "":
+		return fmt.Errorf("%w: a bank account not enabled keeps no payment method", ErrInvalidRecord)
+	case (a.ItemID != "") != (a.PaymentMethodID != "" || a.State == BankAccountRelinkRequired):
+		return fmt.Errorf("%w: a bank account has a plaid item id exactly while it has a payment method or must be linked again", ErrInvalidRecord)
 	case a.State == BankAccountEnabled && a.Ach == nil:
 		return fmt.Errorf("%w: enabled bank account has no ach agreement", ErrInvalidRecord)
 	case refused != (a.RefusedBy != "") || refused != (a.Refusal != ""):
@@ -482,6 +500,8 @@ func (a *BankAccount) Validate() error {
 		if err := validateCoinbaseID("payment method id", a.PaymentMethodID); err != nil {
 			return err
 		}
+	}
+	if a.ItemID != "" {
 		if err := validateItemID(a.ItemID); err != nil {
 			return err
 		}
@@ -520,11 +540,17 @@ func (a *BankAccount) TakeLease(linkID bankplaid.LinkID, now, until time.Time) (
 	return out, nil
 }
 
-// EnableOutcome is what an enable learned of a bank account: that Coinbase
-// enabled it, with PaymentMethodID, the ItemID of the Plaid connection it was
-// made on (see BankAccount.ItemID) and Ach, the version of the user's
-// agreement it was enabled under (AchAgreement.Version), or that it was
-// refused, with RefusedBy and Refusal. Exactly one of the two is set.
+// EnableOutcome is what an enable learned of a bank account, one of three:
+//
+//   - that Coinbase enabled it, with PaymentMethodID, the ItemID of the Plaid
+//     connection it was made on (see BankAccount.ItemID) and Ach, the version
+//     of the user's agreement it was enabled under (AchAgreement.Version);
+//   - that it was refused, with RefusedBy and Refusal;
+//   - or that its bank must be linked again (RelinkRequired), with the
+//     ItemID of the connection whose processor token made a payment method
+//     that was never recorded (see BankAccountRelinkRequired).
+//
+// Exactly one of the three is set.
 type EnableOutcome struct {
 	PaymentMethodID string
 	ItemID          string
@@ -532,20 +558,33 @@ type EnableOutcome struct {
 
 	RefusedBy RefusedBy
 	Refusal   string
+
+	RelinkRequired bool
 }
 
 // Validate reports whether o can be recorded. Every refusal wraps
 // ErrInvalidRecord.
 func (o *EnableOutcome) Validate() error {
 	enabled, refused := o.PaymentMethodID != "", o.RefusedBy != "" || o.Refusal != ""
+	kinds := 0
+	for _, set := range []bool{enabled, refused, o.RelinkRequired} {
+		if set {
+			kinds++
+		}
+	}
 	switch {
-	case enabled == refused:
-		return fmt.Errorf("%w: an enable outcome is enabled or refused", ErrInvalidRecord)
+	case kinds != 1:
+		return fmt.Errorf("%w: an enable outcome is enabled, refused or relink required", ErrInvalidRecord)
 	case refused:
 		if o.Ach != (AchVersion{}) || o.ItemID != "" {
 			return fmt.Errorf("%w: a refusal has no ach agreement or plaid item id", ErrInvalidRecord)
 		}
 		return validateRefusal(o.RefusedBy, o.Refusal)
+	case o.RelinkRequired:
+		if o.Ach != (AchVersion{}) {
+			return fmt.Errorf("%w: a relink required outcome has no ach agreement", ErrInvalidRecord)
+		}
+		return validateItemID(o.ItemID)
 	}
 	if err := validateCoinbaseID("payment method id", o.PaymentMethodID); err != nil {
 		return err
@@ -568,17 +607,32 @@ func (a *BankAccount) FinishEnable(version uint64, outcome *EnableOutcome, now t
 		return nil, ErrStale
 	}
 	out := a.Clone()
-	if outcome.PaymentMethodID != "" {
+	switch {
+	case outcome.PaymentMethodID != "":
 		ach := outcome.Ach
 		out.State = BankAccountEnabled
 		out.PaymentMethodID, out.ItemID = outcome.PaymentMethodID, outcome.ItemID
 		out.Ach = &ach
 		out.RefusedBy, out.Refusal = "", ""
-	} else {
+	case outcome.RelinkRequired:
+		// The account cannot be enabled on the outcome's connection. A
+		// payment method of an earlier enable is kept only if it was made
+		// there; one made on another connection goes, being of a token that
+		// is dead or soon will be. The agreement it was enabled under is kept.
+		out.State = BankAccountRelinkRequired
+		if out.ItemID != outcome.ItemID {
+			out.PaymentMethodID, out.ItemID = "", outcome.ItemID
+		}
+		out.RefusedBy, out.Refusal = "", ""
+	default:
 		// The payment method of an earlier enable, and the connection it was
-		// made on, are kept.
+		// made on, are kept; the connection of an account that had to be
+		// linked again with no payment method is not, being of nothing.
 		out.State = BankAccountRefused
 		out.RefusedBy, out.Refusal = outcome.RefusedBy, outcome.Refusal
+		if out.PaymentMethodID == "" {
+			out.ItemID = ""
+		}
 	}
 	out.EnablingUntil = nil
 	out.UpdatedAt = now
@@ -609,9 +663,15 @@ func (a *BankAccount) ReleaseLease(version uint64, now time.Time) (*BankAccount,
 // are fixed, the lease and EnableAttempt are the lease methods', and only
 // FinishEnable refuses an account, so update cannot make one refused, or
 // change its refusal. Its ItemID changes only with its PaymentMethodID, being
-// that payment method's. Its UpdatedAt is the store's, and is not looked at;
-// its Nudges are the store's too, and must be those it was read with, which
-// tell whether it was nudged since.
+// that payment method's: so update makes an account BankAccountRelinkRequired
+// only on the connection of a payment method it has or is given, and one an
+// enable found must be linked again, with no payment method, keeps its
+// connection until it is given one. An account moved to BankAccountNotEnabled
+// drops its payment method, which one not enabled never keeps (see "Linking
+// the bank again" in the package comment for when the move is wrong, which
+// the account alone cannot tell). Its UpdatedAt is the store's, and is not
+// looked at; its Nudges are the store's too, and must be those it was read
+// with, which tell whether it was nudged since.
 //
 // The due time is update's, unless the account was nudged after update was
 // read, which a's Nudges tell: it is then the earlier of update's and a's, and

@@ -709,6 +709,49 @@ func TestOfframpCoinbase_DynamoDBAchAttributes(t *testing.T) {
 	}
 }
 
+// TestOfframpCoinbase_DynamoDBRelinkAttributes checks that an account whose
+// bank must be linked again is kept with its state as it is and the Plaid
+// connection it cannot be enabled on: with no payment method when an enable
+// found it so, and with the one it had when an update moved it there.
+func TestOfframpCoinbase_DynamoDBRelinkAttributes(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	user := model.MustGenerateUserID()
+	now := time.Now()
+
+	finish := func(outcome *coinbase.EnableOutcome) *coinbase.BankAccount {
+		t.Helper()
+		id := bankplaid.AccountID(uuid.New())
+		taken, err := s.TakeEnableLease(ctx, user, id, bankplaid.LinkID(uuid.New()), now, now.Add(time.Minute))
+		require.NoError(t, err)
+		finished, err := s.FinishEnable(ctx, user, id, taken.Version, outcome, now)
+		require.NoError(t, err)
+		return finished
+	}
+	stored := func(a *coinbase.BankAccount) map[string]types.AttributeValue {
+		t.Helper()
+		item, err := s.get(ctx, accountKey(user, a.ID))
+		require.NoError(t, err)
+		require.Equal(t, avS("relink_required"), item[attrState])
+		require.Equal(t, avS(a.ItemID), item[attrItemID])
+		return item
+	}
+
+	spent := finish(&coinbase.EnableOutcome{RelinkRequired: true, ItemID: "item" + uuid.NewString()})
+	require.NotContains(t, stored(spent), attrPaymentMethodID)
+
+	enabled := finish(&coinbase.EnableOutcome{
+		PaymentMethodID: "paymentMethod_" + uuid.NewString(),
+		ItemID:          "item" + uuid.NewString(),
+		Ach:             coinbase.AchVersion{VersionID: "ach-2026-12", AgreedAt: now},
+	})
+	update := enabled.Clone()
+	update.State = coinbase.BankAccountRelinkRequired
+	unusable, err := s.UpdateBankAccount(ctx, update, now)
+	require.NoError(t, err)
+	require.Equal(t, avS(enabled.PaymentMethodID), stored(unusable)[attrPaymentMethodID])
+}
+
 // TestOfframpCoinbase_DynamoDBDepositAddressAttributes checks that a user's
 // deposit address is kept as three flat attributes, whether it is active a
 // boolean, there exactly when the address is, and read only all together.

@@ -2,7 +2,6 @@ package coinbase
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -113,7 +112,9 @@ func (s *Server) readyDepositAddress(ctx context.Context, log *zap.Logger, user 
 	address, err := s.payments.GetDepositAddress(read, user.CoinbaseAccountID, user.DepositAddressID)
 	switch {
 	case err != nil:
-		if !errors.Is(ctx.Err(), context.Canceled) {
+		// A caller who stopped waiting, or whose deadline is shorter than
+		// the read's, is no failure of the read.
+		if ctx.Err() == nil {
 			log.Warn("Failed to read a deposit address not active yet from Coinbase; it is left unset", zap.Error(err))
 		}
 		return ""
@@ -126,7 +127,7 @@ func (s *Server) readyDepositAddress(ctx context.Context, log *zap.Logger, user 
 		return ""
 	}
 	if _, err := s.store.MarkDepositAddressActive(ctx, user.UserID, address.Address, address.ID); err != nil {
-		if !errors.Is(ctx.Err(), context.Canceled) {
+		if ctx.Err() == nil {
 			log.Warn("Failed to record a deposit address active; it is left unset", zap.Error(err))
 		}
 		return ""
@@ -143,7 +144,7 @@ func accountState(record *BankAccount, link *bankplaid.BankLink) BankAccountStat
 		return BankAccountNotEnabled
 	}
 	switch record.State {
-	case BankAccountEnabled, BankAccountNeedsRepair:
+	case BankAccountEnabled, BankAccountNeedsRepair, BankAccountRelinkRequired:
 		if record.ItemID != link.ItemID {
 			return BankAccountNotEnabled
 		}

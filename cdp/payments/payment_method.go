@@ -141,7 +141,9 @@ type plaidLink struct {
 // cdp.IsRetryable alone is not the rule for this call, though. A failed one
 // may have created the payment method, a 503
 // (cdp.ErrorTypeServiceUnavailable) as much as a lost response, so after one
-// the caller reads the customer's payment methods before it creates again.
+// the caller sends the same request again under the same key, whose answer is
+// the payment method if it was made, and does not send the token under a new
+// key, which a payment method made from it refuses (already_exists).
 // MayHaveCreatedPaymentMethod says which errors call for that. Nor does every
 // 503 pass: the token of a payment method that was deleted gets one every
 // time, and needs a new token in its place.

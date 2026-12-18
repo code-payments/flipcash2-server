@@ -114,10 +114,11 @@ var (
 // token of any kind, or anything a user submitted to verify their identity, is
 // ever stored, and nothing a provider says in words: a refusal is kept as a
 // short code (BankAccount.Refusal). A bank account keeps the Plaid Item its
-// payment method was made on (BankAccount.ItemID), an identifier bank linking
-// keeps in plain text too. A bank account's name and bank are bank linking's,
-// and are copied only onto a payout, as they were when it was started, so that
-// it still shows them once the bank is removed.
+// payment method was made on, or, for one whose bank must be linked again, the
+// Item it cannot be enabled on (BankAccount.ItemID), an identifier bank
+// linking keeps in plain text too. A bank account's name and bank are bank
+// linking's, and are copied only onto a payout, as they were when it was
+// started, so that it still shows them once the bank is removed.
 //
 // A user's Coinbase account and deposit address are set once and never change:
 // a deposit address is not rotated. It is set as soon as Coinbase makes it,

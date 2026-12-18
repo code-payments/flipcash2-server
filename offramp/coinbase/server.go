@@ -37,12 +37,15 @@
 //   - no record, or one not enabled: NOT_ENABLED;
 //   - enabled, with a payment method made on the connection the link runs on
 //     now (BankAccount.ItemID is the link's ItemID): ENABLED;
-//   - enabled or needing repair, with a payment method made on another
-//     connection: NOT_ENABLED. The user linked the bank again since, which
-//     carried the link over to a new connection, and the payment method was
-//     made with a processor token of the old one, which stops working once
-//     that is removed at Plaid;
+//   - enabled, needing repair or to be linked again, on another connection
+//     (BankAccount.ItemID is not the link's): NOT_ENABLED. The user linked
+//     the bank again since, which carried the link over to a new connection,
+//     and the payment method was made with a processor token of the old one,
+//     which stops working once that is removed at Plaid, or the old one is
+//     the connection the account could not be enabled on;
 //   - needing repair, on the link's connection: NEEDS_REPAIR;
+//   - to be linked again, on the link's connection: RELINK_REQUIRED (see
+//     "Linking the bank again");
 //   - refused: REFUSED, whatever the connection, since what was refused is
 //     the account itself.
 //
@@ -123,10 +126,11 @@
 //  3. NOT_FOUND for an account the caller has not linked, as Flipcash holds
 //     their links (bankplaid.Links.GetAccount), with no call to Plaid.
 //  4. The account's status, worked out as GetPayoutOptions works it out
-//     (accountState): OK, with the caller's options, for one ENABLED, and
-//     BANK_LINK_NEEDS_ACTION for one NEEDS_REPAIR, with nothing asked of Plaid
-//     or Coinbase and nothing written. One NOT_ENABLED or REFUSED goes on: an
-//     account refused may be tried again.
+//     (accountState): OK, with the caller's options, for one ENABLED,
+//     BANK_LINK_NEEDS_ACTION for one NEEDS_REPAIR, and RELINK_REQUIRED for one
+//     RELINK_REQUIRED, with nothing asked of Plaid or Coinbase and nothing
+//     written. One NOT_ENABLED or REFUSED goes on: an account refused may be
+//     tried again.
 //  5. AUTHORIZATION_REQUIRED unless the caller's latest ACH agreement
 //     (User.Ach) is of the version the server holds, compared exactly.
 //
@@ -183,6 +187,11 @@
 //   - account_verification_failed, processor_token_rejected or
 //     unsupported_account: the account is recorded as refused by Coinbase,
 //     with the error type as the code, and answered ACCOUNT_REFUSED;
+//   - already_exists: the token made a payment method that was never
+//     recorded (see "Orphan payment methods"), so the account cannot be
+//     enabled on the token's connection. It is recorded as to be linked
+//     again on the token's Item (see "Linking the bank again"), logged as a
+//     warning, and answered RELINK_REQUIRED;
 //   - customer_not_authorized: KYC_REQUIRED, with nothing recorded. Coinbase no
 //     longer holds the user verified, whatever their status said a moment
 //     before;
@@ -215,16 +224,17 @@
 // (accountName): "offramp-" and their user ID in hex, which is theirs alone,
 // since Coinbase allows a name to only one of Flipcash's accounts. It names
 // the user to Coinbase, which knows who its customer is already, and lets
-// support find the account from the user ID. An enable first lists the customer's accounts
-// (payments.Client.ListAccounts) and takes the one with that name, made by an
-// earlier enable that did not record it, and otherwise creates it under a new
-// random key. The name, not the key, keeps the user to one account: of the
-// enables of every account the user shared, which the app makes at once after
-// a bank is linked, each may try to create it, and all but the first are
-// refused the name (already_exists) and list the accounts again, as is an
-// enable whose earlier try made the account but lost the answer. It is then
-// recorded (Store.SetCoinbaseAccount), and never changes. Coinbase answers
-// KYC_REQUIRED's customer_not_authorized here too, with nothing recorded.
+// support find the account from the user ID. An enable first lists the
+// customer's accounts (payments.Client.ListAccounts) and takes the one with
+// that name, made by an earlier enable that did not record it, and otherwise
+// creates it under a new random key. The name, not the key, keeps the user to
+// one account: of the enables of every account the user shared, which the app
+// makes at once after a bank is linked, each may try to create it, and all but
+// the first are refused the name (already_exists) and list the accounts again,
+// as is an enable whose earlier try made the account but lost the answer. It
+// is then recorded (Store.SetCoinbaseAccount), and never changes. Coinbase
+// answers KYC_REQUIRED's customer_not_authorized here too, with nothing
+// recorded.
 //
 // The key is new each time because Coinbase remembers a refusal under its key
 // for as long as it keeps the key, 24 hours: under a key kept for the user,
@@ -239,14 +249,17 @@
 // recorded, and never changes. That enable lists the account's deposit
 // addresses (payments.Client.ListDepositAddresses), which an earlier enable
 // whose answer was lost, or one under way, may have made, and takes the oldest
-// active one, or the oldest when none is active. An account with none gets one
-// (payments.Client.CreateDepositAddress) under the key of the minute (see
-// "Idempotency keys"): the enables of the user's accounts at once, as the app
-// makes them after a bank is linked, share the key and make one address. One
-// of them sent from another IP address is refused the key (idempotency_error),
-// and takes the address listed then. Two enables either side of a minute's end
-// may make two addresses: the one recorded first stands, the other enable
-// takes it (ErrAlreadySet), and the other address is never used.
+// active one, or else the oldest pending one (usableAddress). An inactive
+// address, which may never be ready, is never taken. An account with none it
+// may take gets one (payments.Client.CreateDepositAddress) under the key of
+// the minute (see "Idempotency keys"): the enables of the user's accounts at
+// once, as the app makes them after a bank is linked, share the key and make
+// one address. One of them sent from another IP address is refused the key
+// (idempotency_error), and takes the address listed then, or, with none
+// listed yet, fails the RPC as an account not ready does, below. Two enables
+// either side of a minute's end may make two addresses: the one recorded
+// first stands, the other enable takes it (ErrAlreadySet), and the other
+// address is never used.
 //
 // An address is recorded whatever its status, so that an ENABLED account
 // always has one recorded, and the enable goes on with one not active yet,
@@ -306,7 +319,8 @@
 // already_exists: the payment method is an orphan, which payouts never use,
 // since they pay only the payment method recorded, and the account cannot be
 // enabled until its bank is linked again, on a new Item, with a new token. The
-// enable logs a warning and fails the RPC.
+// enable records the account so (see "Linking the bank again"), logs a
+// warning, and answers RELINK_REQUIRED.
 //
 // The account upkeep, not built yet, is to delete orphans, but only those of
 // a token that is dead already: of an account no longer linked, or linked
@@ -314,6 +328,39 @@
 // token of the Item an account is linked on now, recorded or not: Coinbase
 // refuses a token whose payment method was deleted for good, so that account
 // could never be enabled again on that Item.
+//
+// # Linking the bank again
+//
+// A processor token backs one payment method at Coinbase for good, and Plaid
+// gives the same token for an account each time while its link stays on the
+// same Item. So once Coinbase cannot use an account's payment method for good,
+// or the account's token made a payment method that was never recorded, the
+// account cannot be enabled on that Item again. It is RELINK_REQUIRED
+// (BankAccountRelinkRequired), recorded with the Item (BankAccount.ItemID),
+// and enabling it is answered RELINK_REQUIRED at once (see "Enabling a bank
+// account"), until the user links the bank again (see StartBankLink). That
+// makes a new Item, with new tokens, and bank linking carries the link and
+// its accounts over to it, keeping their IDs: the account is then NOT_ENABLED,
+// as is every other account of the bank enabled on the old Item, and is
+// enabled as after any link, with a new payment method. Nothing is
+// written when the bank is linked again: the status is worked out from the
+// Item recorded (see "Payout options").
+//
+// An enable records it when Coinbase answers already_exists (see "Orphan
+// payment methods"), on the token's Item, with no payment method. The account
+// upkeep, not built yet, is to record it for an account whose payment method
+// Coinbase will never use again, as when it still cannot while the link has
+// no problem, on the payment method's Item, keeping it.
+//
+// An account on the Item its link runs on now, with a payment method made
+// there, is never made NOT_ENABLED: the upkeep moves it to ENABLED,
+// NEEDS_REPAIR or RELINK_REQUIRED only. An enable of it would send the same
+// token, and Coinbase answers a request sent again under its key with the
+// payment method it made, so it could record ENABLED again a payment method
+// Coinbase cannot use. The store refuses an account not enabled that keeps a
+// payment method (see BankAccount.Validate); one whose payment method was
+// dropped it cannot tell from one never enabled, since it does not know the
+// link's Item, so the rest of the rule is the upkeep's.
 //
 // # Payouts
 //
@@ -345,10 +392,12 @@
 // Every failure of an RPC is Internal and logged as a warning, with the
 // caller's user ID and, where there is one, the payout's or the bank account's
 // ID, but for an enabling lease held, which is Aborted (see "Enabling a bank
-// account"), and a Coinbase account not ready for a deposit address, which is
+// account"), and a deposit address that cannot be had yet, which is
 // Unavailable (see "The user's Coinbase account"); both are logged as
-// information. A caller who stopped waiting gets their context's status
-// instead.
+// information. A request the server refuses is InvalidArgument: AuthorizeAch
+// without a user agent it can record (see "The ACH authorization"), and
+// ListPayouts with a paging token it did not give (see "Payouts"). A caller
+// who stopped waiting gets their context's status instead.
 //
 // What Coinbase answered is logged by its status, error type and correlation
 // ID alone (cdp.Error), never by its message, which may quote what was sent.
@@ -360,8 +409,9 @@
 //   - The worker that pays payouts and sends money back, Coinbase's webhooks,
 //     the sweep of its transfers, and the account upkeep, which is to delete
 //     the records of accounts no longer linked and orphan payment methods,
-//     and check those that need repair. Nor is the server a LinkObserver of
-//     its Links yet.
+//     and check those that need repair, moving them to ENABLED or
+//     RELINK_REQUIRED, never NOT_ENABLED (see "Linking the bank again"). Nor
+//     is the server a LinkObserver of its Links yet.
 //   - Replacing a deposit address Coinbase holds inactive, which the store
 //     does not allow (see Store).
 //   - Rate limiting of the RPCs.

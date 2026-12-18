@@ -43,6 +43,8 @@ func (s BankAccountState) toProto() offrampcoinbasepb.PayoutAccount_Status {
 		return offrampcoinbasepb.PayoutAccount_REFUSED
 	case BankAccountNeedsRepair:
 		return offrampcoinbasepb.PayoutAccount_NEEDS_REPAIR
+	case BankAccountRelinkRequired:
+		return offrampcoinbasepb.PayoutAccount_RELINK_REQUIRED
 	}
 	return offrampcoinbasepb.PayoutAccount_UNKNOWN
 }

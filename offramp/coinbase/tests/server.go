@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -65,10 +66,12 @@ func RunServerTests(t *testing.T, accounts account.Store, store coinbase.Store, 
 		{"EnableRefusals", testServer_EnableRefusals},
 		{"EnableNotFound", testServer_EnableNotFound},
 		{"EnableSettled", testServer_EnableSettled},
+		{"EnableRelinkRequired", testServer_EnableRelinkRequired},
 		{"EnableAuthorizationRequired", testServer_EnableAuthorizationRequired},
 		{"EnableFirst", testServer_EnableFirst},
 		{"EnableConcurrentAccounts", testServer_EnableConcurrentAccounts},
 		{"EnableConcurrentSameAccount", testServer_EnableConcurrentSameAccount},
+		{"EnableClientGone", testServer_EnableClientGone},
 		{"EnableRelinked", testServer_EnableRelinked},
 		{"EnableRefusedByPlaid", testServer_EnableRefusedByPlaid},
 		{"EnableRefusedByCoinbase", testServer_EnableRefusedByCoinbase},
@@ -449,8 +452,8 @@ func testServer_OptionsAccountStatus(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	u := env.newUser()
 	var shared []bankplaid.SharedAccount
-	for i := range 9 {
-		shared = append(shared, sharedAccount(strings.Repeat(string(rune('0'+i)), 4)))
+	for i := range 12 {
+		shared = append(shared, sharedAccount(fmt.Sprintf("%04d", i)))
 	}
 	link := env.linkBank(u, newInstitutionID(), shared...)
 	a := link.Accounts
@@ -476,10 +479,16 @@ func testServer_OptionsAccountStatus(t *testing.T, deps serverDeps) {
 	env.enableOn(u, link, a[7].ID, another)
 	refused := env.refuse(u, link, a[7].ID)
 	require.Equal(t, another, refused.ItemID)
-	// 8: enabled on the link's connection, and no longer, keeping its
-	// payment method.
-	notEnabled := env.setState(env.enableOn(u, link, a[8].ID, link.ItemID), coinbase.BankAccountNotEnabled)
-	require.Equal(t, link.ItemID, notEnabled.ItemID)
+	// 8: to be linked again, on the link's connection, keeping its payment
+	// method, as the upkeep moves one Coinbase will never use again.
+	upkept := env.setState(env.enableOn(u, link, a[8].ID, link.ItemID), coinbase.BankAccountRelinkRequired)
+	require.NotEmpty(t, upkept.PaymentMethodID)
+	// 9: to be linked again, on the link's connection, with no payment
+	// method, as an enable records one whose token is spent.
+	env.relinkOnItem(u, link, a[9].ID, link.ItemID)
+	// 10 and 11: the same, on another connection.
+	env.setState(env.enableOn(u, link, a[10].ID, another), coinbase.BankAccountRelinkRequired)
+	env.relinkOnItem(u, link, a[11].ID, another)
 
 	// The record of an account no link holds, enabled on the link's
 	// connection, is not listed.
@@ -494,29 +503,41 @@ func testServer_OptionsAccountStatus(t *testing.T, deps serverDeps) {
 		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 		offrampcoinbasepb.PayoutAccount_REFUSED,
 		offrampcoinbasepb.PayoutAccount_REFUSED,
+		offrampcoinbasepb.PayoutAccount_RELINK_REQUIRED,
+		offrampcoinbasepb.PayoutAccount_RELINK_REQUIRED,
+		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 	)
 }
 
 // testServer_OptionsBankLinkedAgain checks that accounts enabled on the
-// connection a link ran on must be enabled again once the bank is linked
-// again, which carries the link over to a new connection.
+// connection a link ran on, or to be linked again from it, must be enabled
+// again once the bank is linked again, which carries the link over to a new
+// connection.
 func testServer_OptionsBankLinkedAgain(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	u := env.newUser()
 	bank := newInstitutionID()
-	link := env.linkBank(u, bank, sharedAccount("1111"), sharedAccount("2222"), sharedAccount("3333"))
+	link := env.linkBank(u, bank, sharedAccount("1111"), sharedAccount("2222"), sharedAccount("3333"), sharedAccount("4444"), sharedAccount("5555"))
 	a := link.Accounts
 	env.enableOn(u, link, a[0].ID, link.ItemID)
 	env.setState(env.enableOn(u, link, a[1].ID, link.ItemID), coinbase.BankAccountNeedsRepair)
 	env.refuse(u, link, a[2].ID)
+	env.setState(env.enableOn(u, link, a[3].ID, link.ItemID), coinbase.BankAccountRelinkRequired)
+	env.relinkOnItem(u, link, a[4].ID, link.ItemID)
 	env.requireStatuses(u, link,
 		offrampcoinbasepb.PayoutAccount_ENABLED,
 		offrampcoinbasepb.PayoutAccount_NEEDS_REPAIR,
 		offrampcoinbasepb.PayoutAccount_REFUSED,
+		offrampcoinbasepb.PayoutAccount_RELINK_REQUIRED,
+		offrampcoinbasepb.PayoutAccount_RELINK_REQUIRED,
 	)
 
-	again := env.linkBank(u, bank, sharedAgain(a[0]), sharedAgain(a[1]), sharedAgain(a[2]))
+	var shared []bankplaid.SharedAccount
+	for _, account := range a {
+		shared = append(shared, sharedAgain(account))
+	}
+	again := env.linkBank(u, bank, shared...)
 	require.Equal(t, link.ID, again.ID)
 	require.NotEqual(t, link.ItemID, again.ItemID)
 	for i := range a {
@@ -526,14 +547,19 @@ func testServer_OptionsBankLinkedAgain(t *testing.T, deps serverDeps) {
 		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 		offrampcoinbasepb.PayoutAccount_REFUSED,
+		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
+		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 	)
 
 	// Enabled again, on the new connection.
 	env.enableOn(u, again, a[0].ID, again.ItemID)
+	env.enableOn(u, again, a[4].ID, again.ItemID)
 	env.requireStatuses(u, again,
 		offrampcoinbasepb.PayoutAccount_ENABLED,
 		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
 		offrampcoinbasepb.PayoutAccount_REFUSED,
+		offrampcoinbasepb.PayoutAccount_NOT_ENABLED,
+		offrampcoinbasepb.PayoutAccount_ENABLED,
 	)
 }
 
@@ -566,7 +592,8 @@ func testServer_OptionsDepositAddress(t *testing.T, deps serverDeps) {
 // says it is; and that nothing going wrong with it fails the options: Coinbase
 // failing or slow to answer, the address not recorded active, or Coinbase
 // holding it inactive leave it unset, logged as a warning, and the next
-// options ask again.
+// options ask again. A caller who stops waiting, or whose deadline is shorter
+// than the read's, is no failure, and no warning.
 func testServer_OptionsDepositAddressNotActive(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 
@@ -659,6 +686,75 @@ func testServer_OptionsDepositAddressNotActive(t *testing.T, deps serverDeps) {
 
 		release()
 		requireShownOnce(t, env, u, user)
+	})
+
+	t.Run("caller gone", func(t *testing.T) {
+		env := env.in(t)
+		u, user := env.newPendingUser()
+		activate(env, user)
+		warned := env.logs.FilterLevelExact(zapcore.WarnLevel).Len()
+		reads := env.addressReads(u)
+
+		// The server is called directly, not over gRPC, so that the handler
+		// gets the caller's context as the test leaves it: cancelled, or past
+		// a deadline of its own, which over gRPC may reach it as either.
+		server, err := env.newServer(testConfig())
+		require.NoError(t, err)
+		req := &offrampcoinbasepb.GetPayoutOptionsRequest{}
+		require.NoError(t, u.keyPair.Auth(req, &req.Auth))
+		requireAnsweredWithout := func(resp *offrampcoinbasepb.GetPayoutOptionsResponse, err error) {
+			t.Helper()
+			require.NoError(t, err)
+			require.Equal(t, offrampcoinbasepb.GetPayoutOptionsResponse_OK.String(), resp.Result.String())
+			requireShown(t, "", resp.PayoutOptions)
+		}
+
+		// within has the options answered within ctx while Coinbase holds the
+		// read of the address, and runs gone once the read is held.
+		within := func(ctx context.Context, gone func()) {
+			t.Helper()
+			reached, release := env.wire.hold(http.MethodGet, "deposit-destinations/"+user.DepositAddressID)
+			defer release()
+			var (
+				resp *offrampcoinbasepb.GetPayoutOptionsResponse
+				err  error
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				resp, err = server.GetPayoutOptions(ctx, req)
+			}()
+			awaitHeld(t, reached, done)
+			gone()
+			<-done
+			requireAnsweredWithout(resp, err)
+		}
+
+		// The caller stops waiting while Coinbase is slow.
+		cancelled, cancel := context.WithCancel(env.ctx)
+		defer cancel()
+		within(cancelled, cancel)
+
+		// The caller's deadline, shorter than the read's, passes while
+		// Coinbase is slow.
+		short, cancelShort := context.WithTimeout(env.ctx, time.Second)
+		defer cancelShort()
+		within(short, func() {})
+		require.Equal(t, reads+2, env.addressReads(u))
+
+		// Coinbase answers that the address is active, and the caller stops
+		// waiting before it is recorded so.
+		marking, cancelMarking := context.WithCancel(env.ctx)
+		defer cancelMarking()
+		env.failures.beforeNext("MarkDepositAddressActive", cancelMarking)
+		env.failures.failNext("MarkDepositAddressActive")
+		requireAnsweredWithout(server.GetPayoutOptions(marking, req))
+		require.Equal(t, reads+3, env.addressReads(u))
+
+		require.Equal(t, warned, env.logs.FilterLevelExact(zapcore.WarnLevel).Len(), "a caller gone is no failure")
+		requireUser(t, user, env.userRecord(u))
+		requireShownOnce(t, env, u, user)
+		env.requireNothingSensitiveLogged()
 	})
 
 	t.Run("not recorded active", func(t *testing.T) {
@@ -941,10 +1037,12 @@ const (
 	enableNeedsAction   = offrampcoinbasepb.EnableBankAccountResponse_BANK_LINK_NEEDS_ACTION
 	enableAuthorization = offrampcoinbasepb.EnableBankAccountResponse_AUTHORIZATION_REQUIRED
 	enableRefused       = offrampcoinbasepb.EnableBankAccountResponse_ACCOUNT_REFUSED
+	enableRelink        = offrampcoinbasepb.EnableBankAccountResponse_RELINK_REQUIRED
 
 	statusEnabled    = offrampcoinbasepb.PayoutAccount_ENABLED
 	statusNotEnabled = offrampcoinbasepb.PayoutAccount_NOT_ENABLED
 	statusRefused    = offrampcoinbasepb.PayoutAccount_REFUSED
+	statusRelink     = offrampcoinbasepb.PayoutAccount_RELINK_REQUIRED
 )
 
 // requireKey requires an idempotency key to be what Coinbase takes: a
@@ -1065,37 +1163,111 @@ func testServer_EnableNotFound(t *testing.T, deps serverDeps) {
 	requireCode(t, codes.Internal, err)
 }
 
-// testServer_EnableSettled checks that an account ENABLED or NEEDS_REPAIR is
-// answered at once, before the agreement is checked, with nothing asked of
-// Plaid or Coinbase and nothing written.
+// testServer_EnableSettled checks that an account ENABLED, NEEDS_REPAIR or
+// RELINK_REQUIRED is answered at once, before the agreement is checked, with
+// nothing asked of Plaid or Coinbase and nothing written.
 func testServer_EnableSettled(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	u := env.newVerifiedUser() // who has not agreed
-	link := env.linkBank(u, newInstitutionID(), sharedAccount("1111"), sharedAccount("2222"), sharedAccount("3333"))
-	enabled := env.enableOn(u, link, link.Accounts[0].ID, link.ItemID)
-	repair := env.setState(env.enableOn(u, link, link.Accounts[1].ID, link.ItemID), coinbase.BankAccountNeedsRepair)
-	refused := env.refuse(u, link, link.Accounts[2].ID)
+	link := env.linkBank(u, newInstitutionID(), sharedAccount("1111"), sharedAccount("2222"), sharedAccount("3333"), sharedAccount("4444"), sharedAccount("5555"))
+	a := link.Accounts
+	enabled := env.enableOn(u, link, a[0].ID, link.ItemID)
+	repair := env.setState(env.enableOn(u, link, a[1].ID, link.ItemID), coinbase.BankAccountNeedsRepair)
+	refused := env.refuse(u, link, a[2].ID)
+	spent := env.relinkOnItem(u, link, a[3].ID, link.ItemID)
+	unusable := env.setState(env.enableOn(u, link, a[4].ID, link.ItemID), coinbase.BankAccountRelinkRequired)
 
 	resp := env.requireEnable(u, enabled.ID, enableOK)
 	requireProtoEqual(t, env.mustGetOptions(u), resp.PayoutOptions)
 	env.requireEnable(u, repair.ID, enableNeedsAction)
+	env.requireEnable(u, spent.ID, enableRelink)
+	env.requireEnable(u, unusable.ID, enableRelink)
 
 	// One refused goes on, to the agreement.
 	env.requireEnable(u, refused.ID, enableAuthorization)
 
-	requireAccount(t, enabled, env.record(u, enabled.ID))
-	requireAccount(t, repair, env.record(u, repair.ID))
-	requireAccount(t, refused, env.record(u, refused.ID))
+	for _, record := range []*coinbase.BankAccount{enabled, repair, refused, spent, unusable} {
+		requireAccount(t, record, env.record(u, record.ID))
+	}
 	require.Zero(t, env.wire.count())
 	require.Empty(t, env.plaidCalls.asked())
 	require.Zero(t, env.requesterIP.count())
 
 	// Settled on a connection the link no longer runs on, they go on too.
-	relinked := env.linkBank(u, link.InstitutionID, sharedAgain(link.Accounts[0]), sharedAgain(link.Accounts[1]))
+	relinked := env.linkBank(u, link.InstitutionID, sharedAgain(a[0]), sharedAgain(a[1]), sharedAgain(a[3]), sharedAgain(a[4]))
 	require.NotEqual(t, link.ItemID, relinked.ItemID)
-	env.requireEnable(u, enabled.ID, enableAuthorization)
-	env.requireEnable(u, repair.ID, enableAuthorization)
+	for _, record := range []*coinbase.BankAccount{enabled, repair, spent, unusable} {
+		env.requireEnable(u, record.ID, enableAuthorization)
+	}
 	require.Zero(t, env.wire.count())
+}
+
+// testServer_EnableRelinkRequired checks where RELINK_REQUIRED stands among
+// the answers: after DENIED, KYC_REQUIRED and NOT_FOUND, and before
+// AUTHORIZATION_REQUIRED, with nothing asked of Plaid or Coinbase and nothing
+// written; and that once the bank is linked again, on a new connection, the
+// account is NOT_ENABLED, and is enabled with a new payment method.
+func testServer_EnableRelinkRequired(t *testing.T, deps serverDeps) {
+	env := newServerEnv(t, deps)
+	u := env.newUser() // neither verified nor agreed
+	institutionID := env.newPlaidInstitution(true)
+	link := env.linkAtPlaid(u, institutionID, checking("1111"), checking("2222"))
+	spent := env.relinkOnItem(u, link, link.Accounts[0].ID, link.ItemID)
+	unusable := env.setState(env.enableOn(u, link, link.Accounts[1].ID, link.ItemID), coinbase.BankAccountRelinkRequired)
+	// The record of an account no link holds.
+	gone := env.relinkOnItem(u, link, bankplaid.NewAccountID(), link.ItemID)
+
+	requireNothingDone := func() {
+		t.Helper()
+		require.Zero(t, env.wire.count())
+		require.Empty(t, env.plaidCalls.asked())
+		for _, record := range []*coinbase.BankAccount{spent, unusable, gone} {
+			requireAccount(t, record, env.record(u, record.ID))
+		}
+	}
+
+	env.requireEnable(u, spent.ID, enableKycRequired)
+	env.accounts.setStaff(u.id, false)
+	env.requireEnable(u, spent.ID, enableDenied)
+	env.accounts.setStaff(u.id, true)
+
+	// Verified, and not agreed.
+	env.startKyc(u)
+	customerID := env.customerID(u)
+	require.True(t, env.customers.Approve(customerID))
+	env.payments.RegisterCustomer(customerID)
+	env.requireEnable(u, gone.ID, enableNotFound)
+	env.requireEnable(u, spent.ID, enableRelink)
+	env.requireEnable(u, unusable.ID, enableRelink)
+	require.Zero(t, env.requesterIP.count())
+	requireNothingDone()
+	env.requireStatuses(u, link, statusRelink, statusRelink)
+
+	// Agreed, all the same.
+	env.requireAuthorized(u, offrampcoinbasepb.AuthorizeAchResponse_OK)
+	env.requireEnable(u, spent.ID, enableRelink)
+	env.requireEnable(u, unusable.ID, enableRelink)
+	requireNothingDone()
+
+	// Linked again, on a new connection: not enabled, and then enabled.
+	relinked := env.linkAtPlaid(u, institutionID, checking("1111"), checking("2222"))
+	require.Equal(t, link.ID, relinked.ID)
+	require.NotEqual(t, link.ItemID, relinked.ItemID)
+	for i, account := range relinked.Accounts {
+		require.Equal(t, link.Accounts[i].ID, account.ID, "the account keeps its id")
+	}
+	env.requireStatuses(u, relinked, statusNotEnabled, statusNotEnabled)
+	for _, account := range relinked.Accounts {
+		env.requireEnable(u, account.ID, enableOK)
+		record := env.requireEnabledOn(u, account.ID, relinked.ItemID)
+		require.NotEqual(t, unusable.PaymentMethodID, record.PaymentMethodID)
+		submitted, ok := env.payments.Submission(record.PaymentMethodID)
+		require.True(t, ok)
+		require.Equal(t, env.tokenOf(relinked, account), submitted.ProcessorToken)
+	}
+	env.requireStatuses(u, relinked, statusEnabled, statusEnabled)
+	require.Len(t, env.wire.requests(http.MethodPost, "payment-methods"), 2)
+	env.requireNothingSensitiveLogged()
 }
 
 // testServer_EnableAuthorizationRequired checks that a user who has not
@@ -1374,7 +1546,7 @@ func testServer_EnableConcurrentSameAccount(t *testing.T, deps serverDeps) {
 	t.Run("settled meanwhile", func(t *testing.T) {
 		env := env.in(t)
 		u := env.newReadyUser()
-		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"), checking("2222"))
+		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"), checking("2222"), checking("3333"))
 		id := link.Accounts[0].ID
 
 		// Another enable settles the account after this one read it, and
@@ -1396,9 +1568,60 @@ func testServer_EnableConcurrentSameAccount(t *testing.T, deps serverDeps) {
 		env.requireNoLease(u, repairID)
 		require.Equal(t, coinbase.BankAccountNeedsRepair, env.record(u, repairID).State)
 
+		relinkID := link.Accounts[2].ID
+		env.failures.beforeNext("TakeEnableLease", func() { env.relinkOnItem(u, link, relinkID, link.ItemID) })
+		env.requireEnable(u, relinkID, enableRelink)
+		env.requireNoLease(u, relinkID)
+		record = env.record(u, relinkID)
+		require.Equal(t, coinbase.BankAccountRelinkRequired, record.State)
+		require.Equal(t, link.ItemID, record.ItemID)
+
 		require.Empty(t, env.wire.requests(http.MethodPost, "payment-methods"))
 		require.Empty(t, env.plaidCalls.asked())
 	})
+}
+
+// testServer_EnableClientGone checks that an enable whose client stops
+// waiting once the lease is taken goes on without it: the client gets its
+// context's status, and what Coinbase makes is recorded, the lease let go of.
+func testServer_EnableClientGone(t *testing.T, deps serverDeps) {
+	env := newServerEnv(t, deps)
+	u := env.newReadyUser()
+	link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"))
+	id := link.Accounts[0].ID
+
+	reached, release := env.wire.hold(http.MethodPost, "payment-methods")
+	defer release()
+	ctx, cancel := context.WithCancel(env.ctx)
+	defer cancel()
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err = env.enableBankWithin(ctx, env.client, u, id)
+	}()
+	awaitHeld(t, reached, done)
+
+	cancel()
+	<-done
+	requireCode(t, codes.Canceled, err)
+	require.NotNil(t, env.record(u, id).EnablingUntil, "the enable goes on")
+
+	release()
+	env.handling.wait()
+	record := env.requireEnabledOn(u, id, link.ItemID)
+	methods := env.paymentMethods(u)
+	require.Len(t, methods, 1)
+	require.Equal(t, methods[0].ID, record.PaymentMethodID)
+	require.Len(t, env.wire.requests(http.MethodPost, "payment-methods"), 1)
+	require.NotEmpty(t, env.userRecord(u).DepositAddress)
+
+	// Settled, the account is answered at once.
+	sent := env.wire.count()
+	env.requireEnable(u, id, enableOK)
+	require.Equal(t, sent, env.wire.count())
+	requireAccount(t, record, env.record(u, id))
+	env.requireNothingSensitiveLogged()
 }
 
 // testServer_EnableRelinked checks that an account enabled on a connection
@@ -1488,7 +1711,8 @@ func testServer_EnableRefusedByPlaid(t *testing.T, deps serverDeps) {
 
 // testServer_EnableRefusedByCoinbase checks that each refusal of the account
 // by Coinbase is recorded with its error type, and that an account refused
-// is enabled when tried again, under another key.
+// is enabled when tried again, under the same key: the same request, judged
+// afresh, since Coinbase keeps no refusal under it.
 func testServer_EnableRefusedByCoinbase(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	u := env.newReadyUser()
@@ -1647,7 +1871,8 @@ func testServer_EnableRetries(t *testing.T, deps serverDeps) {
 
 // testServer_EnableMayHaveCreated checks a payment method whose answer was
 // lost: found under its key when tried again, within the enable or by the
-// next one, and an orphan, with a warning, when the request changed since.
+// next one, and an orphan, with a warning, when the request changed since,
+// which leaves the account to be linked again.
 func testServer_EnableMayHaveCreated(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 	u := env.newReadyUser()
@@ -1687,9 +1912,11 @@ func testServer_EnableMayHaveCreated(t *testing.T, deps serverDeps) {
 
 	// Made, every answer lost, and the user agrees again before the next
 	// enable: a new request, under a new key, which Coinbase refuses the
-	// token, and the account is stuck, with a warning, until its bank is
-	// linked again.
-	third := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("3333")).Accounts[0]
+	// token, and the account is to be linked again, on the token's
+	// connection, with a warning.
+	institutionID := env.newPlaidInstitution(true)
+	thirdLink := env.linkAtPlaid(u, institutionID, checking("3333"))
+	third := thirdLink.Accounts[0]
 	env.wire.lose(http.MethodPost, "payment-methods", http.StatusServiceUnavailable, "service_unavailable")
 	env.wire.fail(http.MethodPost, "payment-methods", http.StatusServiceUnavailable, "service_unavailable")
 	env.wire.fail(http.MethodPost, "payment-methods", http.StatusServiceUnavailable, "service_unavailable")
@@ -1699,15 +1926,40 @@ func testServer_EnableMayHaveCreated(t *testing.T, deps serverDeps) {
 
 	env.clock.Advance(time.Minute)
 	env.requireAuthorized(u, offrampcoinbasepb.AuthorizeAchResponse_OK)
-	_, err = env.enableBank(u, third.ID)
-	requireCode(t, codes.Internal, err)
+	env.requireEnable(u, third.ID, enableRelink)
 	env.requireNoLease(u, third.ID)
-	require.Equal(t, coinbase.BankAccountNotEnabled, env.record(u, third.ID).State)
-	require.Empty(t, env.record(u, third.ID).PaymentMethodID)
+	spent := env.record(u, third.ID)
+	require.Equal(t, coinbase.BankAccountRelinkRequired, spent.State)
+	require.Equal(t, thirdLink.ItemID, spent.ItemID)
+	require.Empty(t, spent.PaymentMethodID)
+	require.Empty(t, spent.RefusedBy)
 	require.Len(t, env.paymentMethods(u), 3)
 	sent = env.wire.requests(http.MethodPost, "payment-methods")
 	require.NotEqual(t, sent[len(sent)-2].key, sent[len(sent)-1].key)
-	require.Equal(t, 1, env.logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("never recorded").Len())
+	require.Equal(t, 1, env.countLogged(zapcore.WarnLevel, "never recorded"))
+	env.requireStatus(u, third.ID, statusRelink)
+
+	// Answered at once from then on, with nothing asked of Plaid or
+	// Coinbase.
+	requests, asked := env.wire.count(), len(env.plaidCalls.asked())
+	env.requireEnable(u, third.ID, enableRelink)
+	require.Equal(t, requests, env.wire.count())
+	require.Len(t, env.plaidCalls.asked(), asked)
+	requireAccount(t, spent, env.record(u, third.ID))
+
+	// Once its bank is linked again, on a new connection, it is not enabled,
+	// and is enabled with a payment method from the new connection's token.
+	relinked := env.linkAtPlaid(u, institutionID, checking("3333"))
+	require.Equal(t, third.ID, relinked.Accounts[0].ID)
+	require.NotEqual(t, thirdLink.ItemID, relinked.ItemID)
+	env.requireStatus(u, third.ID, statusNotEnabled)
+	env.requireEnable(u, third.ID, enableOK)
+	enabled := env.requireEnabledOn(u, third.ID, relinked.ItemID)
+	require.Len(t, env.paymentMethods(u), 4)
+	submitted, ok := env.payments.Submission(enabled.PaymentMethodID)
+	require.True(t, ok)
+	require.Equal(t, env.tokenOf(relinked, relinked.Accounts[0]), submitted.ProcessorToken)
+	env.requireStatus(u, third.ID, statusEnabled)
 	env.requireNothingSensitiveLogged()
 }
 
@@ -1781,10 +2033,10 @@ func testServer_EnableAccountNotReady(t *testing.T, deps serverDeps) {
 
 	notReady := func(u testUser, id bankplaid.AccountID) {
 		t.Helper()
-		informed := env.countLogged(zapcore.InfoLevel, "not ready")
+		informed := env.countLogged(zapcore.InfoLevel, "cannot be had yet")
 		_, err := env.enableBank(u, id)
 		requireCode(t, codes.Unavailable, err)
-		require.Equal(t, informed+1, env.countLogged(zapcore.InfoLevel, "not ready"))
+		require.Equal(t, informed+1, env.countLogged(zapcore.InfoLevel, "cannot be had yet"))
 		env.requireNoLease(u, id)
 		require.Equal(t, coinbase.BankAccountNotEnabled, env.record(u, id).State)
 		user := env.userRecord(u)
@@ -1843,8 +2095,9 @@ func testServer_EnableAccountNotReady(t *testing.T, deps serverDeps) {
 // testServer_EnableDepositAddressFound checks that a deposit address an
 // enable did not record, as when its answer was lost, is found by the next,
 // in a later minute too, and not made again; that of the account's addresses
-// the oldest active is recorded, or the oldest when none is; and that another
-// failure of the address fails the enable.
+// the oldest active is recorded, or else the oldest pending, and an inactive
+// one never, a new one made when there is no other; and that another failure
+// of the address fails the enable.
 func testServer_EnableDepositAddressFound(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 
@@ -1883,10 +2136,13 @@ func testServer_EnableDepositAddressFound(t *testing.T, deps serverDeps) {
 	for _, tc := range []struct {
 		name     string
 		statuses []cdppayments.DepositAddressStatus
-		want     int
+		// want is the index of the address recorded, or -1 for a new one.
+		want int
 	}{
 		{"oldest active", []cdppayments.DepositAddressStatus{pending, active, inactive, active}, 1},
-		{"oldest", []cdppayments.DepositAddressStatus{pending, inactive, pending}, 0},
+		{"oldest pending", []cdppayments.DepositAddressStatus{pending, inactive, pending}, 0},
+		{"inactive passed over", []cdppayments.DepositAddressStatus{inactive, pending}, 1},
+		{"only inactive", []cdppayments.DepositAddressStatus{inactive, inactive}, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := env.in(t)
@@ -1903,8 +2159,24 @@ func testServer_EnableDepositAddressFound(t *testing.T, deps serverDeps) {
 
 			resp := env.requireEnable(u, id, enableOK)
 			env.requireEnabledOn(u, id, link.ItemID)
-			require.Len(t, env.wire.requests(http.MethodPost, "deposit-destinations"), 1)
 			user := env.userRecord(u)
+			if tc.want < 0 {
+				// None may be taken: one is made, and recorded.
+				require.Len(t, env.wire.requests(http.MethodPost, "deposit-destinations"), 2)
+				for _, address := range made {
+					require.NotEqual(t, address.ID, user.DepositAddressID, "an inactive address is never recorded")
+					require.NotEqual(t, address.Address, user.DepositAddress)
+				}
+				addresses := env.depositAddresses(u)
+				require.Len(t, addresses, len(made)+1)
+				require.True(t, slices.ContainsFunc(addresses, func(a cdppayments.DepositAddress) bool {
+					return a.ID == user.DepositAddressID && a.Address == user.DepositAddress
+				}))
+				require.True(t, user.DepositAddressActive)
+				requireShown(t, user.DepositAddress, resp.PayoutOptions)
+				return
+			}
+			require.Len(t, env.wire.requests(http.MethodPost, "deposit-destinations"), 1)
 			require.Equal(t, made[tc.want].Address, user.DepositAddress)
 			require.Equal(t, made[tc.want].ID, user.DepositAddressID)
 			wantActive := tc.statuses[tc.want] == active
@@ -1939,7 +2211,9 @@ func testServer_EnableDepositAddressFound(t *testing.T, deps serverDeps) {
 // accounts that race for the deposit address. Either side of a minute's end
 // two addresses are made, under two keys, and the one recorded first stands
 // for both enables; within a minute, from two IP addresses, the later create
-// is refused the key, and its enable takes the address the earlier made.
+// is refused the key, and its enable takes the address the earlier made, or,
+// with none made, as when Coinbase refused the earlier, fails with
+// Unavailable, as an account not ready does, until a minute later.
 func testServer_EnableDepositAddressRaces(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 
@@ -2006,6 +2280,67 @@ func testServer_EnableDepositAddressRaces(t *testing.T, deps serverDeps) {
 		require.Len(t, addresses, 1)
 		require.Equal(t, addresses[0].ID, recorded.DepositAddressID)
 		require.Len(t, env.wire.requests(http.MethodGet, "deposit-destinations"), 3, "the refused create's enable lists again")
+		env.requireNothingSensitiveLogged()
+	})
+
+	t.Run("one minute, two IP addresses, none made", func(t *testing.T) {
+		env := env.in(t)
+		env.accountsNotReady()
+		u := env.newReadyUser()
+		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"), checking("2222"))
+		first, second := link.Accounts[0], link.Accounts[1]
+		env.toMinuteStart()
+
+		// The first enable's create is refused account_not_ready under the
+		// minute's key, which Coinbase keeps with its request.
+		_, err := env.enableBank(u, first.ID)
+		requireCode(t, codes.Unavailable, err)
+		require.True(t, env.payments.SetAccountReady(env.userRecord(u).CoinbaseAccountID, true))
+
+		// Another, from another IP address within the minute, is refused the
+		// key, and lists no address: it fails as the first did, with nothing
+		// recorded of its bank account and its lease let go of.
+		env.requesterIP.set(netip.MustParseAddr("198.51.100.99"))
+		informed := env.countLogged(zapcore.InfoLevel, "cannot be had yet")
+		warned := env.logs.FilterLevelExact(zapcore.WarnLevel).Len()
+		_, err = env.enableBank(u, second.ID)
+		requireCode(t, codes.Unavailable, err)
+		require.Equal(t, informed+1, env.countLogged(zapcore.InfoLevel, "cannot be had yet"))
+		require.Equal(t, warned, env.logs.FilterLevelExact(zapcore.WarnLevel).Len(), "nothing failed")
+		env.requireNoLease(u, second.ID)
+		record := env.record(u, second.ID)
+		require.Equal(t, coinbase.BankAccountNotEnabled, record.State)
+		require.Empty(t, record.PaymentMethodID)
+		require.Empty(t, record.ItemID)
+		require.Empty(t, record.RefusedBy)
+		require.Nil(t, record.Ach)
+		require.Empty(t, env.userRecord(u).DepositAddress)
+		deposits := env.wire.requests(http.MethodPost, "deposit-destinations")
+		require.Len(t, deposits, 2)
+		require.Equal(t, deposits[0].key, deposits[1].key)
+		require.NotEqual(t, deposits[0].body, deposits[1].body)
+		require.Len(t, env.wire.requests(http.MethodGet, "deposit-destinations"), 3, "the refused create's enable lists again")
+		require.Empty(t, env.depositAddresses(u))
+		require.Empty(t, env.wire.requests(http.MethodPost, "payment-methods"))
+		require.Empty(t, env.plaidCalls.asked())
+
+		// A minute later, under a new key, the address is made, and the
+		// account enabled; the other then takes the address.
+		env.clock.Advance(time.Minute)
+		resp := env.requireEnable(u, second.ID, enableOK)
+		env.requireEnabledOn(u, second.ID, link.ItemID)
+		user := env.userRecord(u)
+		require.True(t, user.DepositAddressActive)
+		requireShown(t, user.DepositAddress, resp.PayoutOptions)
+		deposits = env.wire.requests(http.MethodPost, "deposit-destinations")
+		require.Len(t, deposits, 3)
+		require.NotEqual(t, deposits[1].key, deposits[2].key)
+		addresses := env.depositAddresses(u)
+		require.Len(t, addresses, 1)
+		require.Equal(t, addresses[0].ID, user.DepositAddressID)
+		env.requireEnable(u, first.ID, enableOK)
+		env.requireEnabledOn(u, first.ID, link.ItemID)
+		require.Len(t, env.wire.requests(http.MethodPost, "deposit-destinations"), 3)
 		env.requireNothingSensitiveLogged()
 	})
 }
@@ -2075,8 +2410,8 @@ func testServer_EnableInactivePaymentMethod(t *testing.T, deps serverDeps) {
 	require.True(t, warned)
 }
 
-// testServer_EnableStoreFailures checks what a failure of the store does to
-// an enable.
+// testServer_EnableStoreFailures checks what a failure of the store, or of
+// the KYC store the user's Coinbase customer is read from, does to an enable.
 func testServer_EnableStoreFailures(t *testing.T, deps serverDeps) {
 	env := newServerEnv(t, deps)
 
@@ -2086,7 +2421,7 @@ func testServer_EnableStoreFailures(t *testing.T, deps serverDeps) {
 		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"))
 		id := link.Accounts[0].ID
 
-		for _, method := range []string{"GetUserAndBankAccounts", "GetLinks", "TakeEnableLease"} {
+		for _, method := range []string{"GetUserAndBankAccounts", "GetLinks", "GetCustomer", "TakeEnableLease"} {
 			env.failures.failNext(method)
 			_, err := env.enableBank(u, id)
 			requireCode(t, codes.Internal, err)
@@ -2134,6 +2469,92 @@ func testServer_EnableStoreFailures(t *testing.T, deps serverDeps) {
 		_, err = env.enableBank(u, id)
 		requireCode(t, codes.Aborted, err)
 		require.Len(t, env.paymentMethods(u), 3)
+	})
+
+	t.Run("finish, read again", func(t *testing.T) {
+		env := env.in(t)
+		u := env.newReadyUser()
+		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"), checking("2222"))
+
+		// A try that landed, though its answer was lost, is ErrStale when
+		// tried again, and the account, read again, is told by it once a read
+		// succeeds.
+		env.failures.failNext("FinishEnable lost")
+		env.failures.failNext("GetBankAccount")
+		env.requireEnable(u, link.Accounts[0].ID, enableOK)
+		env.requireEnabledOn(u, link.Accounts[0].ID, link.ItemID)
+
+		// No read succeeds: the RPC fails, although the outcome was recorded,
+		// and the lease let go of, in the write that landed; the next enable
+		// is answered at once.
+		id := link.Accounts[1].ID
+		env.failures.failNext("FinishEnable lost")
+		for range 2 {
+			env.failures.failNext("GetBankAccount")
+		}
+		_, err := env.enableBank(u, id)
+		requireCode(t, codes.Internal, err)
+		record := env.requireEnabledOn(u, id, link.ItemID)
+		sent := env.wire.count()
+		env.requireEnable(u, id, enableOK)
+		require.Equal(t, sent, env.wire.count())
+		requireAccount(t, record, env.record(u, id))
+		require.Len(t, env.paymentMethods(u), 2)
+	})
+
+	t.Run("deposit address", func(t *testing.T) {
+		env := env.in(t)
+		u := env.newReadyUser()
+		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"))
+		id := link.Accounts[0].ID
+
+		// The address made, and not recorded: the RPC fails, with nothing
+		// recorded of the bank account, and its lease let go of.
+		env.failures.failNext("SetDepositAddress")
+		_, err := env.enableBank(u, id)
+		requireCode(t, codes.Internal, err)
+		env.requireNoLease(u, id)
+		require.Equal(t, coinbase.BankAccountNotEnabled, env.record(u, id).State)
+		user := env.userRecord(u)
+		require.NotEmpty(t, user.CoinbaseAccountID)
+		require.Empty(t, user.DepositAddress)
+		made := env.depositAddresses(u)
+		require.Len(t, made, 1)
+		require.Empty(t, env.wire.requests(http.MethodPost, "payment-methods"))
+		require.Empty(t, env.plaidCalls.asked())
+
+		// The next, a minute later, finds it, and makes none.
+		env.clock.Advance(time.Minute)
+		resp := env.requireEnable(u, id, enableOK)
+		env.requireEnabledOn(u, id, link.ItemID)
+		user = env.userRecord(u)
+		require.Equal(t, made[0].ID, user.DepositAddressID)
+		require.Equal(t, made[0].Address, user.DepositAddress)
+		requireShown(t, user.DepositAddress, resp.PayoutOptions)
+		require.Len(t, env.wire.requests(http.MethodPost, "deposit-destinations"), 1)
+	})
+
+	t.Run("nudge", func(t *testing.T) {
+		env := env.in(t)
+		u := env.newReadyUser()
+		link := env.linkAtPlaid(u, env.newPlaidInstitution(false), checking("1111"))
+		id := link.Accounts[0].ID
+
+		// A payment method Coinbase holds inactive, and the account not made
+		// due: best effort, so the answer stands, the account recorded as
+		// Coinbase made it, and the failure logged.
+		const failed = "Failed to make a bank account with an inactive payment method due"
+		warned := env.countLogged(zapcore.WarnLevel, failed)
+		env.wire.edit(http.MethodPost, "payment-methods", func(body map[string]any) { body["active"] = false })
+		env.failures.failNext("NudgeBankAccount")
+		resp := env.requireEnable(u, id, enableOK)
+		requireStatusesOf(t, resp.PayoutOptions, statusEnabled)
+		record := env.requireEnabledOn(u, id, link.ItemID)
+		require.Nil(t, record.DueAt)
+		require.Zero(t, record.Nudges)
+		require.Equal(t, env.paymentMethods(u)[0].ID, record.PaymentMethodID)
+		require.Equal(t, warned+1, env.countLogged(zapcore.WarnLevel, failed))
+		env.requireNothingSensitiveLogged()
 	})
 
 	t.Run("release", func(t *testing.T) {

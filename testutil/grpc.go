@@ -21,7 +21,9 @@ func RunGRPCServer(t *testing.T, log *zap.Logger, opts ...ServerOption) grpc.Cli
 	lis := bufconn.Listen(1024 * 1024)
 
 	cc, err := grpc.NewClient(
-		"localhost:0",
+		// passthrough, since the dialer ignores the address: the default
+		// resolver would look it up in DNS for every server a test starts.
+		"passthrough:///localhost:0",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return lis.DialContext(ctx)

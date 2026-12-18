@@ -67,6 +67,7 @@ func RunServerTests(t *testing.T, accounts account.Store, store coinbase.Store, 
 		testServer_SubmitForbidden,
 		testServer_StartForbidden,
 		testServer_NoSubmittedValueLogged,
+		testStatusReader,
 	} {
 		tf(t, accounts, store)
 		teardown()

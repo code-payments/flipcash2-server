@@ -10,18 +10,20 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.0
 	github.com/aws/aws-sdk-go-v2/feature/cloudfront/sign v1.12.17
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.0
+	github.com/aws/aws-sdk-go-v2/service/kms v1.64.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.0
 	github.com/aws/smithy-go v1.30.1
 	github.com/buckket/go-blurhash v1.1.0
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261214013930-ce73e7eb6cbb
+	github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261218182001-e64a259c3f1f
 	github.com/code-payments/ocp-protobuf-api v1.20.2-0.20261213235417-9c9eb8ca053b
 	github.com/code-payments/ocp-server v1.31.1-0.20261214152842-b6e8f6a35f12
 	github.com/devsisters/go-applereceipt v0.0.0-20240805020915-fa22a0160fc2
 	github.com/forPelevin/gomoji v1.4.1
 	github.com/gen2brain/webp v0.6.4
 	github.com/georgysavva/scany/v2 v2.1.4
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
 	github.com/jackc/pgx/v5 v5.13.0
@@ -37,6 +39,7 @@ require (
 	golang.org/x/image v0.49.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.45.0
+	golang.org/x/time v0.16.0
 	google.golang.org/api v0.318.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
@@ -76,7 +79,6 @@ require (
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
-	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/golang/mock v1.6.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/pprof v0.0.0-20261118010117-084b33a85f63 // indirect
@@ -124,6 +126,5 @@ require (
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
 )

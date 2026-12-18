@@ -22,8 +22,6 @@ package customerstest
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,6 +33,7 @@ import (
 	"time"
 
 	"github.com/code-payments/flipcash2-server/cdp/customers"
+	"github.com/code-payments/flipcash2-server/cdp/internal/cdptest"
 )
 
 const (
@@ -49,24 +48,15 @@ const (
 // including alongside requests in flight.
 type Server struct {
 	httpServer *httptest.Server
-	publicKey  ed25519.PublicKey
-	privateKey ed25519.PrivateKey
 	now        func() time.Time
 
-	mu              sync.Mutex
-	customers       map[string]*customer
-	deleted         map[string]bool
-	nextCustomer    int
-	nextCorrelation int
-	idempotency     map[string]idempotentResponse
-	failures        []failure
-	requests        int
-}
-
-type idempotentResponse struct {
-	bodyHash [32]byte
-	status   int
-	body     []byte
+	mu           sync.Mutex
+	api          *cdptest.API
+	customers    map[string]*customer
+	deleted      map[string]bool
+	nextCustomer int
+	failures     []failure
+	requests     int
 }
 
 // failureKind is what a queued injection does to the request it applies to.
@@ -74,7 +64,7 @@ type failureKind int
 
 const (
 	// failStatus answers statusCode as a proxy or an overloaded Coinbase
-	// would (writeInjectedFailure), before or after the request is applied.
+	// would (cdptest.API.Failure), before or after the request is applied.
 	failStatus failureKind = iota
 	// failBlock blocks the update's customer and refuses the update 403
 	// forbidden.
@@ -109,17 +99,11 @@ func WithClock(now func() time.Time) Option {
 
 // NewServer starts a fake. Close it when done.
 func NewServer(opts ...Option) *Server {
-	// A fixed seed keeps the fake deterministic; the key secures nothing.
-	seed := sha256.Sum256([]byte("customerstest fake cdp api key"))
-	privateKey := ed25519.NewKeyFromSeed(seed[:])
-
 	s := &Server{
-		publicKey:   privateKey.Public().(ed25519.PublicKey),
-		privateKey:  privateKey,
-		now:         time.Now,
-		customers:   make(map[string]*customer),
-		deleted:     make(map[string]bool),
-		idempotency: make(map[string]idempotentResponse),
+		now:       time.Now,
+		api:       cdptest.NewAPI(KeyID, "customerstest fake cdp api key"),
+		customers: make(map[string]*customer),
+		deleted:   make(map[string]bool),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -146,7 +130,7 @@ func (s *Server) KeyID() string {
 
 // PrivateKey is the API key the fake accepts.
 func (s *Server) PrivateKey() ed25519.PrivateKey {
-	return s.privateKey
+	return s.api.PrivateKey()
 }
 
 // HTTPClient is an http.Client for the fake.
@@ -156,7 +140,7 @@ func (s *Server) HTTPClient() *http.Client {
 
 // Client returns a customers.Client for the fake.
 func (s *Server) Client() *customers.Client {
-	c, err := customers.NewClient(s.HTTPClient(), s.BaseURL(), KeyID, s.privateKey)
+	c, err := customers.NewClient(s.HTTPClient(), s.BaseURL(), KeyID, s.PrivateKey())
 	if err != nil {
 		panic(err)
 	}
@@ -169,7 +153,7 @@ func (s *Server) Client() *customers.Client {
 // injection at the head. FailNext and FailNextAfterApply apply to every
 // request; the others to an update (a PUT of a customer) alone, so a read
 // passes them by. No injection is recorded under an idempotency key (see
-// idempotent).
+// cdptest.API.Idempotent).
 
 // FailNext makes the next n requests fail with statusCode before they are
 // applied, as a proxy or an overloaded Coinbase would, with a Coinbase error
@@ -278,6 +262,60 @@ func (s *Server) CompleteReview(customerID string) bool {
 	return true
 }
 
+// Approve has Coinbase clear everything it asks of a customer, so every
+// capability requested for them is active, without any of it being submitted.
+// It is for tests that need a verified user and not how they became one. It
+// reports whether the customer exists and is not blocked.
+func (s *Server) Approve(customerID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.customers[customerID]
+	if !ok || c.blocked {
+		return false
+	}
+	for _, key := range identityKeys {
+		c.identity[key] = keyCleared
+	}
+	for _, key := range diligenceKeys {
+		c.diligence[key] = true
+	}
+	now := s.now()
+	c.w9 = &customers.UsW9Attestation{AcceptedAt: now}
+	for _, version := range c.requiredTosVersions() {
+		c.tosAccepted[version] = customers.TosAcceptance{VersionID: version, Language: TosLanguages[0], AcceptedAt: now}
+	}
+	c.updatedAt = now
+	return true
+}
+
+// AskAgain has Coinbase ask a customer for something more, so a verified one is
+// not any longer. It reports whether the customer exists.
+func (s *Server) AskAgain(customerID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.customers[customerID]
+	if !ok {
+		return false
+	}
+	c.diligence[diligenceKeys[0]] = false
+	c.updatedAt = s.now()
+	return true
+}
+
+// Block has Coinbase block a customer for good, as a block magic value does,
+// and reports whether the customer exists.
+func (s *Server) Block(customerID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.customers[customerID]
+	if !ok {
+		return false
+	}
+	c.blocked = true
+	c.updatedAt = s.now()
+	return true
+}
+
 // Snapshot is what the fake holds for a customer, including what Coinbase
 // never returns on a read, for tests to assert what was submitted.
 type Snapshot struct {
@@ -322,45 +360,30 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		fail = &f
 	}
 	if fail != nil && fail.kind == failStatus && !fail.afterApply {
-		s.writeInjectedFailure(w, fail.statusCode)
+		s.api.Failure(fail.statusCode).Write(w)
 		return
 	}
 
-	if !s.authorized(r) {
-		s.writeError(w, http.StatusUnauthorized, "unauthorized", "Unauthorized.")
+	if !s.api.Authorized(r) {
+		s.errorResponse(http.StatusUnauthorized, "unauthorized", "Unauthorized.").Write(w)
 		return
 	}
 
 	if fail != nil && fail.kind != failStatus {
-		s.refuseUpdate(r, body, fail.kind).write(w)
+		s.refuseUpdate(r, body, fail.kind).Write(w)
 		return
 	}
 
 	resp := s.route(r, body)
 
 	if fail != nil {
-		s.writeInjectedFailure(w, fail.statusCode)
+		s.api.Failure(fail.statusCode).Write(w)
 		return
 	}
-	resp.write(w)
+	resp.Write(w)
 }
 
-// response is a response held until it is written, so that one can be
-// recorded for idempotent replay or dropped for an injected failure.
-type response struct {
-	status int
-	body   []byte
-}
-
-func (r response) write(w http.ResponseWriter) {
-	if r.body != nil {
-		w.Header().Set("Content-Type", "application/json")
-	}
-	w.WriteHeader(r.status)
-	if r.body != nil {
-		_, _ = w.Write(r.body)
-	}
-}
+type response = cdptest.Response
 
 func (s *Server) route(r *http.Request, body []byte) response {
 	path := r.URL.Path
@@ -369,7 +392,7 @@ func (s *Server) route(r *http.Request, body []byte) response {
 		if r.Method != http.MethodPost {
 			return s.errorResponse(http.StatusMethodNotAllowed, "invalid_request", "Method not allowed.")
 		}
-		return s.idempotent(r, body, func() response { return s.create(body) })
+		return s.api.Idempotent(r, body, func() response { return s.create(body) })
 	case strings.HasPrefix(path, customersPath+"/"):
 		id := strings.TrimPrefix(path, customersPath+"/")
 		if !customerIDPattern.MatchString(id) {
@@ -379,13 +402,13 @@ func (s *Server) route(r *http.Request, body []byte) response {
 		case http.MethodGet:
 			return s.get(id)
 		case http.MethodPut:
-			return s.idempotent(r, body, func() response { return s.update(id, body) })
+			return s.api.Idempotent(r, body, func() response { return s.update(id, body) })
 		case http.MethodDelete:
-			return s.idempotent(r, body, func() response { return s.delete(id) })
+			return s.api.Idempotent(r, body, func() response { return s.delete(id) })
 		}
 		return s.errorResponse(http.StatusMethodNotAllowed, "invalid_request", "Method not allowed.")
 	}
-	return response{status: http.StatusNotFound, body: []byte("404 page not found\n")}
+	return response{Status: http.StatusNotFound, Body: []byte("404 page not found\n")}
 }
 
 // refuseUpdate answers an update that a queued block or refusal applies to,
@@ -409,44 +432,6 @@ func (s *Server) refuseUpdate(r *http.Request, body []byte, kind failureKind) re
 		compact.Write(body)
 	}
 	return s.errorResponse(http.StatusBadRequest, "invalid_request", "Invalid customer data provided: "+compact.String())
-}
-
-// idempotent replays the response recorded for a request sent again under
-// the same X-Idempotency-Key with the same body, and refuses the key reused
-// with a different body (422 idempotency_error), as Coinbase documents ("the
-// exact same response as the first request") and as the Sandbox does. Every
-// response the handler produces is recorded, refusals included, so a request
-// refused for its content and then corrected must be sent under a new key.
-// Keys are scoped to the method and path.
-//
-// Injected failures are not recorded: one before the request is applied
-// never reaches the handler and leaves the key unused, and one after it
-// stands in front of the response the handler produced, which is recorded
-// and which a retry gets. A queued block or refusal (BlockOnNextUpdate,
-// RefuseNextUpdate) never reaches the handler either.
-func (s *Server) idempotent(r *http.Request, body []byte, handle func() response) response {
-	key := r.Header.Get("X-Idempotency-Key")
-	if key == "" {
-		return handle()
-	}
-	var compact bytes.Buffer
-	if len(body) > 0 && json.Compact(&compact, body) != nil {
-		compact.Reset()
-		compact.Write(body)
-	}
-	hash := sha256.Sum256(compact.Bytes())
-
-	scope := r.Method + " " + r.URL.Path + " " + key
-	if prior, ok := s.idempotency[scope]; ok {
-		if prior.bodyHash != hash {
-			return s.errorResponse(http.StatusUnprocessableEntity, "idempotency_error",
-				fmt.Sprintf("Idempotency key '%s' was already used with a different request payload. Please try again with a new idempotency key.", key))
-		}
-		return response{status: prior.status, body: prior.body}
-	}
-	resp := handle()
-	s.idempotency[scope] = idempotentResponse{bodyHash: hash, status: resp.status, body: resp.body}
-	return resp
 }
 
 func (s *Server) create(body []byte) response {
@@ -501,10 +486,10 @@ func (s *Server) delete(id string) response {
 	if _, ok := s.customers[id]; ok {
 		delete(s.customers, id)
 		s.deleted[id] = true
-		return response{status: http.StatusNoContent}
+		return response{Status: http.StatusNoContent}
 	}
 	if s.deleted[id] {
-		return response{status: http.StatusNoContent}
+		return response{Status: http.StatusNoContent}
 	}
 	return s.notFound()
 }
@@ -518,74 +503,9 @@ func (s *Server) customerResponse(status int, c *customer) response {
 	if err != nil {
 		panic(err)
 	}
-	return response{status: status, body: body}
+	return response{Status: status, Body: body}
 }
 
 func (s *Server) errorResponse(status int, errorType, message string) response {
-	s.nextCorrelation++
-	body, _ := json.Marshal(map[string]string{
-		"errorType":     errorType,
-		"errorMessage":  message,
-		"correlationId": fmt.Sprintf("fake%012x-IAD", s.nextCorrelation),
-		"errorLink":     "https://docs.cdp.coinbase.com/api-reference/v2/errors#" + strings.ReplaceAll(errorType, "_", "-"),
-	})
-	return response{status: status, body: body}
-}
-
-func (s *Server) writeError(w http.ResponseWriter, status int, errorType, message string) {
-	s.errorResponse(status, errorType, message).write(w)
-}
-
-func (s *Server) writeInjectedFailure(w http.ResponseWriter, statusCode int) {
-	switch statusCode {
-	case http.StatusInternalServerError:
-		s.writeError(w, statusCode, "internal_server_error", "An internal server error occurred. Please try again later.")
-	case http.StatusBadGateway:
-		s.writeError(w, statusCode, "bad_gateway", "Bad gateway.")
-	case http.StatusServiceUnavailable:
-		s.writeError(w, statusCode, "service_unavailable", "Service unavailable. Please try again later.")
-	case http.StatusTooManyRequests:
-		s.writeError(w, statusCode, "rate_limit_exceeded", "Rate limit exceeded.")
-	default:
-		w.WriteHeader(statusCode)
-	}
-}
-
-// authorized verifies the request's bearer JWT the way CDP does: EdDSA
-// signed by the fake's key, kid and sub naming it, issued by "cdp", inside
-// its validity window (at most two minutes), and bound to this request by
-// its uri claim, "METHOD host/path" with no query string.
-func (s *Server) authorized(r *http.Request) bool {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return false
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || !ed25519.Verify(s.publicKey, []byte(parts[0]+"."+parts[1]), signature) {
-		return false
-	}
-	var header struct {
-		Typ, Alg, Kid, Nonce string
-	}
-	var claims struct {
-		Iss, Sub, URI string
-		Nbf, Exp      int64
-	}
-	if !decodeSegment(parts[0], &header) || !decodeSegment(parts[1], &claims) {
-		return false
-	}
-	now := time.Now().Unix()
-	return header.Typ == "JWT" && header.Alg == "EdDSA" && header.Kid == KeyID && header.Nonce != "" &&
-		claims.Iss == "cdp" && claims.Sub == KeyID &&
-		claims.Nbf <= now+5 && now < claims.Exp && claims.Exp-claims.Nbf <= 120 &&
-		claims.URI == r.Method+" "+r.Host+r.URL.Path
-}
-
-func decodeSegment(segment string, out any) bool {
-	data, err := base64.RawURLEncoding.DecodeString(segment)
-	return err == nil && json.Unmarshal(data, out) == nil
+	return s.api.Error(status, errorType, message)
 }

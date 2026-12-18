@@ -26,7 +26,7 @@ make test-integration
 
 After either operation, even on failure or interruption, restore only tooling edits. Use `git restore --source=HEAD -- :/go.mod :/go.sum` only after verifying it preserves all other work.
 
-External tests (`claude`, `androidIntegration`, `cdpsandbox`) require explicit authorization and the same safeguards. Send only synthetic data and documented magic values to Coinbase Sandbox. Delete every sandbox customer you create, even on failure.
+External tests (`claude`, `androidIntegration`, `cdpsandbox`, `plaidsandbox`) require explicit authorization and the same safeguards. Send only synthetic data and documented magic values to Coinbase Sandbox. Delete every sandbox customer you create, even on failure.
 
 ## Stores and transactions
 

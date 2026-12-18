@@ -53,6 +53,8 @@ github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.17 h1:XZfRtvaY
 github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.17/go.mod h1:zzPqABjahohBaTPWgnHMKEZkvSHJlNgoAbLPtOrxZhM=
 github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.17 h1:Zs0Gv0644yw0LGO/1rWB5MyV+GzFnrYH/efYtdJVgyc=
 github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.17/go.mod h1:3ri6+tYetbuEX+LFqxDQNUmRHaCMUrQ8QLkUelNhg3w=
+github.com/aws/aws-sdk-go-v2/service/kms v1.64.0 h1:XFG0DMPIA/jDZ9YGVft+Q8uITzeMb9aOWoYodPkcFU0=
+github.com/aws/aws-sdk-go-v2/service/kms v1.64.0/go.mod h1:RBbhWYIrJtPNFXrmseIWCr2fCMAKb0/xH/tmkcThHGM=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0 h1:o3qPU0MI3/JaytTmZfQlsWwNpywIOrsOea81QEydfRk=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0/go.mod h1:lHs8VyM62EivAPFD6GATgrfFGwx/NkNmn2ZTSdS4rrs=
 github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.0 h1:+07FK/3lYnUigCavEjv5xNTu2NtCkih8UvocSDFzrPc=
@@ -77,8 +79,8 @@ github.com/cockroachdb/cockroach-go/v2 v2.2.0 h1:/5znzg5n373N/3ESjHF5SMLxiW4RKB0
 github.com/cockroachdb/cockroach-go/v2 v2.2.0/go.mod h1:u3MiKYGupPPjkn3ozknpMUpxPaNLTFWAya419/zv6eI=
 github.com/code-payments/code-vm-indexer v1.5.6 h1:3eEwe3l4hJcoJQ6qJGpjvqz+6C/JKZzBfZ1OtUAaRoU=
 github.com/code-payments/code-vm-indexer v1.5.6/go.mod h1:Dh72Ba2eNkrbiCm0MSxJFiB29Rck86LtmWL6kzEuKLk=
-github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261214013930-ce73e7eb6cbb h1:y4TgdFcxvTbxvPyCjz3YWFPuXSRD1GbGH7/hhde79vc=
-github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261214013930-ce73e7eb6cbb/go.mod h1:s/1pOsb4FTRD+LcvRKGjfmm6ygRS/m1ep34EIW0fuDs=
+github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261218182001-e64a259c3f1f h1:VjeELtMh51Pn4GpL/gv0qetFElu4+wTsOVZwgr7zN6w=
+github.com/code-payments/flipcash2-protobuf-api v1.35.1-0.20261218182001-e64a259c3f1f/go.mod h1:s/1pOsb4FTRD+LcvRKGjfmm6ygRS/m1ep34EIW0fuDs=
 github.com/code-payments/ocp-protobuf-api v1.20.2-0.20261213235417-9c9eb8ca053b h1:0TSiX8eygD5t6wECuxu5G/kzs0HQTehacW6o7Qa/oAk=
 github.com/code-payments/ocp-protobuf-api v1.20.2-0.20261213235417-9c9eb8ca053b/go.mod h1:tw6BooY5a8l6CtSZnKOruyKII0W04n89pcM4BizrgG8=
 github.com/code-payments/ocp-server v1.31.1-0.20261214152842-b6e8f6a35f12 h1:UnQ4QJxZkwsd/JCGT75Eh9nOdy01qiEBVsRBaZ9XOAg=

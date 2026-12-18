@@ -328,7 +328,7 @@ func testServer_Create_TeamDebtor(t *testing.T, s paymentrequest.Store) {
 // testServer_Create_Order pins the order refusals are judged in, where a
 // request fails more than one check.
 func testServer_Create_Order(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	outsider := e.addUser()
 	keyed := e.putPrivateGroup(true, member)
@@ -432,19 +432,39 @@ func testServer_Create_EndsAt(t *testing.T, s paymentrequest.Store) {
 	}
 }
 
-// testServer_Create_PublicGroup pins public groups: refused for now, whoever
-// asks, and under the option that lifts that, plaintext alone.
+// testServer_Create_PublicGroup pins splits in public groups: refused for
+// now, whoever asks and whatever their text, though a collection is taken
+// there (see testServer_Create_Collection_PublicGroup); and under the option
+// that lifts that, plaintext alone.
 func testServer_Create_PublicGroup(t *testing.T, s paymentrequest.Store) {
 	{
 		e := newServerEnv(t, s)
 		member := e.addUser()
 		chatID := e.putPublicGroup(nil, member)
-		resp := e.create(e.creator, chatID, plaintextSplit(e.clock.Now().Add(time.Hour), "Dinner", "", share(member, 1)), newKey())
-		require.Equal(t, paymentrequestpb.CreatePaymentRequestResponse_CHAT_NOT_SUPPORTED, resp.Result)
+		endsAt := e.clock.Now().Add(time.Hour)
+		e.moderator.flag("Bad", "impersonation")
+		for _, tc := range []struct {
+			name  string
+			user  user
+			split *paymentrequestpb.Split
+		}{
+			{"plaintext", e.creator, plaintextSplit(endsAt, "Dinner", "", share(member, 1))},
+			{"no text", e.creator, noTextSplit(endsAt, share(member, 1))},
+			{"encrypted", e.creator, e.encryptedSplit(endsAt, share(member, 1))},
+			{"by a member", member, plaintextSplit(endsAt, "Dinner", "", share(e.creator, 1))},
+			{"text that would be flagged", e.creator, plaintextSplit(endsAt, "Bad", "", share(member, 1))},
+		} {
+			key := newKey()
+			resp := e.create(tc.user, chatID, tc.split, key)
+			require.Equal(t, paymentrequestpb.CreatePaymentRequestResponse_CHAT_NOT_SUPPORTED, resp.Result, tc.name)
+			require.Nil(t, resp.PaymentRequest, tc.name)
+			_, err := s.Get(e.ctx, paymentrequest.MustDeriveID(tc.user.id, key))
+			require.ErrorIs(t, err, paymentrequest.ErrNotFound, tc.name)
+		}
 		require.Zero(t, e.moderator.classifiedCount())
 	}
 
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	chatID := e.putPublicGroup(nil, member)
 
@@ -469,7 +489,7 @@ func testServer_Create_PublicGroup(t *testing.T, s paymentrequest.Store) {
 }
 
 func testServer_Create_Moderation(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	chatID := e.putPublicGroup(nil, member)
 
@@ -528,10 +548,10 @@ func testServer_Create_Moderation(t *testing.T, s paymentrequest.Store) {
 }
 
 // testServer_Create_NoText pins a split with no text: taken in a keyed private
-// group and, under the option that lifts their refusal, a public group, never
-// moderated, and read back with its text unset.
+// group and, under the option that lifts the refusal of splits there, a public
+// group, never moderated, and read back with its text unset.
 func testServer_Create_NoText(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	private := e.putPrivateGroup(true, member)
 	public := e.putPublicGroup(nil, member)
@@ -555,7 +575,7 @@ func testServer_Create_NoText(t *testing.T, s paymentrequest.Store) {
 // description: refused as invalid, in any chat, rather than taken as no text;
 // and either alone is moderated as itself.
 func testServer_Create_EmptyText(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	public := e.putPublicGroup(nil, member)
 	private := e.putPrivateGroup(true, member)
@@ -867,7 +887,7 @@ func testServer_GetPayers_Order(t *testing.T, s paymentrequest.Store) {
 // which in a public group includes a non-member who satisfies its listener
 // rules, and nobody but its members in a private group.
 func testServer_Get(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	debtor := e.addUser()
 	outsider := e.addUser()
@@ -956,7 +976,7 @@ func testServer_Get_PaymentIntentID(t *testing.T, s paymentrequest.Store) {
 }
 
 func testServer_List_Gates(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s, paymentrequest.WithPublicGroupSplits())
 	member := e.addUser()
 	outsider := e.addUser()
 	private := e.putPrivateGroup(true, member)
@@ -1390,7 +1410,6 @@ func testServer_Create_Collection_Refused(t *testing.T, s paymentrequest.Store) 
 	nonMember := e.addUser()
 	keyed := e.putPrivateGroup(true, member)
 	keyless := e.putPrivateGroup(false, member)
-	public := e.putPublicGroup(nil, member)
 	dmID := &commonpb.ChatId{Value: bytes.Repeat([]byte{1}, chat.DmChatIDSize)}
 
 	now := e.clock.Now()
@@ -1417,7 +1436,6 @@ func testServer_Create_Collection_Refused(t *testing.T, s paymentrequest.Store) 
 		{"non-member", nonMember, keyed, encryptedCollection(endsAt, 1), paymentrequestpb.CreatePaymentRequestResponse_DENIED},
 		{"missing chat", e.creator, chat.MustGenerateGroupChatID(), encryptedCollection(endsAt, 1), paymentrequestpb.CreatePaymentRequestResponse_DENIED},
 		{"keyless private group", e.creator, keyless, encryptedCollection(endsAt, 1), paymentrequestpb.CreatePaymentRequestResponse_DENIED},
-		{"public group", e.creator, public, plaintextIn(fixedCollection(endsAt, 1)), paymentrequestpb.CreatePaymentRequestResponse_CHAT_NOT_SUPPORTED},
 		{"plaintext in private group", e.creator, keyed, plaintextIn(fixedCollection(endsAt, 1)), paymentrequestpb.CreatePaymentRequestResponse_ENCRYPTION_REQUIRED},
 		{"ends now", e.creator, keyed, encryptedCollection(now, 1), paymentrequestpb.CreatePaymentRequestResponse_INVALID_ENDS_AT},
 		{"ended", e.creator, keyed, encryptedCollection(now.Add(-time.Second), 1), paymentrequestpb.CreatePaymentRequestResponse_INVALID_ENDS_AT},
@@ -1476,10 +1494,11 @@ func testServer_Create_Collection_Refused(t *testing.T, s paymentrequest.Store) 
 }
 
 // testServer_Create_Collection_PublicGroup pins a collection in a public
-// group, under the option that lifts their refusal: plaintext text alone,
-// moderated, and none at all taken unmoderated.
+// group, taken there as a split is not: plaintext text alone, moderated, and
+// none at all taken unmoderated; created by any member who can speak; and
+// refused by the same checks as anywhere else.
 func testServer_Create_Collection_PublicGroup(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s)
 	member := e.addUser()
 	chatID := e.putPublicGroup(nil, member)
 
@@ -1506,6 +1525,37 @@ func testServer_Create_Collection_PublicGroup(t *testing.T, s paymentrequest.Sto
 	require.Equal(t, moderationpb.FlaggedCategory_IMPERSONATION, resp.FlaggedCategory)
 	_, err := s.Get(e.ctx, paymentrequest.MustDeriveID(e.creator.id, key))
 	require.ErrorIs(t, err, paymentrequest.ErrNotFound)
+
+	// ends_at and the currency are judged as anywhere else, before moderation.
+	now := e.clock.Now()
+	unsupported := plaintextCollection(time.Time{}, "Bad", "", 1)
+	unsupported.Currency = "xyz"
+	for _, tc := range []struct {
+		name       string
+		collection *paymentrequestpb.Collection
+		want       paymentrequestpb.CreatePaymentRequestResponse_Result
+	}{
+		{"ends now", plaintextCollection(now, "Bad", "", 1), paymentrequestpb.CreatePaymentRequestResponse_INVALID_ENDS_AT},
+		{"past the maximum", plaintextCollection(now.Add(paymentrequest.MaxDuration+time.Nanosecond), "Bad", "", 1), paymentrequestpb.CreatePaymentRequestResponse_INVALID_ENDS_AT},
+		{"unsupported currency", unsupported, paymentrequestpb.CreatePaymentRequestResponse_INVALID_CURRENCY},
+	} {
+		key := newKey()
+		require.Equal(t, tc.want, e.createCollection(e.creator, chatID, tc.collection, key).Result, tc.name)
+		_, err := s.Get(e.ctx, paymentrequest.MustDeriveID(e.creator.id, key))
+		require.ErrorIs(t, err, paymentrequest.ErrNotFound, tc.name)
+	}
+	require.Len(t, e.moderator.classifiedTexts(), 2)
+
+	// Any member who can speak creates one, not just the group's creator; a
+	// non-member does not, and nor does anyone but its creator in a
+	// creator-only group, where nobody else may speak.
+	outsider := e.addUser()
+	require.Equal(t, paymentrequestpb.CreatePaymentRequestResponse_OK, e.createCollection(member, chatID, plaintextCollection(time.Time{}, "Gift", "", 5), newKey()).Result)
+	require.Equal(t, paymentrequestpb.CreatePaymentRequestResponse_DENIED, e.createCollection(outsider, chatID, plaintextCollection(time.Time{}, "Gift", "", 5), newKey()).Result)
+	creatorOnly := e.putPublicGroup(func(c *chat.Chat) { c.IsCreatorOnlySpeaker = true }, member)
+	require.Equal(t, paymentrequestpb.CreatePaymentRequestResponse_DENIED, e.createCollection(member, creatorOnly, plaintextCollection(time.Time{}, "Gift", "", 5), newKey()).Result)
+	require.Equal(t, paymentrequestpb.CreatePaymentRequestResponse_OK, e.createCollection(e.creator, creatorOnly, plaintextCollection(time.Time{}, "Gift", "", 5), newKey()).Result)
+	require.Equal(t, []string{"Gift\nFor Sam", "Bad", "Gift", "Gift"}, e.moderator.classifiedTexts())
 }
 
 // testServer_Create_Collection_Idempotent pins a retry of a collection's
@@ -1676,10 +1726,9 @@ func testServer_Collection_GetPaymentIntentId(t *testing.T, s paymentrequest.Sto
 // testServer_Collection_GetPaymentIntentId_PublicGroup pins the membership a
 // collection asks of a payer beyond reading the chat: a non-member who
 // satisfies a public group's listener rules sees the request but is DENIED an
-// intent ID until they join. Public groups are refused on creation for now,
-// so this runs under the option that lifts that.
+// intent ID until they join.
 func testServer_Collection_GetPaymentIntentId_PublicGroup(t *testing.T, s paymentrequest.Store) {
-	e := newServerEnv(t, s, paymentrequest.WithPublicGroupRequests())
+	e := newServerEnv(t, s)
 	member := e.addUser()
 	listener := e.addUser()
 	chatID := e.putPublicGroup(nil, member)

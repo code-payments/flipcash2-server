@@ -130,6 +130,7 @@ func RunServerTests(t *testing.T, badges badge.Store, blocklists blocklist.Store
 		testServer_NonMember_Denied,
 		testServer_NonMember_Group_Reads,
 		testServer_ViewMode,
+		testServer_RedactedTextLimits,
 		testServer_StaffOnlyGroup_Rules,
 		testServer_CreatorOnlyGroup_Rules,
 		testServer_OpenVersusPrivate_NonMember,
@@ -4281,6 +4282,118 @@ func testServer_ViewMode(t *testing.T, badges badge.Store, blocklists blocklist.
 	require.NoError(t, e.keysA.Auth(req, &req.Auth))
 	_, err = e.client.GetMessage(e.ctx, req)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+// testServer_RedactedTextLimits pins that a redacted read of a batch
+// validates whenever the full read of it does (see redact.Content): text
+// that displays nothing, in a message, a reply body, a caption or a preview
+// title, still gets a placeholder, and a text whose line breaks cross its
+// field's last length bucket still fits, so one such message never fails the
+// whole response. The batch puts them after a run of ordinary messages, as a
+// real page would, and the same batch read in full carries every text
+// unchanged.
+func testServer_RedactedTextLimits(t *testing.T, badges badge.Store, blocklists blocklist.Store, chats chat.Store, messages messaging.Store, profiles profile.Store) {
+	e := newServerEnv(t, badges, blocklists, chats, messages, profiles)
+	e.useOpenGroup(chats)
+	const link = "https://news.example/story"
+	twoLines := strings.Repeat("a", 1750) + "\n" + strings.Repeat("b", 1750)
+
+	var sent [][]*messagingpb.Content
+	for i := range 17 {
+		sent = append(sent, textContent(fmt.Sprintf("ordinary message %d", i)))
+	}
+	sent = append(sent,
+		textContent(" "),
+		textContent("\u200b\u200d"),
+		textContent(twoLines),
+		textContent(strings.Repeat("c", 2000)+"\n\n\n\n"+strings.Repeat("d", 1500)),
+		replyContent(1, " "),
+		replyContent(1, twoLines),
+	)
+	for _, caption := range []string{"\u200b", twoLines} {
+		media := mediaContent(e.putReadyBlob(e.userA))
+		media[0].GetMedia().Caption = &messagingpb.TextContent{Text: caption}
+		sent = append(sent, media)
+	}
+	for _, p := range []*messagingpb.LinkPreview{
+		{Url: link, Title: "\u0301"},
+		{Url: link, Title: strings.Repeat("e", 256), Description: strings.Repeat("f", 300) + "\n\n" + strings.Repeat("g", 200)},
+		{Url: link, Title: "A title", Description: "\u0301"},
+	} {
+		sent = append(sent, []*messagingpb.Content{{Type: &messagingpb.Content_Text{Text: &messagingpb.TextContent{
+			Text:         "read " + link,
+			LinkPreviews: []*messagingpb.LinkPreview{p},
+		}}}})
+	}
+	for i, content := range sent {
+		resp, err := e.sendContent(e.keysA, content, generateClientID())
+		require.NoError(t, err)
+		require.Equal(t, messagingpb.SendMessageResponse_OK, resp.Result, "send %d", i)
+	}
+
+	opts := &commonpb.QueryOptions{PageSize: 100, Order: commonpb.QueryOptions_ASC}
+	full, err := e.getMessagesByOptionsInChatWithMode(e.keysB, e.chatID, opts, messagingpb.ViewMode_FULL)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetMessagesResponse_OK, full.Result)
+	require.NoError(t, full.ValidateAll())
+	require.Len(t, full.Messages.GetMessages(), len(sent))
+	redacted, err := e.getMessagesByOptionsInChatWithMode(e.keysB, e.chatID, opts, messagingpb.ViewMode_REDACTED)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetMessagesResponse_OK, redacted.Result)
+	require.NoError(t, redacted.ValidateAll())
+	require.Len(t, redacted.Messages.GetMessages(), len(sent))
+
+	// texts lists a message's text fields in order: each text, a reply's
+	// body, a caption, and each preview's title and description.
+	texts := func(content []*messagingpb.Content) []string {
+		var out []string
+		var walk func([]*messagingpb.Content)
+		walk = func(content []*messagingpb.Content) {
+			for _, c := range content {
+				switch {
+				case c.GetText() != nil:
+					out = append(out, c.GetText().GetText())
+					for _, p := range c.GetText().GetLinkPreviews() {
+						out = append(out, p.GetTitle(), p.GetDescription())
+					}
+				case c.GetReply() != nil:
+					walk(c.GetReply().GetContent())
+				case c.GetMedia() != nil:
+					out = append(out, c.GetMedia().GetCaption().GetText())
+				}
+			}
+		}
+		walk(content)
+		return out
+	}
+	for i, content := range sent {
+		f, r := full.Messages.Messages[i], redacted.Messages.Messages[i]
+		require.False(t, f.Redacted)
+		require.True(t, r.Redacted)
+		require.Equal(t, f.MessageId.Value, r.MessageId.Value)
+		require.Equal(t, texts(content), texts(f.Content), "the full read carries every text unchanged")
+		want, got := texts(content), texts(r.Content)
+		require.Len(t, got, len(want))
+		for j := range want {
+			if want[j] != "" {
+				require.NotEqual(t, want[j], got[j], "message %d text %d", i, j)
+			}
+		}
+	}
+
+	// The same batch by ID validates too, and reads the same placeholders.
+	ids := make([]uint64, len(sent))
+	for i, m := range full.Messages.Messages {
+		ids[i] = m.MessageId.Value
+	}
+	byID, err := e.getMessagesByIDsInChatWithMode(e.keysB, e.chatID, messagingpb.ViewMode_REDACTED, ids...)
+	require.NoError(t, err)
+	require.Equal(t, messagingpb.GetMessagesResponse_OK, byID.Result)
+	require.NoError(t, byID.ValidateAll())
+	require.Len(t, byID.Messages.GetMessages(), len(sent))
+	for i, m := range byID.Messages.Messages {
+		require.True(t, proto.Equal(redacted.Messages.Messages[i], m), "message %d", i)
+	}
 }
 
 // testServer_StaffOnlyGroup_Rules pins that a staff-only group's listener rule

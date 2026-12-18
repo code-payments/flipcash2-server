@@ -32,6 +32,8 @@ const (
 	useCaseVettingCode = 60220
 	// https://www.twilio.com/docs/api/errors/60410
 	fraudDetectionCode = 60410
+	// https://www.twilio.com/docs/api/errors/60605
+	geoPermissionsDeniedCode = 60605
 )
 
 var (
@@ -97,6 +99,7 @@ func (v *verifier) SendCode(ctx context.Context, phoneNumber string, appHash *st
 		err = checkMaxSendAttemptsError(err, phone.ErrRateLimited)
 		err = checkFraudDetectionError(err, phone.ErrRateLimited)
 		err = checkUseCaseVettingError(err, phone.ErrRateLimited)
+		err = checkGeoPermissionsDeniedError(err, phone.ErrGeoPermissionsDenied)
 		tracer.OnError(err)
 		return "", nil, err
 	}
@@ -338,6 +341,18 @@ func checkFraudDetectionError(inError, outError error) error {
 	return inError
 }
 
+func checkGeoPermissionsDeniedError(inError, outError error) error {
+	twilioError, ok := inError.(*client.TwilioRestError)
+	if !ok {
+		return inError
+	}
+
+	if twilioError.Code == geoPermissionsDeniedCode {
+		return outError
+	}
+	return inError
+}
+
 // I'm soo sorry about the below code. The Twilio client is ridiculous with typing.
 
 // Note: Can't use "ok" variable because it appears to actually set a key with a nil
@@ -352,12 +367,12 @@ func getMetadataFromLookupMap(phoneNumber string, lookup *interface{}) *phone.Me
 		return metadata
 	}
 
-	carrierInfo := (*lookup).(map[string]interface{})[carrierMapKey]
-	if carrierInfo == nil {
+	lookupMap, ok := (*lookup).(map[string]interface{})
+	if !ok {
 		return metadata
 	}
 
-	carrierInfoMap, ok := carrierInfo.(map[string]interface{})
+	carrierInfoMap, ok := lookupMap[carrierMapKey].(map[string]interface{})
 	if !ok {
 		return metadata
 	}
